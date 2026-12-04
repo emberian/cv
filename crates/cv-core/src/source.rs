@@ -1210,6 +1210,18 @@ impl Probe {
         }
     }
 
+    /// [`Self::snapshot`] with `r`'s [`Rows`] certificate as the pass starts, for a consumer
+    /// that publishes a [`Payload::BY_ROWS`] payload: [`publish_in`] then admits the pass though
+    /// another session's write moved the shared store under it, as long as `r`'s own rows still
+    /// certify as they did here. Without it a store some session writes during every pass (a
+    /// live Antigravity app's `conversation_summaries.db`) never let any of its sessions publish,
+    /// and every pass read all of them again.
+    pub fn capture(&mut self, r: &SessionRef) -> Baseline {
+        let mut baseline = self.snapshot(r);
+        baseline.rows = self.rows(r);
+        baseline
+    }
+
     /// The store whose certificate covers `r` ([`crate::harness::Adapter::rows_store`]).
     pub fn rows_store(&mut self, r: &SessionRef) -> Option<PathBuf> {
         self.adapters
@@ -1428,6 +1440,21 @@ pub fn unchanged(r: &SessionRef, baseline: &Baseline) -> bool {
     unchanged_from(r, &primary_path(r), baseline)
 }
 
+/// [`unchanged`], or, for a capture that certified `r`'s rows ([`Probe::capture`]) and a
+/// payload of those rows alone ([`Payload::BY_ROWS`]), the source as captured but for its shared
+/// store's files, which a write to another session moved, with `r`'s rows certifying as captured.
+pub fn unchanged_or_rows_held(r: &SessionRef, baseline: &Baseline) -> bool {
+    let mut probe = Probe::default();
+    let primary = probe.primary_path(r);
+    unchanged_with(r, &primary, baseline, &mut probe) || rows_held(r, &primary, baseline, &mut probe)
+}
+
+/// `r`'s captured rows still certify, and every input but its shared store's files is as captured
+/// ([`Baseline::rows_fresh`]). `false` for a capture without a certificate.
+fn rows_held(r: &SessionRef, primary: &Path, baseline: &Baseline, probe: &mut Probe) -> bool {
+    baseline.rows.is_some() && baseline.rows_fresh(r, &probe.snapshot_from(r, primary), probe)
+}
+
 /// Publication guard against the concrete adapter's source path.
 pub fn unchanged_from(r: &SessionRef, primary: &Path, baseline: &Baseline) -> bool {
     unchanged_with(r, primary, baseline, &mut Probe::default())
@@ -1634,9 +1661,12 @@ pub(crate) fn publish_in<T: Payload>(
     // the capture means the certificate describes the rows this pass read.
     let rows = if T::BY_ROWS { probe.rows(r) } else { None };
     let primary = probe.primary_path(r);
+    // A capture that certified `r`'s rows ([`Probe::capture`]) also publishes when only the
+    // shared store moved under the pass, its rows still certifying as they did at the capture.
     if complete
         && (unchanged_with(r, &primary, baseline, probe)
-            || admitted_with(r, &primary, baseline, Some(None), probe).is_some())
+            || admitted_with(r, &primary, baseline, Some(None), probe).is_some()
+            || T::BY_ROWS && rows_held(r, &primary, baseline, probe))
     {
         let baseline = Baseline {
             rows,

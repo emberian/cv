@@ -4,6 +4,7 @@
 #![cfg(feature = "sqlite")]
 
 use cv_core::harness::{antigravity::Antigravity, Parse};
+use cv_core::source::Payload as _;
 use cv_core::{Adapter, Block, Session};
 use cv_testkit::World;
 use serde_json::json;
@@ -336,4 +337,172 @@ fn summary_wal_updates_invalidate_only_the_affected_session_via_row_certificates
     assert!(base_c.rows_fresh(&ref_c, &now_c, &mut after_probe));
     assert_eq!(adapter.parse(&ref_a).unwrap().title.as_deref(), Some("Title A v2"));
     drop(writer);
+}
+
+/// A payload of a session's own rows, as the search index, events and counts publish.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct OwnRows;
+
+impl cv_core::source::Payload for OwnRows {
+    const TAG: &'static str = "test-own-rows";
+    const BY_ROWS: bool = true;
+}
+
+#[test]
+fn a_pass_publishes_sessions_whose_rows_held_while_another_session_moved_the_summaries() {
+    let world = World::in_process("agy-summary-publication", cv_core::env::Env::enter_isolated);
+    let app = world.home.join(".gemini/antigravity-cli");
+    let id_b = "22222222-3333-4444-8555-666666666666";
+    for (id, body) in [(ID, "first session"), (id_b, "second session")] {
+        let p = app
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let rec = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":body});
+        fs::write(p, format!("{rec}\n")).unwrap();
+    }
+    let writer = rusqlite::Connection::open(app.join("conversation_summaries.db")).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO conversation_summaries(conversation_id, title) VALUES (?1, 'Title A'), (?2, 'Title B v1')",
+            rusqlite::params![ID, id_b],
+        )
+        .unwrap();
+    let adapter = Antigravity::with_home(&world.home);
+    let refs = adapter.discover().unwrap().refs;
+    let find_ref = |target: &str| refs.iter().find(|r| r.id == target).unwrap().clone();
+    let (ref_a, ref_b) = (find_ref(ID), find_ref(id_b));
+
+    // The pass captures both sessions, then reads them whole.
+    let mut probe = cv_core::source::Probe::default();
+    let capture = |r: &cv_core::SessionRef, probe: &mut cv_core::source::Probe| {
+        let mut reads = cv_core::source::ReadSet::default();
+        reads.record(&r.path);
+        probe.capture(r).with_reads(&reads)
+    };
+    let (base_a, base_b) = (capture(&ref_a, &mut probe), capture(&ref_b, &mut probe));
+
+    // Before the pass publishes, the app writes session B's summary: the shared database's
+    // files move for both sessions, but only B's rows changed.
+    writer
+        .execute(
+            "UPDATE conversation_summaries SET title = 'Title B v2' WHERE conversation_id = ?1",
+            [id_b],
+        )
+        .unwrap();
+
+    let failed = cv_core::source::update::<OwnRows>(
+        OwnRows::TAG,
+        &[(ref_a.clone(), base_a.clone()), (ref_b.clone(), base_b.clone())],
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    let table = cv_core::source::Table::<OwnRows>::load(OwnRows::TAG);
+    assert!(
+        table.get(&ref_a).is_some(),
+        "A's rows held across B's write: its pass must publish, or every pass reads it again"
+    );
+    assert!(
+        table.get(&ref_b).is_none(),
+        "B's own rows changed under the pass: it must not publish"
+    );
+    // So do the counts the same pass took of each.
+    cv_core::catalog::note_affordances_with_source(&ref_a, &base_a, cv_core::affordance::Counts::new);
+    cv_core::catalog::note_affordances_with_source(&ref_b, &base_b, cv_core::affordance::Counts::new);
+
+    // The next pass skips A without reading it.
+    let mut next = cv_core::source::Probe::default();
+    let now_a = next.snapshot(&ref_a);
+    assert!(table.admit(&ref_a, &now_a, &mut next).is_some());
+    let counts = cv_core::catalog::AffordanceTable::load();
+    assert!(
+        counts.counts_with_probe(&ref_a, &now_a, &mut next).is_some(),
+        "A's counts must publish"
+    );
+    let now_b = next.snapshot(&ref_b);
+    assert!(counts.counts_with_probe(&ref_b, &now_b, &mut next).is_none());
+    drop(writer);
+}
+
+/// A summaries store with one session's row, its `raw_summary` encoded from `fields`.
+fn summary_store(world: &World, fields: &[u8]) -> (Antigravity, PathBuf, rusqlite::Connection) {
+    let app = world.home.join(".gemini/antigravity-cli");
+    let p = app
+        .join("brain")
+        .join(ID)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let rec = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"a prompt"});
+    fs::write(p, format!("{rec}\n")).unwrap();
+    let store = app.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, killed INTEGER,
+             status TEXT, raw_summary BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'A title', 0, 'IDLE', ?2)",
+        rusqlite::params![ID, fields],
+    )
+    .unwrap();
+    (Antigravity::with_home(&world.home), store, conn)
+}
+
+fn certificate(adapter: &Antigravity, store: &Path) -> cv_core::source::Rows {
+    adapter.rows(store).expect("the summaries certify")[ID]
+}
+
+#[test]
+fn a_summary_row_whose_live_status_flips_keeps_its_certificate() {
+    let world = World::in_process("agy-summary-live-status", cv_core::env::Env::enter_isolated);
+    // raw_summary { summary(1): "a summary" }
+    let alive = [vec![0x0a, 9], b"a summary".to_vec()].concat();
+    let (adapter, store, conn) = summary_store(&world, &alive);
+    let before = certificate(&adapter, &store);
+    // A running app marks the conversation killed, in its column and in raw_summary.killed(23),
+    // and moves its status; the next launch puts both back.
+    let killed = [alive.clone(), vec![0xb8, 0x01, 1]].concat();
+    conn.execute(
+        "UPDATE conversation_summaries SET killed = 1, status = 'KILLED', raw_summary = ?1",
+        [&killed],
+    )
+    .unwrap();
+    assert_eq!(
+        certificate(&adapter, &store),
+        before,
+        "live status no stored read carries must not stale the session"
+    );
+    conn.execute("UPDATE conversation_summaries SET title = 'Another title'", [])
+        .unwrap();
+    assert_ne!(certificate(&adapter, &store), before, "a title the read takes moves it");
+}
+
+#[test]
+fn a_raw_summary_field_cv_does_not_decode_keeps_the_certificate() {
+    let world = World::in_process("agy-summary-undecoded", cv_core::env::Env::enter_isolated);
+    // raw_summary { summary(1): "a summary", step_count(2): 60 }
+    let raw = [vec![0x0a, 9], b"a summary".to_vec(), vec![0x10, 60]].concat();
+    let (adapter, store, conn) = summary_store(&world, &raw);
+    let before = certificate(&adapter, &store);
+    // Another process rewrites the row with its own step count and an extra field 28.
+    let rewritten = [vec![0x0a, 9], b"a summary".to_vec(), vec![0x10, 61, 0xe0, 0x01, 1]].concat();
+    conn.execute("UPDATE conversation_summaries SET raw_summary = ?1", [&rewritten])
+        .unwrap();
+    assert_eq!(
+        certificate(&adapter, &store),
+        before,
+        "bytes the read does not decode must not stale the session"
+    );
+    // annotations(15) { title(1): "Named" } is decoded: it moves the certificate.
+    let named = [rewritten, vec![0x7a, 7, 0x0a, 5], b"Named".to_vec()].concat();
+    conn.execute("UPDATE conversation_summaries SET raw_summary = ?1", [&named])
+        .unwrap();
+    assert_ne!(certificate(&adapter, &store), before);
 }
