@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reading a session's events live (`cv events`, and `pack` or `--frozen` reads of a session changed since `cv index`) streams it once without a checkpoint per record: a 456 MB Claude transcript took over 20 minutes and now takes seconds.
 - Antigravity sessions are certified by the summary fields cv reads, without the live `killed`/`status` flags a running app flips on every launch, so `cv index` no longer re-reads hundreds of unchanged sessions after each one.
 - `cv index` records a session of a shared store (Antigravity's `conversation_summaries.db`) whose own rows held while another session wrote the store during the pass, instead of reading every such session again on every pass.
 - Frozen `search` and `pack` plan against the catalog's recorded sessions instead of re-reading every byte appended since the last `cv index`.
