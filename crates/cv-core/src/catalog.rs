@@ -190,10 +190,14 @@ mod imp {
         #[cfg(test)]
         OPEN_COUNT.with(|n| n.set(n.get() + 1));
         if crate::env::frozen() {
-            // Even mode=ro can create/update WAL shared memory. A catalog another cv process is
-            // writing is read through a private snapshot rather than not at all: falling back to
-            // discovery would rescan every store and call every session stale.
-            return open_checkpoint(path).or_else(|| open_frozen_snapshot(path));
+            // Write nothing beside the catalog: plain mode=ro can create or update WAL shared
+            // memory. A catalog another cv process is writing is read in place with read-only
+            // shared memory, never copied (a copy costs the whole catalog, GBs, per command);
+            // only a log no live writer indexes is read from a private copy. Falling back to
+            // discovery instead would rescan every store and call every session stale.
+            return open_checkpoint(path)
+                .or_else(|| open_frozen_live(path))
+                .or_else(|| open_frozen_snapshot(path));
         }
         let conn = match open_writable(path) {
             Ok(conn) => Some(conn),
@@ -224,7 +228,7 @@ mod imp {
         read_only_connection(path, "mode=ro").or_else(|| open_checkpoint(path))
     }
 
-    use crate::harness::store::sqlite::{checkpoint_only, sqlite_uri};
+    use crate::harness::store::sqlite::{checkpoint_only, sqlite_uri, READONLY_SHM};
 
     /// Immutable is valid only for a checkpoint, never as a way around a live WAL read error.
     /// As with frozen reads, the copy must remain read-only for the connection's lifetime.
@@ -236,10 +240,27 @@ mod imp {
         checkpoint_only(path).then_some(conn)
     }
 
-    /// A catalog with uncheckpointed frames, read from the private copy the SQLite store
-    /// reader keeps: one copy per state of the source however many times this process opens
-    /// it, owned by a lease that a later process reclaims if this one dies. The reader that
-    /// owns the copy is held for the process, since callers take bare connections.
+    /// A catalog a live writer holds (uncheckpointed frames and its `-shm`), read in place with
+    /// [`READONLY_SHM`]: SQLite never writes or creates `-shm` and reads the writer's latest
+    /// commit. `None`, silently, when there is no `-shm` or SQLite will not read it that way.
+    fn open_frozen_live(path: &Path) -> Option<Connection> {
+        let mut shm = path.as_os_str().to_owned();
+        shm.push("-shm");
+        if !Path::new(&shm).is_file() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(sqlite_uri(path, READONLY_SHM), READ_ONLY_FLAGS).ok()?;
+        // The first read maps the shared memory; a refusal here is the private copy's case.
+        conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+            .ok()?;
+        current_catalog(conn)
+    }
+
+    /// A catalog with uncheckpointed frames that no live writer's shared memory indexes, read
+    /// from the private copy the SQLite store reader keeps: one copy per state of the source
+    /// however many times this process opens it, owned by a lease that a later process reclaims
+    /// if this one dies. The reader that owns the copy is held for the process, since callers
+    /// take bare connections.
     fn open_frozen_snapshot(path: &Path) -> Option<Connection> {
         use crate::harness::store::sqlite::{open_ro, read_scope, ReadConnection};
         static HELD: std::sync::Mutex<Option<ReadConnection>> = std::sync::Mutex::new(None);
@@ -269,12 +290,20 @@ mod imp {
         conn
     }
 
+    const READ_ONLY_FLAGS: rusqlite::OpenFlags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        .union(rusqlite::OpenFlags::SQLITE_OPEN_URI)
+        .union(rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX);
+
     fn read_only_connection(path: &Path, query: &str) -> Option<Connection> {
-        use rusqlite::OpenFlags;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let uri = sqlite_uri(path, query);
+        let conn = Connection::open_with_flags(sqlite_uri(path, query), READ_ONLY_FLAGS)
+            .inspect_err(note_sql)
+            .ok()?;
+        current_catalog(conn)
+    }
+
+    /// `conn`, read-only, when it holds a catalog of this build's discovery and schema versions.
+    fn current_catalog(conn: Connection) -> Option<Connection> {
         let version = crate::discover_cache::INTERPRETATION_VERSION.to_string();
-        let conn = Connection::open_with_flags(uri, flags).inspect_err(note_sql).ok()?;
         conn.busy_timeout(Duration::from_secs(5)).inspect_err(note_sql).ok()?;
         let _ = conn.execute_batch("PRAGMA query_only = ON;");
         let stored: String = conn
@@ -2986,22 +3015,21 @@ mod imp {
             );
         }
 
-        /// A frozen read beside a live writer serves the warm route from a private snapshot
-        /// that includes the writer's uncheckpointed commits, takes one copy for all its opens,
-        /// and takes another only after the source changes.
+        /// A frozen read beside a live writer opens the catalog in place with read-only shared
+        /// memory: it sees the writer's uncheckpointed commits as they land, copies nothing (a
+        /// copy costs the whole catalog per command), and writes nothing beside it, `-shm`
+        /// included. Only a log no live writer indexes (its writer died) is read from a copy.
         #[test]
-        fn frozen_reads_a_catalog_with_uncheckpointed_frames_through_one_snapshot() {
+        fn frozen_reads_a_live_catalog_in_place_and_copies_only_an_orphaned_log() {
             let w = crate::test_world("reader-frozen-wal");
             let r = db_ref(Harness::Claude, w.base.join("recorded"));
             sync(std::slice::from_ref(&r));
             let path = db_path().unwrap();
-            let writer = open_db().unwrap();
-            let stamp = |version: &str| {
-                writer
-                    .execute_batch(&format!(
-                        "PRAGMA wal_autocheckpoint=0; UPDATE sessions SET writer_version='{version}';"
-                    ))
-                    .unwrap();
+            // In another process, as on a real host: a writer in this one would share its
+            // writable shared memory with the frozen reader.
+            let mut writer = crate::harness::store::sqlite::WriterProcess::open(&path);
+            let mut stamp = |version: &str| {
+                writer.execute(&format!("UPDATE sessions SET writer_version='{version}';"));
             };
             stamp("9.0.0");
             assert!(open_checkpoint(&path).is_none(), "the log holds frames");
@@ -3015,7 +3043,6 @@ mod imp {
                 files.sort_by(|a, b| a.0.cmp(&b.0));
                 files
             };
-            let before = source();
             {
                 let _frozen = crate::env::Env::from_vars([
                     ("CLUSTERVISION_HOME", w.cv_home.as_os_str()),
@@ -3029,15 +3056,64 @@ mod imp {
                         .query_row("SELECT writer_version FROM sessions", [], |r| r.get(0))
                         .unwrap()
                 };
-                let backing = |conn: &Connection| conn.path().map(str::to_owned);
+                let backing =
+                    |conn: &Connection| std::fs::canonicalize(conn.path().expect("a file-backed catalog")).unwrap();
                 assert_eq!(version(), "9.0.0");
-                let (first, second) = (open_at(&path).unwrap(), open_at(&path).unwrap());
-                assert_eq!(backing(&first), backing(&second), "every open shares one copy");
-                assert_ne!(backing(&first).as_deref(), path.to_str(), "the source is not opened");
-                assert_eq!(before, source(), "nothing beside the source was written");
+                let first = open_at(&path).unwrap();
+                assert_eq!(
+                    backing(&first),
+                    std::fs::canonicalize(&path).unwrap(),
+                    "read in place, never copied"
+                );
                 stamp("9.1.0");
-                std::thread::sleep(Duration::from_millis(300));
-                assert_eq!(version(), "9.1.0", "a changed source is copied again");
+                assert_eq!(version(), "9.1.0", "the writer's next commit, at once");
+                drop(first);
+            }
+            stamp("9.2.0");
+            let before = source();
+            {
+                let _frozen = crate::env::Env::from_vars([
+                    ("CLUSTERVISION_HOME", w.cv_home.as_os_str()),
+                    ("HOME", w.home.as_os_str()),
+                ])
+                .with_frozen()
+                .enter();
+                for _ in 0..3 {
+                    let conn = open_at(&path).expect("a frozen open beside a writer");
+                    let version: String = conn
+                        .query_row("SELECT writer_version FROM sessions", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(version, "9.2.0");
+                }
+                assert_eq!(before, source(), "nothing beside the source was written, -shm included");
+
+                // A log whose writer died leaves frames and no -shm to trust: a private copy.
+                let orphan = w.base.join("orphan");
+                std::fs::create_dir_all(&orphan).unwrap();
+                let orphan_db = orphan.join("catalog.db");
+                std::fs::copy(&path, &orphan_db).unwrap();
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                std::fs::copy(&wal, orphan.join("catalog.db-wal")).unwrap();
+                let listing = || {
+                    let mut names: Vec<_> = std::fs::read_dir(&orphan)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    names.sort();
+                    names
+                };
+                let orphan_before = listing();
+                let copy = open_at(&orphan_db).expect("an orphaned log reads from a copy");
+                assert_ne!(
+                    std::fs::canonicalize(copy.path().unwrap()).unwrap(),
+                    std::fs::canonicalize(&orphan_db).unwrap()
+                );
+                let version: String = copy
+                    .query_row("SELECT writer_version FROM sessions", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(version, "9.2.0");
+                assert_eq!(orphan_before, listing(), "no -shm is created beside the orphan");
             }
             drop(writer);
         }
