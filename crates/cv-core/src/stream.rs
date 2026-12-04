@@ -917,7 +917,7 @@ impl Counted {
     /// Publish against the dependencies captured before this pass, including any side-store rows.
     pub fn record_with_source(&self, r: &SessionRef, source: &crate::source::Baseline) {
         let source = source.with_reads(&self.dependencies);
-        if crate::source::unchanged(r, &source) {
+        if crate::source::unchanged_or_rows_held(r, &source) {
             crate::catalog::note_counted_with_source(r, &source, self.turns, self.facts.clone(), || {
                 self.counts.clone()
             });
