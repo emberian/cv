@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv index` records a session of a shared store (Antigravity's `conversation_summaries.db`) whose own rows held while another session wrote the store during the pass, instead of reading every such session again on every pass.
 - Frozen `search` and `pack` plan against the catalog's recorded sessions instead of re-reading every byte appended since the last `cv index`.
 - `--frozen` reads a catalog or SQLite store held by a live writer in place, with read-only shared memory, instead of copying the whole database per command.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.

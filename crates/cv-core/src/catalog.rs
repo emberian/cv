@@ -1931,7 +1931,9 @@ mod imp {
         if !db_path().is_some_and(|p| p.exists()) {
             return;
         }
-        if !crate::source::unchanged(r, source) {
+        // Counts are of `r`'s own rows (`Counted::BY_ROWS`): another session's write to a
+        // shared store does not stale them.
+        if !crate::source::unchanged_or_rows_held(r, source) {
             return;
         }
         let Some(mut conn) = open() else { return };

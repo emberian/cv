@@ -4,6 +4,7 @@
 #![cfg(feature = "sqlite")]
 
 use cv_core::harness::{antigravity::Antigravity, Parse};
+use cv_core::source::Payload as _;
 use cv_core::{Adapter, Block, Session};
 use cv_testkit::World;
 use serde_json::json;
@@ -335,5 +336,96 @@ fn summary_wal_updates_invalidate_only_the_affected_session_via_row_certificates
     assert!(base_b.rows_fresh(&ref_b, &now_b, &mut after_probe));
     assert!(base_c.rows_fresh(&ref_c, &now_c, &mut after_probe));
     assert_eq!(adapter.parse(&ref_a).unwrap().title.as_deref(), Some("Title A v2"));
+    drop(writer);
+}
+
+/// A payload of a session's own rows, as the search index, events and counts publish.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct OwnRows;
+
+impl cv_core::source::Payload for OwnRows {
+    const TAG: &'static str = "test-own-rows";
+    const BY_ROWS: bool = true;
+}
+
+#[test]
+fn a_pass_publishes_sessions_whose_rows_held_while_another_session_moved_the_summaries() {
+    let world = World::in_process("agy-summary-publication", cv_core::env::Env::enter_isolated);
+    let app = world.home.join(".gemini/antigravity-cli");
+    let id_b = "22222222-3333-4444-8555-666666666666";
+    for (id, body) in [(ID, "first session"), (id_b, "second session")] {
+        let p = app
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let rec = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":body});
+        fs::write(p, format!("{rec}\n")).unwrap();
+    }
+    let writer = rusqlite::Connection::open(app.join("conversation_summaries.db")).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO conversation_summaries(conversation_id, title) VALUES (?1, 'Title A'), (?2, 'Title B v1')",
+            rusqlite::params![ID, id_b],
+        )
+        .unwrap();
+    let adapter = Antigravity::with_home(&world.home);
+    let refs = adapter.discover().unwrap().refs;
+    let find_ref = |target: &str| refs.iter().find(|r| r.id == target).unwrap().clone();
+    let (ref_a, ref_b) = (find_ref(ID), find_ref(id_b));
+
+    // The pass captures both sessions, then reads them whole.
+    let mut probe = cv_core::source::Probe::default();
+    let capture = |r: &cv_core::SessionRef, probe: &mut cv_core::source::Probe| {
+        let mut reads = cv_core::source::ReadSet::default();
+        reads.record(&r.path);
+        probe.capture(r).with_reads(&reads)
+    };
+    let (base_a, base_b) = (capture(&ref_a, &mut probe), capture(&ref_b, &mut probe));
+
+    // Before the pass publishes, the app writes session B's summary: the shared database's
+    // files move for both sessions, but only B's rows changed.
+    writer
+        .execute(
+            "UPDATE conversation_summaries SET title = 'Title B v2' WHERE conversation_id = ?1",
+            [id_b],
+        )
+        .unwrap();
+
+    let failed = cv_core::source::update::<OwnRows>(
+        OwnRows::TAG,
+        &[(ref_a.clone(), base_a.clone()), (ref_b.clone(), base_b.clone())],
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    let table = cv_core::source::Table::<OwnRows>::load(OwnRows::TAG);
+    assert!(
+        table.get(&ref_a).is_some(),
+        "A's rows held across B's write: its pass must publish, or every pass reads it again"
+    );
+    assert!(
+        table.get(&ref_b).is_none(),
+        "B's own rows changed under the pass: it must not publish"
+    );
+    // So do the counts the same pass took of each.
+    cv_core::catalog::note_affordances_with_source(&ref_a, &base_a, cv_core::affordance::Counts::new);
+    cv_core::catalog::note_affordances_with_source(&ref_b, &base_b, cv_core::affordance::Counts::new);
+
+    // The next pass skips A without reading it.
+    let mut next = cv_core::source::Probe::default();
+    let now_a = next.snapshot(&ref_a);
+    assert!(table.admit(&ref_a, &now_a, &mut next).is_some());
+    let counts = cv_core::catalog::AffordanceTable::load();
+    assert!(
+        counts.counts_with_probe(&ref_a, &now_a, &mut next).is_some(),
+        "A's counts must publish"
+    );
+    let now_b = next.snapshot(&ref_b);
+    assert!(counts.counts_with_probe(&ref_b, &now_b, &mut next).is_none());
     drop(writer);
 }
