@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--frozen` reads a catalog or SQLite store held by a live writer in place, with read-only shared memory, instead of copying the whole database per command.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.
 - Hermes keeps replay detection exact while bounding the memory used by consecutive large prompts.
 - Large SQLite cells spill directly to disk during capture, keeping doctor metadata inspection within its heap budget.
