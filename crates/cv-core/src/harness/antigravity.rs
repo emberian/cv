@@ -4749,8 +4749,21 @@ fn summary_rows(store: &Path) -> Option<HashMap<String, crate::source::Rows>> {
                 if !super::store::sqlite::table_exists(conn, "conversation_summaries") {
                     return Ok(());
                 }
-                if let Some(select_sql) = summary_columns_sql(conn)? {
-                    certificates.digest(conn, &format!("{select_sql} ORDER BY conversation_id"))?;
+                let Some(select_sql) = summary_columns_sql(conn)? else {
+                    return Ok(());
+                };
+                // Certified by what the read decodes from the row, not by its bytes: the app
+                // rewrites fields cv does not decode, and its live status, on every run.
+                let mut stmt = conn.prepare(&format!("{select_sql} ORDER BY conversation_id"))?;
+                let mut rows = stmt.query([])?;
+                let mut stage = None;
+                while let Some(row) = rows.next()? {
+                    if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(_)) {
+                        continue;
+                    }
+                    let (id, summary) = decode_summary_row(row, &mut stage)?;
+                    let certificate = certificates.0.entry(id).or_insert(seed);
+                    certificate.digest = Rows::fold(certificate.digest, summary.certified().as_bytes());
                 }
                 Ok(())
             })
@@ -4784,6 +4797,21 @@ struct SummaryRow {
 
 #[cfg(feature = "sqlite")]
 impl SummaryRow {
+    /// What a session's certificate ([`summary_rows`]) folds from its row: every decoded field
+    /// but the live status, `killed` and `status`. A running Antigravity app rewrites them for
+    /// hundreds of rows on every launch and exit, back and forth; no stored read (search docs,
+    /// events, counts, usage) carries them, and `cv show` reads them live.
+    fn certified(&self) -> String {
+        format!(
+            "{:?}",
+            SummaryRow {
+                killed: false,
+                status: None,
+                ..self.clone()
+            }
+        )
+    }
+
     /// The row's title replaces `title` unless the annotations file already named the session,
     /// which then keeps the name it has. The row's preview only fills a title still missing.
     fn retitle(&self, title: &mut Option<String>, has_pbtxt_title: bool) {

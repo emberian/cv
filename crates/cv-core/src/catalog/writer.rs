@@ -51,7 +51,7 @@ impl Writer {
         #[cfg(feature = "sqlite")]
         {
             let source = source.with_reads(&counted.dependencies);
-            if !crate::source::unchanged(r, &source) {
+            if !crate::source::unchanged_or_rows_held(r, &source) {
                 return;
             }
             super::imp::note_counts_in(&mut self.conn, r, &source, Some(counted.turns), counted.facts, || {
@@ -69,7 +69,7 @@ impl Writer {
     pub(crate) fn refresh_counted_facts(&mut self, r: &SessionRef, source: &Baseline, counted: super::Counted) {
         #[cfg(feature = "sqlite")]
         {
-            if !crate::source::unchanged(r, source) {
+            if !crate::source::unchanged_or_rows_held(r, source) {
                 return;
             }
             let turns = counted.turns.map(|t| t as usize);

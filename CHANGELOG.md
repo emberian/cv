@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cv search` reads unindexed sessions live under a wall: 20 s by default (`--wall-secs`, `$CV_SEARCH_WALL_SECS`, or `[search] wall_secs`; 0 for none). A session not started when it passes is not read, one under way is dropped, the index answers for them as it last saw them, and the footer counts them. A pack's recall reads under the pack's wall.
+- `cv pack` reads its sources under a wall: 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, or `[pack] wall_secs` in the config; 0 for none). A read still going then stops, the pack answers from what was read, and its header says how far each cut read got. A cut read is never recorded in the event catalog.
+- Reading a session's events live (`cv events`, and `pack` or `--frozen` reads of a session changed since `cv index`) streams it once without a checkpoint per record: a 456 MB Claude transcript took over 20 minutes and now takes seconds.
+- Antigravity sessions are certified by the summary fields cv reads, without the live `killed`/`status` flags a running app flips on every launch, so `cv index` no longer re-reads hundreds of unchanged sessions after each one.
+- `cv index` records a session of a shared store (Antigravity's `conversation_summaries.db`) whose own rows held while another session wrote the store during the pass, instead of reading every such session again on every pass.
+- Frozen `search` and `pack` plan against the catalog's recorded sessions instead of re-reading every byte appended since the last `cv index`.
+- `--frozen` reads a catalog or SQLite store held by a live writer in place, with read-only shared memory, instead of copying the whole database per command.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.
 - Hermes keeps replay detection exact while bounding the memory used by consecutive large prompts.
 - Large SQLite cells spill directly to disk during capture, keeping doctor metadata inspection within its heap budget.

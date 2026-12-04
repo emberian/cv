@@ -1254,7 +1254,9 @@ impl PlanState {
             probe,
             ..
         } = self;
-        let source = probe.snapshot(r);
+        // Captured with `r`'s rows certificate, so the pass publishes though another session's
+        // write moves a shared store before the sweep commits ([`cv_core::source::Probe::capture`]).
+        let source = probe.capture(r);
         let Freshness {
             mtime,
             size,
@@ -11129,6 +11131,41 @@ mod tests {
         assert_eq!((swept.changed, swept.resumed), (1, 1));
         let (_, suffix) = suffix_search(&dir, "zanzibar", LiveRead::All, &refs);
         assert_eq!(suffix.stale, 0);
+    }
+
+    #[test]
+    fn a_live_read_past_the_wall_leaves_the_rest_to_the_index_and_the_footer_names_it() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let one = write_claude(&sdir, "one", "seed");
+        let two = write_claude(&sdir, "two", "seed");
+        let refs = vec![sref("one", "one", one.clone()), sref("two", "two", two.clone())];
+        index_refs(&dir, &refs, false).unwrap();
+        append_claude(&one, "one", 1, "quokka");
+        append_claude(&two, "two", 1, "quokka");
+        let wall = |secs| {
+            Some(cv_core::wall::Wall::new(
+                std::time::Duration::from_secs(secs),
+                "--wall-secs",
+            ))
+        };
+        // Past the wall: nothing is read live, the index answers as it last saw them.
+        let ((hits, suffix), _) =
+            cv_core::wall::within(wall(0), || suffix_search(&dir, "quokka", LiveRead::All, &refs));
+        assert!(hits.is_empty(), "{hits:?}");
+        assert_eq!((suffix.stale, suffix.read, suffix.walled), (2, 0, 2));
+        let note = suffix.unread_line().unwrap();
+        assert!(note.contains("2 past the 0 s `--wall-secs` wall"), "{note}");
+        let ((hits, _), _) = cv_core::wall::within(wall(0), || suffix_search(&dir, "seed", LiveRead::All, &refs));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        // Under the wall, the answer and its footer are the ones with no wall.
+        let unbounded = suffix_search(&dir, "quokka", LiveRead::All, &refs);
+        let ((hits, mut suffix), _) =
+            cv_core::wall::within(wall(600), || suffix_search(&dir, "quokka", LiveRead::All, &refs));
+        assert_eq!(hits, unbounded.0);
+        assert_eq!((suffix.read, suffix.walled), (2, 0));
+        suffix.wall = None;
+        assert_eq!(suffix, unbounded.1);
     }
 
     #[test]

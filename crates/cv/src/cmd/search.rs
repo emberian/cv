@@ -19,6 +19,9 @@ pub(crate) struct SearchArgs<'a> {
     pub exact: bool,
     pub kind: Option<String>,
     pub live_bytes: Option<u64>,
+    /// `--wall-secs`: the bound on the live read, over `$CV_SEARCH_WALL_SECS` and the config's
+    /// `[search] wall_secs` ([`cv_core::wall::SEARCH_WALL_SECS`] when none is set; 0 for none).
+    pub wall_secs: Option<u64>,
     pub json: bool, // emit `{hits, total}` (session rows + score/snippet/provenance) instead of the table
     pub stats: bool,
     pub authority: crate::AuthorityArgs,
@@ -58,7 +61,7 @@ fn resolve_allowed_ids(
             return Ok(Some(out));
         }
     }
-    let mut candidates = cv_core::try_sessions_for(want)?;
+    let mut candidates = cv_core::try_index_sessions_for(want)?;
     if let Some(needle) = cwd {
         candidates.retain(|r| r.cwd.as_ref().is_some_and(|p| p.to_string_lossy().contains(needle)));
     }
@@ -138,7 +141,19 @@ pub(crate) fn search_pinned_generation(
     })
 }
 
+/// Run a search under its wall: the live read of sessions the index has not seen stops reading
+/// when it passes, and the footer says what it left to the index ([`cv_core::wall`]).
 pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
+    let wall = cv_core::wall::Wall::resolve(
+        args.wall_secs,
+        ("--wall-secs", cv_core::wall::SEARCH_WALL_VAR, "search.wall_secs"),
+        cv_core::config::load().search.wall_secs,
+        cv_core::wall::SEARCH_WALL_SECS,
+    )?;
+    cv_core::wall::within(wall, || search(args)).0
+}
+
+fn search(args: SearchArgs<'_>) -> Result<()> {
     let SearchArgs {
         query,
         batch,
@@ -151,6 +166,7 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
         exact,
         kind,
         live_bytes,
+        wall_secs: _,
         json,
         stats,
         authority,
