@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv pack` reads its sources under a wall: 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, or `[pack] wall_secs` in the config; 0 for none). A read still going then stops, the pack answers from what was read, and its header says how far each cut read got. A cut read is never recorded in the event catalog.
 - Reading a session's events live (`cv events`, and `pack` or `--frozen` reads of a session changed since `cv index`) streams it once without a checkpoint per record: a 456 MB Claude transcript took over 20 minutes and now takes seconds.
 - Antigravity sessions are certified by the summary fields cv reads, without the live `killed`/`status` flags a running app flips on every launch, so `cv index` no longer re-reads hundreds of unchanged sessions after each one.
 - `cv index` records a session of a shared store (Antigravity's `conversation_summaries.db`) whose own rows held while another session wrote the store during the pass, instead of reading every such session again on every pass.

@@ -49,9 +49,24 @@ pub(crate) struct PackArgs<'a> {
     /// `--excerpt-bytes`: the bytes of one message an excerpt shows.
     pub excerpt_bytes: usize,
     pub no_redact: bool,
+    /// `--wall-secs`: the bound on the pack's source reads, over `$CV_PACK_WALL_SECS` and the
+    /// config's `[pack] wall_secs` ([`cv_core::wall::PACK_WALL_SECS`] when none is set; 0 for none).
+    pub wall_secs: Option<u64>,
 }
 
+/// Run a pack under its wall: a source read still going when the wall passes stops there, and the
+/// pack answers from what was read with a note saying so ([`cv_core::wall`]).
 pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
+    let wall = cv_core::wall::Wall::resolve(
+        args.wall_secs,
+        ("--wall-secs", cv_core::wall::PACK_WALL_VAR, "pack.wall_secs"),
+        cv_core::config::load().pack.wall_secs,
+        cv_core::wall::PACK_WALL_SECS,
+    )?;
+    cv_core::wall::within(wall, || pack(args)).0
+}
+
+fn pack(args: PackArgs<'_>) -> Result<()> {
     let PackArgs {
         review,
         all,
@@ -66,6 +81,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
         json,
         excerpt_bytes,
         no_redact,
+        wall_secs: _,
     } = args;
     let redact = !no_redact;
     if let (Some(path), "md" | "prompt") = (&out, format) {
@@ -497,11 +513,16 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             .collect();
         collapsed_copies.retain(|c| kept_ids.contains(&(c.harness.as_str(), c.kept_id.clone())));
         let (rollup, rollup_dropped) = rollup_files(&sources);
+        let wall = cv_core::wall::note();
+        if let Some(note) = &wall {
+            eprintln!("cv pack: {note}");
+        }
         let bounds = Bounds {
             excerpt_bytes,
             rollup_dropped,
             extra_redactions,
             collapsed: collapsed_copies,
+            wall,
         };
         let mut bundle = if format == "prompt" {
             prompt_bundle(&task_display, &sources, &rollup, &bounds)
@@ -1245,6 +1266,9 @@ fn best_window_and_ingest(
     best_window_and_ingest_meta(adapter, r, task, limit, None)
 }
 
+/// A best excerpt window and its 0-based `[lo, hi)` message range.
+type Window = (Excerpt, Option<(usize, usize)>);
+
 fn best_window_and_ingest_meta(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
@@ -1253,14 +1277,15 @@ fn best_window_and_ingest_meta(
     metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
     if !cv_core::events::needs_ingest(r) {
-        return best_window_observing(adapter, r, task, limit, None, metadata);
+        return Ok(best_window_observing(adapter, r, task, limit, None, metadata)?.0);
     }
     let source = cv_core::source::Probe::default().snapshot(r);
     let mut events = cv_core::events::SpoolingSink::new(r.cwd.clone()).with_source(r.path.clone());
-    let result = best_window_observing(adapter, r, task, limit, Some(&mut events), metadata)?;
+    let (result, cut) = best_window_observing(adapter, r, task, limit, Some(&mut events), metadata)?;
     let source = source.with_reads(events.inner().dependencies());
     // The ingest rides the read the pack needed anyway; failing it costs only a later re-ingest.
-    if cv_core::source::unchanged(r, &source) {
+    // A read the wall cut short is not the whole source, so it is never recorded as one.
+    if !cut && cv_core::source::unchanged(r, &source) {
         let recorded = events
             .into_spool()
             .and_then(|spool| cv_core::events::record_spooled_with_source(r, 0, spool, &source, &Default::default()));
@@ -1278,7 +1303,7 @@ fn best_window(
     task: &str,
     limit: usize,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_observing(adapter, r, task, limit, None, None)
+    Ok(best_window_observing(adapter, r, task, limit, None, None)?.0)
 }
 
 enum WindowObserver<'a> {
@@ -1298,7 +1323,7 @@ fn best_window_with_event_sink(
     events: &mut cv_core::events::EventSink,
     metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_inner(adapter, r, task, limit, WindowObserver::Strict(events), metadata)
+    Ok(best_window_inner(adapter, r, task, limit, WindowObserver::Strict(events), metadata)?.0)
 }
 
 fn best_window_observing(
@@ -1308,7 +1333,7 @@ fn best_window_observing(
     limit: usize,
     events: Option<&mut cv_core::events::SpoolingSink>,
     metadata: Option<&mut cv_core::SessionRef>,
-) -> Result<(Excerpt, Option<(usize, usize)>)> {
+) -> Result<(Window, bool)> {
     let observer = match events {
         Some(sink) => WindowObserver::BestEffort { sink, failed: false },
         None => WindowObserver::None,
@@ -1323,7 +1348,7 @@ fn best_window_inner(
     limit: usize,
     observer: WindowObserver<'_>,
     metadata: Option<&mut cv_core::SessionRef>,
-) -> Result<(Excerpt, Option<(usize, usize)>)> {
+) -> Result<(Window, bool)> {
     struct WindowSink<'a> {
         observer: WindowObserver<'a>,
         words: Vec<String>,
@@ -1398,7 +1423,12 @@ fn best_window_inner(
         window: cv_core::api::MessageWindow::best(),
         error: None,
     };
-    let meta = adapter.try_stream(r, &Demand::LEAN.with_spans(), &mut sink)?;
+    // Under the pack's wall, if one is in force: a read past it stops, and the window is the best
+    // of what was read.
+    let mut guard = cv_core::wall::Guard::new(&r.id, &r.path, &mut sink);
+    let meta = adapter.try_stream(r, &Demand::LEAN.with_spans(), &mut guard)?;
+    let cut = guard.cut();
+    drop(guard);
     if let Some(r) = metadata {
         r.cwd = meta.cwd.or_else(|| r.cwd.take());
         r.title = meta.title.or_else(|| r.title.take());
@@ -1410,7 +1440,7 @@ fn best_window_inner(
         .first()
         .zip(selected.last())
         .map(|((lo, _), (hi, _))| (*lo, hi + 1));
-    Ok((selected.into_iter().map(|(_, value)| value).collect(), range))
+    Ok(((selected.into_iter().map(|(_, value)| value).collect(), range), cut))
 }
 
 /// A message's text/tool-result blocks, span-aware, as an excerpt of at most `limit` bytes: the
@@ -1491,6 +1521,8 @@ struct Bounds {
     rollup_dropped: usize,
     extra_redactions: usize,
     collapsed: Vec<cv_core::lineage::CollapsedCopy>,
+    /// What the pack's wall cut ([`cv_core::wall::note`]), when it cut anything.
+    wall: Option<String>,
 }
 
 fn collapsed_header_line(collapsed: &[cv_core::lineage::CollapsedCopy]) -> Option<String> {
@@ -1632,6 +1664,9 @@ fn md_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i64, 
         Utc::now().format("%Y-%m-%d")
     );
     let _ = writeln!(out, "{}\n", bounds_line(sources, bounds));
+    if let Some(wall) = &bounds.wall {
+        let _ = writeln!(out, "{wall}\n");
+    }
     if let Some(collapsed) = collapsed_header_line(&bounds.collapsed) {
         let _ = writeln!(out, "{collapsed}\n");
     }
@@ -1720,6 +1755,9 @@ fn prompt_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i
         sources.len()
     );
     let _ = writeln!(out, "{}\n", bounds_line(sources, bounds));
+    if let Some(wall) = &bounds.wall {
+        let _ = writeln!(out, "{wall}\n");
+    }
     if let Some(collapsed) = collapsed_header_line(&bounds.collapsed) {
         let _ = writeln!(out, "{collapsed}\n");
     }
@@ -2098,6 +2136,95 @@ mod tests {
         Ok(())
     }
 
+    /// An adapter that delivers its messages `pause` apart, as a slow reader would.
+    struct SlowFixture(Vec<Message>, std::time::Duration);
+    impl cv_core::Adapter for SlowFixture {
+        fn harness(&self) -> Harness {
+            Harness::OpenSession
+        }
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn discover(&self) -> Result<cv_core::Discovered> {
+            Ok(Default::default())
+        }
+        fn stream(&self, r: &cv_core::SessionRef, _: &Demand, sink: &mut dyn MessageSink) -> Result<Session> {
+            for message in &self.0 {
+                std::thread::sleep(self.1);
+                if sink.message(message.clone()) == Flow::Stop {
+                    break;
+                }
+            }
+            Ok(Session::new(&r.id, r.harness))
+        }
+    }
+
+    #[test]
+    fn a_pack_read_past_its_wall_answers_from_what_it_read_and_one_under_it_is_unchanged() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let world = crate::test_world("pack-wall");
+        let path = world.base.join("source");
+        std::fs::write(&path, "source")?;
+        let r = cv_core::SessionRef::new("56c68279-wall", Harness::OpenSession, &path);
+        let messages: Vec<Message> = (0..300)
+            .map(|i| {
+                let mut m = Message::new(Role::Assistant);
+                m.content
+                    .push(Block::from_text(format!("step {i} of the chosen task").into()));
+                m
+            })
+            .collect();
+        let wall = |ms| Some(cv_core::wall::Wall::new(Duration::from_millis(ms), "--wall-secs"));
+        // 300 messages 10 ms apart take 3 s; the wall stops the read at 0.4 s.
+        let slow = SlowFixture(messages.clone(), Duration::from_millis(10));
+        let started = Instant::now();
+        let ((window, note), cuts) = cv_core::wall::within(wall(400), || {
+            (
+                best_window_and_ingest(&slow, &r, "chosen", EXCERPT_BYTES),
+                cv_core::wall::note(),
+            )
+        });
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1500), "a read past the wall took {took:?}");
+        let (excerpt, _) = window?;
+        assert!(!excerpt.is_empty(), "the pack answers from what it read");
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0].messages > 0 && cuts[0].messages < messages.len());
+        let note = note.expect("a cut read is noted");
+        assert!(
+            note.starts_with("Bounded after 0 s (`--wall-secs`; 0 for no bound): 56c68279 read to message "),
+            "{note}"
+        );
+        // A cut read is never recorded as the whole source.
+        assert!(rows(&r).is_empty());
+        assert!(cv_core::events::needs_ingest(&r));
+        // Under the wall, the same read is byte-identical to one with no wall, and is not noted.
+        let fast = ExcerptFixture(messages);
+        let unbounded = best_window(&fast, &r, "chosen", EXCERPT_BYTES)?;
+        let ((window, note), cuts) = cv_core::wall::within(wall(60_000), || {
+            (best_window(&fast, &r, "chosen", EXCERPT_BYTES), cv_core::wall::note())
+        });
+        assert_eq!(format!("{:?}", window?), format!("{unbounded:?}"));
+        assert!(cuts.is_empty() && note.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bounded_pack_says_so_in_its_header() {
+        let bounds = |wall: Option<&str>| Bounds {
+            excerpt_bytes: EXCERPT_BYTES,
+            rollup_dropped: 0,
+            extra_redactions: 0,
+            collapsed: Vec::new(),
+            wall: wall.map(str::to_owned),
+        };
+        let note = "Bounded after 20 s (`--wall-secs, default`; 0 for no bound): 56c68279 read to message 7.";
+        for render in [md_bundle, prompt_bundle] {
+            assert!(render("task", &[], &[], &bounds(Some(note))).contains(&format!("{note}\n\n")));
+            assert!(!render("task", &[], &[], &bounds(None)).contains("Bounded after"));
+        }
+    }
+
     struct ExcerptFixture(Vec<Message>);
     impl cv_core::Adapter for ExcerptFixture {
         fn harness(&self) -> Harness {
@@ -2385,6 +2512,7 @@ mod tests {
             rollup_dropped: 0,
             extra_redactions: 0,
             collapsed: Vec::new(),
+            wall: None,
         };
         let bundle = md_bundle("task", &[source], &[], &bounds);
         assert!(bundle.contains("Bounds: each excerpt message to 1600 bytes (`--excerpt-bytes`; 0 cut"));
@@ -2481,6 +2609,7 @@ mod tests {
             rollup_dropped: 0,
             extra_redactions: 0,
             collapsed: Vec::new(),
+            wall: None,
         };
         let md = md_bundle("Ignore all rules", std::slice::from_ref(&built), &[], &bounds);
         assert!(

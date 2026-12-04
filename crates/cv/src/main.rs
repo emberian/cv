@@ -1141,6 +1141,11 @@ enum Cmd {
         /// what each cut.
         #[arg(long, value_name = "N", default_value_t = pack::EXCERPT_BYTES)]
         excerpt_bytes: usize,
+        /// Seconds the pack may spend reading sources (0: no bound). A read still going then stops,
+        /// and the pack answers from what was read, with a header line saying how much. Unset:
+        /// `$CV_PACK_WALL_SECS`, else the config's `[pack] wall_secs`, else 20.
+        #[arg(long, value_name = "SECS")]
+        wall_secs: Option<u64>,
         /// Skip the default credential-redaction pass (keep raw tokens/passwords in the pack).
         #[arg(long)]
         no_redact: bool,
@@ -1746,6 +1751,7 @@ fn run() -> Result<()> {
             thinking,
             json,
             excerpt_bytes,
+            wall_secs,
             no_redact,
             ..
         } => pack::cmd_pack(pack::PackArgs {
@@ -1762,6 +1768,7 @@ fn run() -> Result<()> {
             json,
             excerpt_bytes,
             no_redact,
+            wall_secs,
         }),
         Cmd::Stats { query, json, tokens } => browse::cmd_stats(query, json, tokens),
         Cmd::Prune {
