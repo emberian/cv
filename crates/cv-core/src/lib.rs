@@ -491,6 +491,31 @@ pub fn try_sessions_for(harness: Option<Harness>) -> Result<Vec<SessionRef>> {
     Ok(refs)
 }
 
+/// The sessions an index-only read plans against. Under `--frozen` these are the catalog's rows
+/// as the last writable pass recorded them, with no rediscovery: a frozen read answers from the
+/// index alone and its freshness planning stats each source itself, so re-reading the bytes
+/// appended since that pass buys nothing, and a frozen read never persists what it rediscovers,
+/// so every call paid for them again. A session first written since then is absent until a
+/// writable pass records it. Outside `--frozen`, or without a synced catalog, this is
+/// [`try_sessions_for`].
+pub fn try_index_sessions_for(harness: Option<Harness>) -> Result<Vec<SessionRef>> {
+    if !env::frozen() {
+        return try_sessions_for(harness);
+    }
+    let recorded = catalog::Reader::open()
+        .filter(|reader| reader.last_full_sync().is_some())
+        .and_then(|reader| reader.all_sessions());
+    let Some(mut refs) = recorded else {
+        return try_sessions_for(harness);
+    };
+    if let Some(h) = harness {
+        refs.retain(|r| r.harness == h);
+    }
+    #[cfg(feature = "sqlite")]
+    extend_with_custody(&mut refs, harness)?;
+    Ok(refs)
+}
+
 #[cfg(feature = "sqlite")]
 pub(crate) fn live_sessions() -> Vec<SessionRef> {
     let mut refs = sessions_impl().0;
@@ -1206,6 +1231,47 @@ mod copy_authority_tests {
             cataloged_sessions().is_empty(),
             "vanished qualified roots clear only their rows"
         );
+    }
+
+    /// A frozen index-only read plans against the recorded rows: a session appended to since
+    /// the last writable pass is not rediscovered (its appended bytes are not read), while a
+    /// plain frozen listing still rediscovers it.
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn frozen_index_sessions_are_the_recorded_rows_not_a_rediscovery() {
+        let world = crate::test_world("frozen-index-sessions");
+        let msg = |text: &str| serde_json::json!({"type":"user","sessionId":"grown","message":{"role":"user","content":text}});
+        use std::io::Write as _;
+        let path = world.write_session("grown", &[msg("first")]);
+        cv_testkit::settle(&world.home);
+        assert_eq!(sessions()[0].message_count, Some(1), "a warm catalog");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for i in 0..3 {
+            writeln!(file, "{}", msg(&format!("appended {i}"))).unwrap();
+        }
+        drop(file);
+        let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
+        let before = HARNESS_DISCOVERIES.with(std::cell::Cell::get);
+        let recorded = try_index_sessions_for(None).unwrap();
+        assert_eq!(
+            HARNESS_DISCOVERIES.with(std::cell::Cell::get),
+            before,
+            "a frozen index-only read rediscovered a grown session"
+        );
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].path, path,
+            "the recorded row still names the source to stat"
+        );
+        assert_eq!(
+            recorded[0].message_count,
+            Some(1),
+            "as the last writable pass recorded it"
+        );
+        // The listing route still reads the appended bytes (and keeps no record of them).
+        let listed = try_sessions_for(None).unwrap();
+        assert!(HARNESS_DISCOVERIES.with(std::cell::Cell::get) > before);
+        assert_eq!(listed[0].message_count, Some(4));
     }
 
     #[test]

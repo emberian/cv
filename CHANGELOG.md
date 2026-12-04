@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Frozen `search` and `pack` plan against the catalog's recorded sessions instead of re-reading every byte appended since the last `cv index`.
 - `--frozen` reads a catalog or SQLite store held by a live writer in place, with read-only shared memory, instead of copying the whole database per command.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.
 - Hermes keeps replay detection exact while bounding the memory used by consecutive large prompts.
