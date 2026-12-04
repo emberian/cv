@@ -323,6 +323,12 @@ enum Cmd {
         /// `[search] live_bytes` set the budget.
         #[arg(long, value_name = "BYTES", conflicts_with = "scan")]
         live_bytes: Option<u64>,
+        /// Seconds the live read may take (0: no bound). A session not started then is not read,
+        /// one under way is dropped, and the footer counts them; the index answers for them as it
+        /// last saw them. Unset: `$CV_SEARCH_WALL_SECS`, else the config's `[search] wall_secs`,
+        /// else 20.
+        #[arg(long, value_name = "SECS", conflicts_with = "scan")]
+        wall_secs: Option<u64>,
         /// Emit `{"hits": [...], "total": M}` instead of the table — the same hits in the same
         /// order (--harness/--cwd/-q/--limit respected), each a session row (`id, harness,
         /// path, cwd, title, created_at, updated_at, message_count, size_bytes`) plus `score`, `snippet`,
@@ -1587,6 +1593,7 @@ fn run() -> Result<()> {
             exact,
             kind,
             live_bytes,
+            wall_secs,
             json,
             stats,
             authority,
@@ -1602,6 +1609,7 @@ fn run() -> Result<()> {
             exact,
             kind,
             live_bytes,
+            wall_secs,
             json,
             stats,
             authority,

@@ -131,6 +131,12 @@ pub struct Suffix {
     pub cut_bytes: u64,
     /// Could not be read (unreadable, changed under the read).
     pub failed: usize,
+    /// Not read, or abandoned, because the command's wall passed ([`cv_core::wall`]), and the
+    /// bytes they would have cost (metered stores: what they had indexed when abandoned).
+    pub walled: usize,
+    pub walled_bytes: u64,
+    /// The wall in force, as the footer names it.
+    pub wall: Option<String>,
     /// The gap between the index's newest stamp and the newest session file, ns.
     pub behind_ns: i64,
 }
@@ -187,6 +193,14 @@ impl Suffix {
                 bytes(self.cut_bytes)
             ));
         }
+        if self.walled > 0 {
+            why.push(format!(
+                "{} past the {} wall ({})",
+                self.walled,
+                self.wall.as_deref().unwrap_or("read"),
+                bytes(self.walled_bytes)
+            ));
+        }
         if self.failed > 0 {
             why.push(format!("{} unreadable", self.failed));
         }
@@ -233,8 +247,17 @@ struct Pending {
 
 /// What reading one pending session came to.
 enum Outcome {
-    Read { bytes: u64, resumed: Option<usize> },
-    Cut { bytes: u64 },
+    Read {
+        bytes: u64,
+        resumed: Option<usize>,
+    },
+    Cut {
+        bytes: u64,
+    },
+    /// Not read, or abandoned, at the command's wall.
+    Walled {
+        bytes: u64,
+    },
     Failed,
 }
 
@@ -247,6 +270,16 @@ impl std::fmt::Display for OverBudget {
     }
 }
 impl std::error::Error for OverBudget {}
+
+/// The command's wall passed under a read.
+#[derive(Debug)]
+struct OverWall;
+impl std::fmt::Display for OverWall {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("past the read's wall")
+    }
+}
+impl std::error::Error for OverWall {}
 
 /// What the index does not describe as it is now, read into a private in-memory index.
 pub(super) struct Live {
@@ -274,9 +307,13 @@ pub(super) fn read(
     refs: &[cv_core::SessionRef],
     live: LiveRead,
 ) -> Result<(Option<Live>, Suffix)> {
+    // The command's wall, if one is in force: a session not started when it passes is not read,
+    // and one under way is abandoned, leaving none of its docs, as a cut read does.
+    let wall = cv_core::wall::current();
     let mut suffix = Suffix {
         live,
         no_index: indexed.is_none(),
+        wall: wall.as_ref().map(cv_core::wall::Wall::describe),
         ..Default::default()
     };
     let wanted_keys: HashSet<_> = refs.iter().map(|r| r.session_selector()).collect();
@@ -412,13 +449,14 @@ pub(super) fn read(
     let outcomes: Vec<(usize, Outcome)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                let (admitted, next, writer, f, remaining) = (&admitted, &next, &writer, &f, &remaining);
+                let (admitted, next, writer, f, remaining, wall) =
+                    (&admitted, &next, &writer, &f, &remaining, wall.as_ref());
                 scope.spawn(cv_core::env::carry(move || {
                     let mut done = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(p) = admitted.get(i) else { break };
-                        done.push((i, read_one(p, writer, f, remaining)));
+                        done.push((i, read_one(p, writer, f, remaining, wall)));
                     }
                     done
                 }))
@@ -431,6 +469,11 @@ pub(super) fn read(
     });
     let mut shadows = HashMap::new();
     for (backing, cost) in admitted_archived {
+        if wall.as_ref().is_some_and(cv_core::wall::Wall::passed) {
+            suffix.walled += 1;
+            suffix.walled_bytes += cost;
+            continue;
+        }
         let r = &backing.reference;
         let mut out = |doc| writer.add_admitted(writer.admission.document(doc)?).map(|_| ());
         match index_session(&mut out, &f, &backing, r, 0, 0, None, Default::default(), None) {
@@ -458,6 +501,10 @@ pub(super) fn read(
             Outcome::Cut { bytes } => {
                 suffix.cut += 1;
                 suffix.cut_bytes += bytes;
+            }
+            Outcome::Walled { bytes } => {
+                suffix.walled += 1;
+                suffix.walled_bytes += bytes;
             }
             Outcome::Failed => suffix.failed += 1,
         }
@@ -634,7 +681,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Read one pending session into the live index: from its mark when the adapter takes it, else
 /// whole (charging the difference, or cut when it does not fit). A failed or cut read leaves
 /// none of its docs behind.
-fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> Outcome {
+fn read_one(
+    p: &Pending,
+    writer: &Writer,
+    f: &Fields,
+    remaining: &AtomicU64,
+    wall: Option<&cv_core::wall::Wall>,
+) -> Outcome {
+    let passed = || wall.is_some_and(cv_core::wall::Wall::passed);
+    let known_cost = match p.cost {
+        Cost::Known(cost) => cost,
+        Cost::Metered => 0,
+    };
+    if passed() {
+        return Outcome::Walled { bytes: known_cost };
+    }
     let Some(adapter) = cv_core::harness::for_harness(p.job.r.harness) else {
         return Outcome::Failed;
     };
@@ -642,6 +703,9 @@ fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> 
     let charged = std::cell::Cell::new(0u64);
     let metered = matches!(p.cost, Cost::Metered);
     let mut out = |doc: TantivyDocument| -> Result<()> {
+        if passed() {
+            return Err(OverWall.into());
+        }
         if metered {
             let text: u64 = [f.body, f.context]
                 .into_iter()
@@ -701,6 +765,10 @@ fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> 
             writer.delete_term(Term::from_field_text(f.id, &job.r.session_selector()));
             if error.chain().any(|cause| cause.is::<OverBudget>()) {
                 Outcome::Cut { bytes: charged.get() }
+            } else if error.chain().any(|cause| cause.is::<OverWall>()) {
+                Outcome::Walled {
+                    bytes: if metered { charged.get() } else { known },
+                }
             } else {
                 Outcome::Failed
             }

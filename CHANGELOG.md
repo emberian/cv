@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv search` reads unindexed sessions live under a wall: 20 s by default (`--wall-secs`, `$CV_SEARCH_WALL_SECS`, or `[search] wall_secs`; 0 for none). A session not started when it passes is not read, one under way is dropped, the index answers for them as it last saw them, and the footer counts them. A pack's recall reads under the pack's wall.
 - `cv pack` reads its sources under a wall: 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, or `[pack] wall_secs` in the config; 0 for none). A read still going then stops, the pack answers from what was read, and its header says how far each cut read got. A cut read is never recorded in the event catalog.
 - Reading a session's events live (`cv events`, and `pack` or `--frozen` reads of a session changed since `cv index`) streams it once without a checkpoint per record: a 456 MB Claude transcript took over 20 minutes and now takes seconds.
 - Antigravity sessions are certified by the summary fields cv reads, without the live `killed`/`status` flags a running app flips on every launch, so `cv index` no longer re-reads hundreds of unchanged sessions after each one.

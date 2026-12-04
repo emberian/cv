@@ -213,6 +213,11 @@ pub struct Search {
     /// nor `$CV_LIVE_BYTES` names a budget. Unset: every session the index has not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_bytes: Option<u64>,
+    /// Seconds a search may spend reading unindexed sessions live when neither `--wall-secs` nor
+    /// `$CV_SEARCH_WALL_SECS` names a bound; `0` for none. Unset:
+    /// [`crate::wall::SEARCH_WALL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
 }
 
 impl Search {
@@ -318,6 +323,7 @@ pub fn save(cfg: &Config) -> Result<PathBuf> {
 fn update_search_section(doc: &mut toml::map::Map<String, toml::Value>, known: Option<&toml::Value>) {
     if let Some(existing) = doc.get_mut("search").and_then(toml::Value::as_table_mut) {
         existing.remove("live_bytes");
+        existing.remove("wall_secs");
         if let Some(known_tbl) = known.and_then(toml::Value::as_table) {
             for (k, v) in known_tbl {
                 existing.insert(k.clone(), v.clone());
