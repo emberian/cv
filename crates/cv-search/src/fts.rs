@@ -1254,7 +1254,9 @@ impl PlanState {
             probe,
             ..
         } = self;
-        let source = probe.snapshot(r);
+        // Captured with `r`'s rows certificate, so the pass publishes though another session's
+        // write moves a shared store before the sweep commits ([`cv_core::source::Probe::capture`]).
+        let source = probe.capture(r);
         let Freshness {
             mtime,
             size,

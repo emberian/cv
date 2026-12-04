@@ -1,17 +1,19 @@
 //! SQLite plumbing for the database-backed stores (Cursor, Devin, Goose, Hermes, OpenClaw,
 //! OpenCode, Zed). One invariant lives here so no adapter can get it wrong: **cv never modifies a
-//! harness's database or WAL**, and under `--frozen` never touches `-shm` either. [`open_ro`]
+//! harness's database or WAL**, and under `--frozen` never writes `-shm` either. [`open_ro`]
 //! chooses from the database's sidecars and mode:
 //! - no WAL frames (`-wal` absent or empty) and no `-journal`: the original with
 //!   `immutable=1`, so SQLite opens no `-wal`/`-shm` and takes no locks;
-//! - live WAL (`-wal` has frames, `-shm` exists, no `-journal`, not `--frozen`): the live store
-//!   opened `SQLITE_OPEN_READ_ONLY` with a short `busy_timeout` and an immediate `BEGIN DEFERRED`
-//!   read transaction (`PRAGMA schema_version`), so SQLite's WAL MVCC pins a coherent snapshot
-//!   without copying multi-hundred-MB stores when other sessions append to `-wal`;
-//! - `--frozen`, rollback `-journal`, retained WAL without `-shm`, or genuine `SQLITE_BUSY` / lock
-//!   contention on live open: a private [`ColdSnapshot`] of the database and its `-wal`/`-journal`
-//!   (never `-shm`, which SQLite rebuilds in the private directory), with bounded TTL reuse so
-//!   bursts under contention or `--frozen` do not copy the database repeatedly.
+//! - live WAL (`-wal` has frames, `-shm` exists, no `-journal`): the live store opened
+//!   `SQLITE_OPEN_READ_ONLY` with a short `busy_timeout` and an immediate `BEGIN DEFERRED` read
+//!   transaction (`PRAGMA schema_version`), so SQLite's WAL MVCC pins a coherent snapshot without
+//!   copying multi-GB stores when other sessions append to `-wal`. Under `--frozen` it maps `-shm`
+//!   read-only ([`READONLY_SHM`]): no read mark is written, nothing beside the store changes;
+//! - rollback `-journal`, retained WAL without `-shm`, or genuine `SQLITE_BUSY` / lock contention
+//!   on live open: a private [`ColdSnapshot`] of the database and its `-wal`/`-journal` (never
+//!   `-shm`, which SQLite rebuilds in the private directory), with bounded TTL reuse so bursts under
+//!   contention do not copy the database repeatedly. A copy costs the whole store's bytes, so it is
+//!   the fallback, never the route a frozen read of a live store takes.
 //!
 //! Single-user adapters bracket operations with [`ReadConnection::read`]; shared multi-writer
 //! stores bracket coherent point-in-time scans with [`ReadConnection::read_snapshot`] and
@@ -360,9 +362,9 @@ pub(crate) fn binary_text_columns(conn: &Connection, table: &str, names: &[&str]
 }
 
 /// Open a harness database read-only (see the module docs).
-/// Live WAL stores with `-shm` open directly with `BEGIN DEFERRED` MVCC snapshot isolation;
-/// `--frozen`, rollback journals, retained WALs without `-shm`, and `SQLITE_BUSY` contention fall
-/// back to a private [`ColdSnapshot`] with bounded TTL reuse.
+/// Live WAL stores with `-shm` open directly with `BEGIN DEFERRED` MVCC snapshot isolation (under
+/// `--frozen` with [`READONLY_SHM`]); rollback journals, retained WALs without `-shm`, and
+/// `SQLITE_BUSY` contention fall back to a private [`ColdSnapshot`] with bounded TTL reuse.
 pub(crate) fn open_ro(path: &Path) -> Result<ReadConnection> {
     open_ro_inner(path, true)
 }
@@ -403,7 +405,7 @@ fn open_ro_inner(path: &Path, allow_ttl_reuse: bool) -> Result<ReadConnection> {
     let has_frames = std::fs::metadata(sidecar(&path, "-wal")).is_ok_and(|m| m.len() > 0);
     let has_journal = sidecar(&path, "-journal").exists();
     let has_shm = sidecar(&path, "-shm").exists();
-    if !crate::env::frozen() && has_frames && !has_journal && has_shm {
+    if has_frames && !has_journal && has_shm {
         if allow_ttl_reuse {
             if let Some(cached) = try_open_cached_cold_ro(&path, true)? {
                 return Ok(cached);
@@ -421,9 +423,19 @@ fn open_ro_inner(path: &Path, allow_ttl_reuse: bool) -> Result<ReadConnection> {
     open_cold_ro_inner(&path, allow_ttl_reuse, COLD_COPY_RETRIES, |_| Ok(()))
 }
 
+/// The URI query for reading a live WAL database in place under `--frozen`: SQLite maps `-shm`
+/// read-only and never creates it, takes only shared locks, writes no read mark, and builds a
+/// private heap index from `-wal` when the shared one cannot be trusted. Nothing beside the
+/// database changes and nothing is copied, however large it is.
+pub(crate) const READONLY_SHM: &str = "mode=ro&readonly_shm=1";
+
 fn open_live_wal(path: &Path, reads: crate::source::ReadSet) -> rusqlite::Result<ReadConnection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(path, flags)?;
+    let connection = if crate::env::frozen() {
+        Connection::open_with_flags(sqlite_uri(path, READONLY_SHM), flags | OpenFlags::SQLITE_OPEN_URI)?
+    } else {
+        Connection::open_with_flags(path, flags)?
+    };
     connection.busy_timeout(LIVE_WAL_BUSY_TIMEOUT)?;
     connection.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")?;
     // Reading `schema_version` forces SQLite's `walBeginReadTransaction` immediately so the
@@ -1177,6 +1189,71 @@ pub(crate) fn store_state(dir: &Path) -> Vec<(std::ffi::OsString, u64, u64, std:
     files
 }
 
+/// A WAL writer in another process, as a live writer is on a real host. SQLite shares one
+/// shared-memory mapping among all of a process's connections to a database, so a writer in the
+/// test's own process would lend a read-only-`-shm` reader its writable mapping. Each
+/// [`WriterProcess::execute`] runs SQL there and waits for it; dropping it ends the process.
+#[cfg(test)]
+pub(crate) struct WriterProcess {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(test)]
+pub(crate) const WRITER_PROCESS_DB: &str = "CV_TEST_SQLITE_WRITER_DB";
+
+#[cfg(test)]
+impl WriterProcess {
+    /// A writer holding `database` open in WAL mode with automatic checkpoints off.
+    pub(crate) fn open(database: &Path) -> Self {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "harness::store::sqlite::tests::writer_process_entry",
+                "--nocapture",
+            ])
+            .env(WRITER_PROCESS_DB, database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut writer = Self {
+            stdin: child.stdin.take(),
+            stdout: std::io::BufReader::new(child.stdout.take().unwrap()),
+            child,
+        };
+        writer.execute("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+        writer
+    }
+
+    pub(crate) fn execute(&mut self, sql: &str) {
+        use std::io::{BufRead, Write};
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", sql.replace('\n', " ")).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(self.stdout.read_line(&mut line).unwrap(), 0, "the writer process ended");
+            if let Some(reply) = line.trim_end().strip_prefix("cv-writer:") {
+                assert_eq!(reply, "ok", "the writer process failed {sql:?}");
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WriterProcess {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
 /// A running harness: WAL mode, `sql`'s frames not checkpointed, its connection kept open.
 #[cfg(test)]
 pub(crate) fn live_store(database: &Path, sql: &str) -> Connection {
@@ -1193,6 +1270,21 @@ mod tests {
     use super::*;
 
     static SNAPSHOT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The body of a [`WriterProcess`]: one SQL batch per stdin line, a reply line for each.
+    #[test]
+    fn writer_process_entry() {
+        let Some(database) = std::env::var_os(WRITER_PROCESS_DB) else {
+            return;
+        };
+        let conn = Connection::open(database).unwrap();
+        for line in std::io::stdin().lines() {
+            match conn.execute_batch(&line.unwrap()) {
+                Ok(()) => println!("cv-writer:ok"),
+                Err(error) => println!("cv-writer:{error}"),
+            }
+        }
+    }
 
     #[test]
     fn rollback_reader_cannot_create_wal_sidecars_after_a_mode_change() {
@@ -1297,25 +1389,26 @@ mod tests {
         }
     }
 
-    /// Cold WAL snapshots (used under `--frozen`, missing `-shm`, or `SQLITE_BUSY`) are private,
+    /// Cold WAL snapshots (used for missing `-shm`, a `-journal`, or `SQLITE_BUSY`) are private,
     /// reused within an operation, removed after it, and write nothing in the store directory
     /// (`-shm` bytes included).
     #[test]
     fn live_wal_snapshot_is_private_reused_and_writes_nothing_in_the_store() {
         let _serial = SNAPSHOT_TEST.lock().unwrap();
+        // Frozen stages copies in the private temporary namespace, apart from other tests' reaping.
         let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
         let (directory, database) = fixture();
         let writer = live_store(&database, "CREATE TABLE t(x); INSERT INTO t VALUES(7);");
         let before = super::store_state(&directory);
         assert!(std::fs::metadata(sidecar(&database, "-wal")).unwrap().len() > 0);
-        let first = open_ro(&database).unwrap();
+        let first = open_cold_ro(&database).unwrap();
         assert_eq!(
             first
                 .read(|r, _| Ok(r.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))?))
                 .unwrap(),
             7
         );
-        let second = open_ro(&database).unwrap();
+        let second = open_cold_ro(&database).unwrap();
         assert!(std::sync::Arc::ptr_eq(
             first._snapshot.as_ref().unwrap(),
             second._snapshot.as_ref().unwrap()
@@ -1326,7 +1419,7 @@ mod tests {
         drop(first);
         drop(second);
         for _ in 0..32 {
-            let reader = open_ro(&database).unwrap();
+            let reader = open_cold_ro(&database).unwrap();
             assert_eq!(reader._snapshot.as_ref().unwrap().directory, private_directory);
             reader
                 .read(|r, _| Ok(r.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))?))
@@ -1496,12 +1589,49 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// `--frozen` reads a live WAL store in place: no copy however large the store, every
+    /// open sees the writer's latest commit, and nothing beside the store changes (`-shm` bytes
+    /// and mtime included, since no read mark is written).
     #[test]
-    fn busy_or_frozen_falls_back_to_cold_snapshot_with_bounded_ttl_reuse() {
+    fn frozen_reads_a_live_wal_in_place_and_writes_nothing_beside_it() {
         let _serial = SNAPSHOT_TEST.lock().unwrap();
         let (directory, database) = fixture();
-        // 1. Genuine SQLITE_BUSY via EXCLUSIVE lock holder: falls back to ColdSnapshot and reuses
-        //    the single copy across 10 back-to-back opens within TTL.
+        let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
+        let mut writer = WriterProcess::open(&database);
+        writer.execute("CREATE TABLE t(x); INSERT INTO t VALUES(0);");
+        let count = |reader: &ReadConnection| -> i64 {
+            reader
+                .read_snapshot(|c, _| Ok(c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        let scope = read_scope();
+        for i in 1..=10 {
+            writer.execute(&format!("INSERT INTO t VALUES({i})"));
+            let before = super::store_state(&directory);
+            let reader = open_ro(&database).unwrap();
+            assert!(
+                reader._snapshot.is_none(),
+                "a frozen read of a live WAL store copies nothing"
+            );
+            assert_eq!(count(&reader), i + 1, "the writer's latest commit");
+            drop(reader);
+            let after = super::store_state(&directory);
+            for (was, now) in before.iter().zip(&after) {
+                assert!(was == now, "{:?} changed beside the store", was.0);
+            }
+            assert_eq!(before.len(), after.len(), "a file appeared beside the store");
+        }
+        drop(scope);
+        drop(writer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn busy_falls_back_to_cold_snapshot_with_bounded_ttl_reuse() {
+        let _serial = SNAPSHOT_TEST.lock().unwrap();
+        let (directory, database) = fixture();
+        // Genuine SQLITE_BUSY via EXCLUSIVE lock holder: falls back to ColdSnapshot and reuses
+        // the single copy across 10 back-to-back opens within TTL.
         let locker = Connection::open(&database).unwrap();
         locker
             .execute_batch(
@@ -1534,37 +1664,6 @@ mod tests {
         }
         drop(scope);
         drop(locker);
-        std::fs::remove_dir_all(directory).unwrap();
-
-        // 2. `--frozen` with moving `-wal`: 10 back-to-back calls reuse one snapshot within TTL.
-        let (directory, database) = fixture();
-        let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
-        let writer = live_store(&database, "CREATE TABLE t(x); INSERT INTO t VALUES(0);");
-        let scope = read_scope();
-        let initial = open_ro(&database).unwrap();
-        let snap_dir = initial._snapshot.as_ref().unwrap().directory.clone();
-        drop(initial);
-        for i in 1..=10 {
-            writer.execute("INSERT INTO t VALUES(?1)", [i]).unwrap();
-            let reader = open_ro(&database).unwrap();
-            assert_eq!(
-                reader._snapshot.as_ref().unwrap().directory,
-                snap_dir,
-                "moving -wal within TTL must not copy the DB 10 times"
-            );
-        }
-        expire_cached_snapshot(&database);
-        let refreshed = open_ro(&database).unwrap();
-        assert_ne!(refreshed._snapshot.as_ref().unwrap().directory, snap_dir);
-        assert_eq!(
-            refreshed
-                .read_snapshot(|c, _| Ok(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?))
-                .unwrap(),
-            11
-        );
-        drop(refreshed);
-        drop(scope);
-        drop(writer);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
