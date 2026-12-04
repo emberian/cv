@@ -429,3 +429,80 @@ fn a_pass_publishes_sessions_whose_rows_held_while_another_session_moved_the_sum
     assert!(counts.counts_with_probe(&ref_b, &now_b, &mut next).is_none());
     drop(writer);
 }
+
+/// A summaries store with one session's row, its `raw_summary` encoded from `fields`.
+fn summary_store(world: &World, fields: &[u8]) -> (Antigravity, PathBuf, rusqlite::Connection) {
+    let app = world.home.join(".gemini/antigravity-cli");
+    let p = app
+        .join("brain")
+        .join(ID)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let rec = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"a prompt"});
+    fs::write(p, format!("{rec}\n")).unwrap();
+    let store = app.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, killed INTEGER,
+             status TEXT, raw_summary BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'A title', 0, 'IDLE', ?2)",
+        rusqlite::params![ID, fields],
+    )
+    .unwrap();
+    (Antigravity::with_home(&world.home), store, conn)
+}
+
+fn certificate(adapter: &Antigravity, store: &Path) -> cv_core::source::Rows {
+    adapter.rows(store).expect("the summaries certify")[ID]
+}
+
+#[test]
+fn a_summary_row_whose_live_status_flips_keeps_its_certificate() {
+    let world = World::in_process("agy-summary-live-status", cv_core::env::Env::enter_isolated);
+    // raw_summary { summary(1): "a summary" }
+    let alive = [vec![0x0a, 9], b"a summary".to_vec()].concat();
+    let (adapter, store, conn) = summary_store(&world, &alive);
+    let before = certificate(&adapter, &store);
+    // A running app marks the conversation killed, in its column and in raw_summary.killed(23),
+    // and moves its status; the next launch puts both back.
+    let killed = [alive.clone(), vec![0xb8, 0x01, 1]].concat();
+    conn.execute(
+        "UPDATE conversation_summaries SET killed = 1, status = 'KILLED', raw_summary = ?1",
+        [&killed],
+    )
+    .unwrap();
+    assert_eq!(
+        certificate(&adapter, &store),
+        before,
+        "live status no stored read carries must not stale the session"
+    );
+    conn.execute("UPDATE conversation_summaries SET title = 'Another title'", [])
+        .unwrap();
+    assert_ne!(certificate(&adapter, &store), before, "a title the read takes moves it");
+}
+
+#[test]
+fn a_raw_summary_field_cv_does_not_decode_keeps_the_certificate() {
+    let world = World::in_process("agy-summary-undecoded", cv_core::env::Env::enter_isolated);
+    // raw_summary { summary(1): "a summary", step_count(2): 60 }
+    let raw = [vec![0x0a, 9], b"a summary".to_vec(), vec![0x10, 60]].concat();
+    let (adapter, store, conn) = summary_store(&world, &raw);
+    let before = certificate(&adapter, &store);
+    // Another process rewrites the row with its own step count and an extra field 28.
+    let rewritten = [vec![0x0a, 9], b"a summary".to_vec(), vec![0x10, 61, 0xe0, 0x01, 1]].concat();
+    conn.execute("UPDATE conversation_summaries SET raw_summary = ?1", [&rewritten])
+        .unwrap();
+    assert_eq!(
+        certificate(&adapter, &store),
+        before,
+        "bytes the read does not decode must not stale the session"
+    );
+    // annotations(15) { title(1): "Named" } is decoded: it moves the certificate.
+    let named = [rewritten, vec![0x7a, 7, 0x0a, 5], b"Named".to_vec()].concat();
+    conn.execute("UPDATE conversation_summaries SET raw_summary = ?1", [&named])
+        .unwrap();
+    assert_ne!(certificate(&adapter, &store), before);
+}
