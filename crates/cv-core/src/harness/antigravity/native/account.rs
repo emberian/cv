@@ -7,7 +7,7 @@
 //! alternative texts of one error). Everything else present on the wire makes the step
 //! report `unsupported_native_fields`; COMPLETE keeps its bytes either way.
 //! Field numbers are those of the 1.5.9 descriptors.
-use super::{File, Proto, Result};
+use super::{Proto, Result, Staged};
 
 const STEP: &[u32] = &[
     1, 4, 5, 10, 12, 13, 14, 15, 19, 20, 23, 24, 28, 30, 31, 34, 37, 40, 42, 47, 56, 62, 63, 98, 103, 111, 114, 133,
@@ -71,7 +71,7 @@ fn unread(message: &Proto, known: &[u32]) -> bool {
     message.fields().iter().any(|field| !known.contains(&field.number))
 }
 
-fn unread_in(file: &File, parent: &Proto, number: u32, known: &[u32]) -> Result<bool> {
+fn unread_in(file: &Staged, parent: &Proto, number: u32, known: &[u32]) -> Result<bool> {
     for field in parent.repeated(number) {
         if unread(&field.message(file)?, known) {
             return Ok(true);
@@ -81,7 +81,7 @@ fn unread_in(file: &File, parent: &Proto, number: u32, known: &[u32]) -> Result<
 }
 
 pub(super) fn unread_side(
-    file: &File,
+    file: &Staged,
     metadata: Option<&Proto>,
     error: Option<&Proto>,
     task: Option<&Proto>,
@@ -100,7 +100,7 @@ pub(super) fn unread_side(
 /// Whether `step`, of projected `kind` with member `payload`, holds a field that is
 /// neither read nor listed above. Typed payloads, structured results and interactions
 /// report through their own decoders.
-pub(super) fn unread_fields(file: &File, step: &Proto, kind: &str, payload: Option<&Proto>) -> Result<bool> {
+pub(super) fn unread_fields(file: &Staged, step: &Proto, kind: &str, payload: Option<&Proto>) -> Result<bool> {
     if unread(step, STEP)
         || unread_in(file, step, 5, METADATA)?
         || unread_in(file, step, 31, ERROR_DETAILS)?
@@ -155,7 +155,7 @@ mod tests {
     fn unread_step(kind: &str, member: u32, data: &[u8]) -> bool {
         let staged = ByteSource::arena().unwrap();
         staged.append(|out| Ok(out.write_all(data)?)).unwrap();
-        let file = staged.file().unwrap();
+        let file = Staged::of(&staged).unwrap();
         let step = Proto::read(&file, 0, data.len() as u64).unwrap();
         let payload = step.last(member).and_then(|field| field.message(&file).ok());
         unread_fields(&file, &step, kind, payload.as_ref()).unwrap()
