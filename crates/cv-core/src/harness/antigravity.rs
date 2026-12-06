@@ -50,6 +50,7 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(feature = "sqlite")]
 pub mod cold;
@@ -3979,39 +3980,85 @@ fn read_swarm_registry(brain_dir: &Path) -> Option<SwarmRegistry> {
     })
 }
 
-fn find_swarm_registry(app_data_dir: &Path, session_id: &str, parent_hint: Option<&str>) -> Option<SwarmRegistry> {
+/// Every swarm registry under one `brain/` root (`<id>/.system_generated/swarm/members.json`
+/// that exists), parsed, in listing order. Which registry lists a session is a lookup here.
+struct SwarmIndex {
+    registries: Vec<Arc<SwarmRegistry>>,
+}
+
+#[cfg(test)]
+thread_local! { static SWARM_INDEX_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl SwarmIndex {
+    /// One stat of each brain dir's registry and a parse of each that exists. The read set is
+    /// `brain/` itself and the registries found: a new brain dir or a changed registry reloads
+    /// it, as a registry created inside an existing brain dir waits for the next operation.
+    fn load(brain_root: &Path, baseline: &ReadSet) -> Result<(Self, ReadSet, usize)> {
+        #[cfg(test)]
+        SWARM_INDEX_LOADS.with(|n| n.set(n.get() + 1));
+        let mut reads = baseline.clone();
+        let mut registries = Vec::new();
+        let mut bytes = 0usize;
+        let entries = match fs::read_dir(brain_root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Self { registries }, reads, 0)),
+            Err(e) => return Err(e).with_context(|| format!("listing {}", brain_root.display())),
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_none_or(|name| name.starts_with('.')) {
+                continue;
+            }
+            let dir = entry.path();
+            let Some(reg) = read_swarm_registry(&dir) else {
+                continue;
+            };
+            reads.record(&dir.join(".system_generated/swarm/members.json"));
+            bytes = bytes.saturating_add(256 * (1 + reg.by_name.len()));
+            registries.push(Arc::new(reg));
+        }
+        Ok((Self { registries }, reads, bytes))
+    }
+
+    /// The registry listing `session_id`: its own brain's, then `parent_hint`'s, then the first
+    /// other in listing order.
+    fn find(&self, session_id: &str, parent_hint: Option<&str>) -> Option<&Arc<SwarmRegistry>> {
+        let lists = |reg: &&Arc<SwarmRegistry>| reg.name_by_id.contains_key(session_id);
+        let at = |id: &str| {
+            self.registries
+                .iter()
+                .find(|reg| reg.coordinator_id == id)
+                .filter(lists)
+        };
+        at(session_id)
+            .or_else(|| parent_hint.filter(|p| !p.is_empty() && *p != session_id).and_then(at))
+            .or_else(|| {
+                self.registries.iter().find(|reg| {
+                    reg.coordinator_id != session_id && parent_hint != Some(reg.coordinator_id.as_str()) && lists(reg)
+                })
+            })
+    }
+}
+
+/// The registry listing `session_id` under `app_data_dir`. Within one operation the index is
+/// loaded once and shared ([`crate::source::inventory`]): every session of a catalog pass asks,
+/// and a scan of every brain dir per session made the pass O(sessions x brain dirs) (1,369
+/// sessions on one host: 1.87M `statx`, a 38 s `cv ls`). A standalone read loads it alone.
+fn find_swarm_registry(app_data_dir: &Path, session_id: &str, parent_hint: Option<&str>) -> Option<Arc<SwarmRegistry>> {
     let brain_root = app_data_dir.join("brain");
-    let check_brain = |id: &str| -> Option<SwarmRegistry> {
-        let reg = read_swarm_registry(&brain_root.join(id))?;
-        reg.name_by_id.contains_key(session_id).then_some(reg)
+    let mut baseline = ReadSet::default();
+    baseline.record(&brain_root);
+    let shared = crate::source::inventory_scoped().then(|| {
+        crate::source::inventory("antigravity-swarm-registries", &brain_root, &baseline, || {
+            SwarmIndex::load(&brain_root, &baseline)
+        })
+    });
+    // `brain/` moving while the shared index loaded (a conversation starting) is not a reason
+    // to lose a session's lineage: this read loads its own.
+    let index = match shared {
+        Some(Ok((index, _))) => index,
+        _ => Arc::new(SwarmIndex::load(&brain_root, &baseline).ok()?.0),
     };
-    if let Some(reg) = check_brain(session_id) {
-        return Some(reg);
-    }
-    if let Some(parent) = parent_hint.filter(|p| !p.is_empty() && *p != session_id) {
-        if let Some(reg) = check_brain(parent) {
-            return Some(reg);
-        }
-    }
-    let entries = fs::read_dir(&brain_root).ok()?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() && !(ft.is_symlink() && entry.path().is_dir()) {
-            continue;
-        }
-        let Some(dir_id) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if dir_id.starts_with('.') || dir_id == session_id || parent_hint == Some(dir_id.as_str()) {
-            continue;
-        }
-        if let Some(reg) = check_brain(&dir_id) {
-            return Some(reg);
-        }
-    }
-    None
+    index.find(session_id, parent_hint).cloned()
 }
 
 fn spawn_calls_in_session(
@@ -4074,7 +4121,7 @@ fn jsonl_spawn_calls(path: &Path, spawner_id: &str, children: &[&str]) -> Result
 fn find_sidecar_parent(app_data_dir: &Path, child_id: &str) -> Option<String> {
     if let Some(reg) = find_swarm_registry(app_data_dir, child_id, None) {
         if reg.coordinator_id != child_id {
-            return Some(reg.coordinator_id);
+            return Some(reg.coordinator_id.clone());
         }
     }
     let brain_root = app_data_dir.join("brain");
@@ -5046,6 +5093,81 @@ mod tests {
 
     const PARENT_ID: &str = "11111111-2222-4333-8444-555555555555";
     const CHILD_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    /// Every Antigravity session of a catalog pass asks which swarm registry lists it, through
+    /// its dependencies and its header's parent. Each answer used to stat and read every brain
+    /// dir's registry, so one pass over N sessions made N² reads (1,369 sessions on one host:
+    /// 1.87M `statx`, a 38 s `cv ls`). One operation now loads the registries once, a changed
+    /// registry reloads them, and a member still depends on and descends from its coordinator.
+    #[test]
+    fn one_operation_loads_the_swarm_registries_once_across_its_sessions() {
+        const SESSIONS: usize = 300;
+        let world = crate::test_world("agy-swarm-index-bound");
+        let app = world.base.join("antigravity-cli");
+        let id = |n: usize| format!("{n:08x}-0000-4000-8000-000000000000");
+        let refs: Vec<SessionRef> = (0..SESSIONS)
+            .map(|n| {
+                let logs = app.join("brain").join(id(n)).join(".system_generated/logs");
+                fs::create_dir_all(&logs).unwrap();
+                let path = logs.join("transcript_full.jsonl");
+                fs::write(&path, "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n").unwrap();
+                SessionRef::new(id(n), Harness::Antigravity, &path)
+            })
+            .collect();
+        let (coordinator, member) = (id(SESSIONS - 1), id(7));
+        let swarm = app.join("brain").join(&coordinator).join(".system_generated/swarm");
+        fs::create_dir_all(&swarm).unwrap();
+        let members = swarm.join("members.json");
+        let write_members = |title: &str| {
+            let registry = json!({"title": title, "members": {
+                "coordinator": {"conversation_id": coordinator},
+                "worker": {"conversation_id": member}}});
+            fs::write(&members, registry.to_string()).unwrap();
+        };
+        write_members("one");
+        let adapter = Antigravity::with_home(&world.base);
+        let loads = || SWARM_INDEX_LOADS.with(std::cell::Cell::get);
+        // A pass as the catalog runs one: a probe per session, every session's parent asked too.
+        let pass = || {
+            let files: Vec<Vec<PathBuf>> = refs
+                .iter()
+                .map(|r| {
+                    let mut deps = Dependencies::default();
+                    adapter.dependencies(r, &mut Probe::default(), &mut deps).unwrap();
+                    deps.files
+                })
+                .collect();
+            let parents: Vec<Option<String>> = (0..SESSIONS).map(|n| find_sidecar_parent(&app, &id(n))).collect();
+            (files, parents)
+        };
+
+        let scope = crate::source::read_scope();
+        let before = loads();
+        let (files, parents) = pass();
+        assert_eq!(
+            loads() - before,
+            1,
+            "one operation loads the registries once, not per session"
+        );
+        assert!(
+            files[7].contains(&members),
+            "a member depends on its coordinator's registry"
+        );
+        assert!(!files[8].contains(&members), "a non-member does not");
+        assert_eq!(parents[7].as_deref(), Some(coordinator.as_str()));
+        assert_eq!(parents[8], None);
+
+        write_members("two, retitled");
+        let before = loads();
+        assert!(pass().0[7].contains(&members));
+        assert_eq!(loads() - before, 1, "a changed registry reloads the index once");
+        drop(scope);
+
+        let _next = crate::source::read_scope();
+        let before = loads();
+        pass();
+        assert_eq!(loads() - before, 1, "the next operation loads its own");
+    }
 
     #[cfg(all(unix, feature = "sqlite"))]
     #[test]
