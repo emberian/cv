@@ -6,7 +6,7 @@
 //! `CascadeTrajectorySummary` (`conversation_summaries.raw_summary`). A `gen_metadata` row
 //! also holds its whole model request (12 MiB seen); only the named scalars leave the staging file.
 use super::super::{file_uri_to_path, looks_like_uuid, Annotations, SummaryRow};
-use super::{sqlite, wire, File, Proto, Result, Stage};
+use super::{sqlite, wire, Proto, Result, Stage, Staged};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,7 +60,7 @@ pub(in super::super) fn parse_raw_summary_with_stage(stage: &mut Option<Stage>, 
     if bytes.is_empty() || bytes.len() > MAX_RAW_SUMMARY_BYTES {
         return None;
     }
-    if stage.as_ref().is_none_or(|s| s.used.get() >= Stage::RENEW) {
+    if stage.as_ref().is_none_or(|s| s.file.len() >= Stage::RENEW) {
         *stage = Some(Stage::new().ok()?);
     }
     let st = stage.as_ref()?;
@@ -132,8 +132,8 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
         let mut out = Meta::default();
         let mut stage = Stage::new()?;
         // A row that does not decode is skipped; a row that cannot be read is an error.
-        let mut cell = |table: &str, rowid: i64| -> Result<Option<(File, Proto)>> {
-            if stage.used.get() >= Stage::RENEW {
+        let mut cell = |table: &str, rowid: i64| -> Result<Option<(Staged, Proto)>> {
+            if stage.file.len() >= Stage::RENEW {
                 stage = Stage::new()?;
             }
             let (at, len) = stage.cell(conn, table, "data", rowid)?;
@@ -253,10 +253,10 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
     })
 }
 
-fn text(file: &File, field: wire::Field) -> Option<String> {
+fn text(file: &Staged, field: wire::Field) -> Option<String> {
     field.string(file, TEXT).ok().filter(|text| !text.is_empty())
 }
-fn trimmed(file: &File, field: wire::Field) -> Option<String> {
+fn trimmed(file: &Staged, field: wire::Field) -> Option<String> {
     let text = text(file, field)?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -264,7 +264,7 @@ fn trimmed(file: &File, field: wire::Field) -> Option<String> {
 fn location(text: &str) -> PathBuf {
     file_uri_to_path(text).unwrap_or_else(|| PathBuf::from(text))
 }
-fn parse_timestamp(file: &File, field: wire::Field) -> Option<DateTime<Utc>> {
+fn parse_timestamp(file: &Staged, field: wire::Field) -> Option<DateTime<Utc>> {
     let timestamp = field.message(file).ok()?;
     let seconds = timestamp
         .last(1)
@@ -280,7 +280,7 @@ fn parse_timestamp(file: &File, field: wire::Field) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(seconds, nanos)
 }
 fn parse_workspace(
-    file: &File,
+    file: &Staged,
     field: wire::Field,
     cwd: &mut Option<PathBuf>,
     git_root: &mut Option<PathBuf>,
@@ -303,7 +303,7 @@ fn parse_workspace(
 }
 
 /// Fields are applied in wire order: the first workspace, git root and branch stand.
-fn trajectory(file: &File, message: &Proto, out: &mut Meta) {
+fn trajectory(file: &Staged, message: &Proto, out: &mut Meta) {
     for field in message.fields() {
         match field.number {
             1 => parse_workspace(file, *field, &mut out.cwd, &mut out.git_root, &mut out.git_branch),
@@ -332,7 +332,7 @@ fn trajectory(file: &File, message: &Proto, out: &mut Meta) {
     }
 }
 
-fn raw_summary(file: &File, message: &Proto, out: &mut RawSummary) {
+fn raw_summary(file: &Staged, message: &Proto, out: &mut RawSummary) {
     for field in message.fields() {
         match field.number {
             1 => out.summary = trimmed(file, *field).or(out.summary.take()),

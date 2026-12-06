@@ -11,10 +11,10 @@ mod render;
 mod wire;
 use super::super::store::{bytes::ByteSource, sqlite};
 use super::*;
-use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use wire::Message as Proto;
+use wire::Staged;
 
 pub(super) use meta::read as metadata;
 pub(super) use wire::varint as read_varint;
@@ -162,7 +162,7 @@ pub(super) fn project_rows(conn: &rusqlite::Connection, complete: bool, limit: i
             anyhow::ensure!(index >= 0, "negative Antigravity step index");
             // Each cell is privately staged, then projected with positioned bounded
             // readers. Normal rows with `step_payload` do zero extra `stage.cell` reads.
-            if stage.used.get() >= Stage::RENEW {
+            if stage.file.len() >= Stage::RENEW {
                 stage = Stage::new()?;
             }
             let (cell, step) = if has_payload {
@@ -170,7 +170,7 @@ pub(super) fn project_rows(conn: &rusqlite::Connection, complete: bool, limit: i
                 let step = Proto::read(&stage.file, cell.0, cell.1)?;
                 (cell, step)
             } else {
-                ((stage.used.get(), 0), Proto::default())
+                ((stage.file.len(), 0), Proto::default())
             };
             let mut side = SideCells {
                 step_type: side_row.step_type,
@@ -199,7 +199,7 @@ pub(super) fn project_rows(conn: &rusqlite::Connection, complete: bool, limit: i
     Ok(())
 }
 
-fn step_has_content_or_render(file: &File, step: &Proto) -> Result<bool> {
+fn step_has_content_or_render(file: &Staged, step: &Proto) -> Result<bool> {
     let nonempty = |f: wire::Field| matches!(f.value, wire::Value::Bytes { len, .. } if len > 0);
     if let Some(generic) = step.last(140) {
         if let Some(result) = generic.message(file)?.last(2) {
@@ -383,8 +383,7 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
 /// session's thousands of steps. Ranges are immutable once appended.
 pub(super) struct Stage {
     arena: ByteSource,
-    file: File,
-    used: std::cell::Cell<u64>,
+    file: Staged,
 }
 impl Stage {
     /// Staged bytes after which the next row starts a new file, releasing the old one.
@@ -394,16 +393,12 @@ impl Stage {
 
     fn new() -> Result<Self> {
         let arena = ByteSource::arena()?;
-        let file = arena.file()?;
-        Ok(Self {
-            arena,
-            file,
-            used: Default::default(),
-        })
+        let file = Staged::of(&arena)?;
+        Ok(Self { arena, file })
     }
     fn append(&self, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<(u64, u64)> {
         let range = self.arena.append(write)?;
-        self.used.set(range.0 + range.1);
+        self.file.published(range.0 + range.1);
         Ok(range)
     }
     fn cell(&self, conn: &rusqlite::Connection, table: &str, column: &str, rowid: i64) -> Result<(u64, u64)> {
@@ -438,14 +433,14 @@ fn timestamp(ts: &Proto) -> Option<DateTime<Utc>> {
 fn scalar(p: &Proto, field: u32) -> Option<u64> {
     p.last(field).and_then(|f| f.u64())
 }
-fn text(file: &File, p: &Proto, number: u32, key: &str, out: &mut impl Write) -> Result<()> {
+fn text(file: &Staged, p: &Proto, number: u32, key: &str, out: &mut impl Write) -> Result<()> {
     if let Some(field) = p.last(number) {
         write!(out, ",\"{key}\":")?;
         field.write_json_string(file, out)?;
     }
     Ok(())
 }
-fn calls(file: &File, p: &Proto, out: &mut impl Write) -> Result<()> {
+fn calls(file: &Staged, p: &Proto, out: &mut impl Write) -> Result<()> {
     out.write_all(b",\"tool_calls\":[")?;
     for (i, field) in p.repeated(7).enumerate() {
         if i != 0 {
@@ -469,7 +464,7 @@ fn nonempty(field: wire::Field) -> bool {
     matches!(field.value, wire::Value::Bytes { len, .. } if len > 0)
 }
 
-fn write_preferred_text(file: &File, p: &Proto, fields: &[u32], key: &str, out: &mut impl Write) -> Result<bool> {
+fn write_preferred_text(file: &Staged, p: &Proto, fields: &[u32], key: &str, out: &mut impl Write) -> Result<bool> {
     let selected = fields
         .iter()
         .find_map(|&n| p.last(n).filter(|f| nonempty(*f)))
@@ -482,7 +477,7 @@ fn write_preferred_text(file: &File, p: &Proto, fields: &[u32], key: &str, out: 
     Ok(false)
 }
 
-fn nested_field(file: &File, root: &Proto, path: &[u32]) -> Result<Option<wire::Field>> {
+fn nested_field(file: &Staged, root: &Proto, path: &[u32]) -> Result<Option<wire::Field>> {
     let Some((&last, parents)) = path.split_last() else {
         return Ok(None);
     };
@@ -1101,7 +1096,7 @@ fn structured_result(stage: &Stage, message: Proto, structure: bool, out: &mut i
     Ok(supported)
 }
 
-fn struct_json(file: &File, message: &Proto, out: &mut impl Write, depth: usize) -> Result<bool> {
+fn struct_json(file: &Staged, message: &Proto, out: &mut impl Write, depth: usize) -> Result<bool> {
     anyhow::ensure!(depth < 64, "native structured result nesting limit exceeded");
     out.write_all(b"{")?;
     for (i, field) in message.repeated(1).enumerate() {
@@ -1130,7 +1125,7 @@ fn struct_json(file: &File, message: &Proto, out: &mut impl Write, depth: usize)
 /// google.protobuf.Value and genai.Value share fields 1..6. The latter's content
 /// and function variants cannot be represented as ordinary JSON; retain their wire
 /// record and mark the projection incomplete instead of manufacturing null values.
-fn value_json(file: &File, message: &Proto, out: &mut impl Write, depth: usize) -> Result<bool> {
+fn value_json(file: &Staged, message: &Proto, out: &mut impl Write, depth: usize) -> Result<bool> {
     anyhow::ensure!(depth < 64, "native structured result nesting limit exceeded");
     let Some(field) = message.fields().last().copied() else {
         out.write_all(b"null")?;
@@ -1171,6 +1166,34 @@ mod tests {
     use super::*;
 
     use crate::harness::antigravity::cold::proto::{field as bytes, int as uint};
+
+    /// A native session stages thousands of cells and reads each back. Each read and each range
+    /// check used to `fstat` the staged file, and sharing the arena's file made each append
+    /// `fstat` it twice more: ~900k `fstat`s in one `cv ls` over ~1,400 native sessions.
+    /// Staging and reading back 1,000 cells now costs none.
+    #[test]
+    fn staging_and_reading_cells_costs_no_fstat() {
+        const CELLS: u64 = 1000;
+        let stage = Stage::new().unwrap();
+        let before = crate::harness::store::bytes::fstats();
+        for n in 0..CELLS {
+            let cell = stage
+                .append(|out| {
+                    out.write_all(&[8, (n % 128) as u8, 18, 4])?;
+                    Ok(out.write_all(b"text")?)
+                })
+                .unwrap();
+            let message = Proto::read(&stage.file, cell.0, cell.1).unwrap();
+            assert_eq!(message.last(1).and_then(wire::Field::u64), Some(n % 128));
+            assert_eq!(message.last(2).unwrap().string(&stage.file, 16).unwrap(), "text");
+        }
+        assert_eq!(stage.file.len(), CELLS * 8);
+        assert_eq!(
+            crate::harness::store::bytes::fstats() - before,
+            0,
+            "staging and reading cells needs no fstat"
+        );
+    }
 
     fn projection(data: &[u8], complete: bool) -> serde_json::Value {
         // An earlier row in the same staging file: ranges, not the file, bound a cell.

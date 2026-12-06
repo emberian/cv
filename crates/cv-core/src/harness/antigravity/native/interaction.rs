@@ -5,7 +5,7 @@
 //!
 //! Unknown future interaction fields emit an `"unsupported"` marker for `Tier::Rich`+ while
 //! returning `false` so `unsupported_native_fields` remains accurate.
-use super::{wire, File, Proto, Result, Write};
+use super::{wire, Proto, Result, Staged, Write};
 
 fn nonempty(field: wire::Field) -> bool {
     matches!(field.value, wire::Value::Bytes { len, .. } if len > 0)
@@ -17,7 +17,7 @@ fn write_decision(allowed: bool, out: &mut impl Write) -> Result<()> {
 }
 
 fn write_string_or_enum(
-    file: &File,
+    file: &Staged,
     field: wire::Field,
     key: &str,
     names: &[(u64, &str)],
@@ -41,7 +41,7 @@ fn write_string_or_enum(
 }
 
 pub(super) fn project(
-    file: &File,
+    file: &Staged,
     step: &Proto,
     side_permissions: Option<&Proto>,
     out: &mut impl Write,
@@ -279,7 +279,7 @@ mod tests {
     fn projection(data: &[u8]) -> (bool, serde_json::Value) {
         let staged = ByteSource::arena().unwrap();
         staged.append(|out| Ok(out.write_all(data)?)).unwrap();
-        let file = staged.file().unwrap();
+        let file = Staged::of(&staged).unwrap();
         let step = Proto::read(&file, 0, data.len() as u64).unwrap();
         let mut out = b"{\"sentinel\":true".to_vec();
         let interpreted = project(&file, &step, None, &mut out).unwrap();
