@@ -41,10 +41,30 @@ pub(super) struct RunSlice {
 }
 
 fn is_agent_jsonl(name: &str) -> bool {
-    name.starts_with("agent-")
-        && name.ends_with(".jsonl")
-        && !name.ends_with(".flat.jsonl")
-        && name.len() > "agent-.jsonl".len()
+    name.starts_with("agent-") && super::sidecar::is_transcript_name(name) && name.len() > "agent-.jsonl".len()
+}
+
+/// A segment's place below its session dir, spelled as its plain `.jsonl`: a segment compressed
+/// in place (`.jsonl.zst`) still continues, and is continued by, the same agent elsewhere.
+fn plain_below(below: &Path) -> PathBuf {
+    match below.extension() {
+        Some(e) if e == "zst" => below.with_extension(""),
+        _ => below.to_path_buf(),
+    }
+}
+
+/// The segment at `<session>/<below>`, or its compressed copy when only that is on disk.
+fn segment_at(session: &Path, below: &Path) -> PathBuf {
+    let plain = session.join(below);
+    if plain.exists() {
+        return plain;
+    }
+    let packed = plain.with_extension("jsonl.zst");
+    if packed.exists() {
+        packed
+    } else {
+        plain
+    }
 }
 
 fn dir_name(p: &Path) -> Option<&str> {
@@ -81,11 +101,7 @@ pub(super) fn owner(path: &Path) -> Option<SessionRef> {
     let (session_dir, _) = place(path)?;
     let sid = session_dir.file_name()?.to_str()?;
     let project = session_dir.parent()?;
-    Some(SessionRef::new(
-        sid,
-        Harness::Claude,
-        project.join(format!("{sid}.jsonl")),
-    ))
+    Some(SessionRef::new(sid, Harness::Claude, super::sidecar::transcript_in(project, sid)))
 }
 
 fn real_dir_id(path: &Path) -> Option<FileId> {
@@ -139,7 +155,7 @@ impl ProjectAgents {
                     let fname = entry.file_name();
                     if let Some(name) = fname.to_str().filter(|n| is_agent_jsonl(n)) {
                         places
-                            .entry(Path::new("subagents").join(name))
+                            .entry(plain_below(&Path::new("subagents").join(name)))
                             .or_default()
                             .push(session_dir.clone());
                     }
@@ -174,7 +190,7 @@ impl ProjectAgents {
                         let fname = entry.file_name();
                         if let Some(name) = fname.to_str().filter(|n| is_agent_jsonl(n)) {
                             let below = Path::new("subagents").join("workflows").join(&run_name).join(name);
-                            places.entry(below).or_default().push(session_dir.clone());
+                            places.entry(plain_below(&below)).or_default().push(session_dir.clone());
                         }
                     }
                 }
@@ -188,7 +204,7 @@ impl ProjectAgents {
     }
 
     fn holders(&self, below: &Path) -> &[PathBuf] {
-        self.places.get(below).map_or(&[], Vec::as_slice)
+        self.places.get(&plain_below(below)).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -419,7 +435,7 @@ impl CandidateSet {
         let loaded: Vec<(PathBuf, Arc<Segment>)> = holders
             .iter()
             .filter_map(|dir| {
-                let p = dir.join(below);
+                let p = segment_at(dir, &plain_below(below));
                 Some((p.clone(), scan_segment(&p)?))
             })
             .collect();
@@ -588,14 +604,14 @@ pub(super) fn predecessors_with_probe(path: &Path, probe: Option<&mut Probe>) ->
 
 /// The meta written at the spawn: `path`'s own when present, else the oldest segment's.
 pub(super) fn meta(path: &Path) -> PathBuf {
-    let own = path.with_extension("meta.json");
+    let own = super::sidecar::meta_path(path);
     if own.is_file() {
         return own;
     }
     let all = runs(path);
     if all.len() > 1 {
         if let Some(root) = all.first() {
-            return root.path.with_extension("meta.json");
+            return super::sidecar::meta_path(&root.path);
         }
     }
     own
@@ -643,7 +659,7 @@ fn read_meta_object(path: &Path) -> anyhow::Result<serde_json::Map<String, serde
 /// object when both `root` and `own` exist. Symlinked or non-regular local `.meta.json` files are
 /// refused.
 pub(super) fn meta_spec(jsonl_path: &Path) -> anyhow::Result<Option<MetaSpec>> {
-    let own = jsonl_path.with_extension("meta.json");
+    let own = super::sidecar::meta_path(jsonl_path);
     let own_present = match fs::symlink_metadata(&own) {
         Ok(md) => {
             anyhow::ensure!(
@@ -659,7 +675,7 @@ pub(super) fn meta_spec(jsonl_path: &Path) -> anyhow::Result<Option<MetaSpec>> {
 
     let all = runs(jsonl_path);
     let root_meta = if all.len() > 1 {
-        let candidate = all[0].path.with_extension("meta.json");
+        let candidate = super::sidecar::meta_path(&all[0].path);
         if candidate != own && fs::symlink_metadata(&candidate).is_ok_and(|md| md.file_type().is_file()) {
             Some(candidate)
         } else {

@@ -45,7 +45,7 @@ mod record;
 pub use emit::emit;
 pub(crate) use emit::emit_staged;
 
-use super::store::{bytes::ByteSource, jsonl};
+use super::store::jsonl;
 use super::wire::openai;
 use super::{parse_ts, Adapter};
 use crate::ir::*;
@@ -838,7 +838,7 @@ pub(crate) fn with_decoded<T>(rollout: &Rollout, f: impl FnOnce() -> T) -> T {
 
 impl Rollout {
     fn open(path: &Path) -> Result<Self> {
-        let input = jsonl::Read::open(path)?;
+        let input = jsonl::Read::open_raw(path)?;
         let source = input.source().clone();
         let decoded = DECODED.with(|decoded| {
             decoded
@@ -850,21 +850,8 @@ impl Rollout {
         if let Some(rollout) = decoded {
             return Ok(rollout);
         }
-        if !is_zst_path(path) {
-            return Ok(Self { input: Arc::new(input) });
-        }
-        let backing = Arc::new(ByteSource::arena()?);
-        let (offset, len) = backing.append(|writer| {
-            let bytes = input.reader()?;
-            let mut bytes = super::store::zst::decoder(bytes)
-                .map_err(|e| anyhow::anyhow!("zstd header of {}: {e}", path.display()))?;
-            std::io::copy(&mut bytes, &mut { writer })?;
-            Ok(())
-        })?;
-        source.check()?;
-        debug_assert_eq!(offset, 0);
         Ok(Self {
-            input: Arc::new(input.decoded(backing, len)),
+            input: Arc::new(input.decode()?),
         })
     }
 

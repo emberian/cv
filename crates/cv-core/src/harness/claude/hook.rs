@@ -54,17 +54,15 @@ pub(super) fn hook_event(v: &Value) -> Result<Option<Event>> {
     }))
 }
 
-/// `subagents/agent-<id>.jsonl` beside the parent, else the `Workflow` run's copy.
+/// `subagents/agent-<id>.jsonl` (or its compressed `.jsonl.zst`) beside the parent, else the
+/// `Workflow` run's copy.
 pub(super) fn agent_transcript(parent: &Path, agent_session: &str, workflow: Option<&str>) -> Option<PathBuf> {
     let bare = agent_session.strip_prefix("agent-")?;
     let dir = super::sidecar::subagents_dir(parent)?;
-    let direct = dir.join(format!("agent-{bare}.jsonl"));
+    let stem = format!("agent-{bare}");
+    let direct = super::sidecar::transcript_in(&dir, &stem);
     if direct.exists() {
         return Some(direct);
     }
-    Some(
-        dir.join("workflows")
-            .join(workflow?)
-            .join(format!("agent-{bare}.jsonl")),
-    )
+    Some(super::sidecar::transcript_in(&dir.join("workflows").join(workflow?), &stem))
 }
