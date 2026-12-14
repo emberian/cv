@@ -26,11 +26,7 @@ pub fn session_stale_reads(
     session: &crate::Session,
     source: &SessionRef,
 ) -> Result<Vec<crate::events::workspace::StaleRead>> {
-    let agent = source
-        .path
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix("agent-"));
+    let agent = crate::harness::transcript_stem(&source.path).and_then(|n| n.strip_prefix("agent-"));
     // Receipts from a sub-agent with a session of its own are keyed by its parent and agent seat.
     let own_session = |agent: &str| crate::harness::rootless(source.harness).and_then(|a| a.agent_session_id(agent));
     let (parent, seat) = match (session.lineage.parent.as_deref(), agent) {
