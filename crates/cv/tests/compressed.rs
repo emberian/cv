@@ -46,23 +46,26 @@ fn compress_tree(dir: &Path) {
     }
 }
 
-/// Output with the world's own base dir and the compressed suffix spelled the same in both twins,
-/// without the pretty-printed lines that name the bytes on disk (`size_bytes`, `session_key`):
+/// [`spelled`], without the pretty-printed lines that name the bytes on disk (`size_bytes`, `session_key`):
 /// a compressed file is smaller, by design.
 fn same(w: &World, out: &str) -> String {
-    out.replace(&w.base.display().to_string(), "<BASE>")
-        .replace(".jsonl.zst", ".jsonl")
+    spelled(w, out)
         .lines()
         .filter(|l| !l.contains("\"size_bytes\": ") && !l.contains("\"session_key\": "))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// `out` with the world's base dir and the compressed suffix spelled the same in both twins.
+fn spelled(w: &World, out: &str) -> String {
+    out.replace(&w.base.display().to_string(), "<BASE>").replace(".jsonl.zst", ".jsonl")
+}
+
 /// `ls --json` rows without `size_bytes` (a compressed file is smaller, by design) or the
 /// `session_key` that names the bytes on disk.
 fn rows(w: &World, args: &[&str]) -> Vec<Value> {
     let (out, _) = w.cv_ok(args);
-    let mut rows: Vec<Value> = serde_json::from_str(&same(w, out.trim())).expect("ls --json is JSON");
+    let mut rows: Vec<Value> = serde_json::from_str(&spelled(w, out.trim())).expect("ls --json is JSON");
     for row in &mut rows {
         row.as_object_mut().unwrap().remove("size_bytes");
         row.as_object_mut().unwrap().remove("session_key");
