@@ -1757,6 +1757,14 @@ pub(crate) fn assert_windowed_models(adapter: &dyn Adapter) {
 }
 
 /// Entries of an optional side directory. Only a missing directory is empty.
+/// A transcript's name without its format extension or the `.zst` a cold-file compressor adds:
+/// `<id>` for `<id>.jsonl` and for `<id>.jsonl.zst` alike.
+pub(crate) fn transcript_stem(path: &std::path::Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    Some(name.rsplit_once('.').map_or(name, |(stem, _)| stem)).filter(|s| !s.is_empty())
+}
+
 pub(crate) fn side_entries(path: &std::path::Path) -> Result<Vec<std::fs::DirEntry>> {
     use anyhow::Context;
     match std::fs::read_dir(path) {
