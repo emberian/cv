@@ -46,9 +46,16 @@ fn compress_tree(dir: &Path) {
     }
 }
 
-/// Output with the world's own base dir and the compressed suffix spelled the same in both twins.
+/// Output with the world's own base dir and the compressed suffix spelled the same in both twins,
+/// without the pretty-printed lines that name the bytes on disk (`size_bytes`, `session_key`):
+/// a compressed file is smaller, by design.
 fn same(w: &World, out: &str) -> String {
-    out.replace(&w.base.display().to_string(), "<BASE>").replace(".jsonl.zst", ".jsonl")
+    out.replace(&w.base.display().to_string(), "<BASE>")
+        .replace(".jsonl.zst", ".jsonl")
+        .lines()
+        .filter(|l| !l.contains("\"size_bytes\": ") && !l.contains("\"session_key\": "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `ls --json` rows without `size_bytes` (a compressed file is smaller, by design) or the
