@@ -39,8 +39,17 @@ fn compress_tree(dir: &Path) {
             let bytes = fs::read(&path).unwrap();
             let mtime = fs::metadata(&path).unwrap().modified().unwrap();
             let zst = path.with_extension("jsonl.zst");
-            fs::write(&zst, ruzstd::encoding::compress_to_vec(bytes.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)).unwrap();
-            fs::File::options().write(true).open(&zst).unwrap().set_modified(mtime).unwrap();
+            fs::write(
+                &zst,
+                ruzstd::encoding::compress_to_vec(bytes.as_slice(), ruzstd::encoding::CompressionLevel::Fastest),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&zst)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
             fs::remove_file(&path).unwrap();
         }
     }
@@ -58,7 +67,8 @@ fn same(w: &World, out: &str) -> String {
 
 /// `out` with the world's base dir and the compressed suffix spelled the same in both twins.
 fn spelled(w: &World, out: &str) -> String {
-    out.replace(&w.base.display().to_string(), "<BASE>").replace(".jsonl.zst", ".jsonl")
+    out.replace(&w.base.display().to_string(), "<BASE>")
+        .replace(".jsonl.zst", ".jsonl")
 }
 
 /// `ls --json` rows without `size_bytes` (a compressed file is smaller, by design) or the
@@ -81,7 +91,10 @@ fn a_compressed_claude_session_reads_as_its_plain_twin() {
     plant(&packed);
     compress_tree(&packed.proj);
     assert!(packed.proj.join("alphasess.jsonl.zst").is_file());
-    assert!(packed.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl.zst")).is_file());
+    assert!(packed
+        .proj
+        .join(format!("alphasess/subagents/agent-{AGENT}.jsonl.zst"))
+        .is_file());
     assert!(!packed.transcript("alphasess").exists());
 
     let listed = rows(&packed, &["ls", "--json"]);
@@ -131,5 +144,8 @@ fn a_plain_transcript_beside_its_compressed_copy_is_the_one_listed() {
     let beta = raw.iter().find(|r| r["id"] == "betasess").expect("betasess listed");
     assert!(beta["path"].as_str().unwrap().ends_with("betasess.jsonl"), "{out}");
     let alpha = raw.iter().find(|r| r["id"] == "alphasess").expect("alphasess listed");
-    assert!(alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"), "{out}");
+    assert!(
+        alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"),
+        "{out}"
+    );
 }

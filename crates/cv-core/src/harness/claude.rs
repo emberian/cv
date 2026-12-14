@@ -663,7 +663,11 @@ impl Adapter for Claude {
             .flat_map(|root| super::walk_dir_bulk(root, 2, 2, false, &mut walk_errors))
             // `cv prune` writes a `<id>.flat.jsonl` sidecar next to the session it creates; it has the
             // `.jsonl` extension but is NOT a session (it holds stashed tool payloads), so exclude it.
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(sidecar::is_transcript_name))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(sidecar::is_transcript_name)
+            })
             .collect();
         sidecar::prefer_plain(&mut paths);
         let mut found: crate::Discovered =

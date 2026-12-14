@@ -64,5 +64,8 @@ pub(super) fn agent_transcript(parent: &Path, agent_session: &str, workflow: Opt
     if direct.exists() {
         return Some(direct);
     }
-    Some(super::sidecar::transcript_in(&dir.join("workflows").join(workflow?), &stem))
+    Some(super::sidecar::transcript_in(
+        &dir.join("workflows").join(workflow?),
+        &stem,
+    ))
 }

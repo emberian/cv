@@ -101,7 +101,11 @@ pub(super) fn owner(path: &Path) -> Option<SessionRef> {
     let (session_dir, _) = place(path)?;
     let sid = session_dir.file_name()?.to_str()?;
     let project = session_dir.parent()?;
-    Some(SessionRef::new(sid, Harness::Claude, super::sidecar::transcript_in(project, sid)))
+    Some(SessionRef::new(
+        sid,
+        Harness::Claude,
+        super::sidecar::transcript_in(project, sid),
+    ))
 }
 
 fn real_dir_id(path: &Path) -> Option<FileId> {
