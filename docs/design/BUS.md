@@ -137,6 +137,8 @@ sends its spool again later.
 | `cv-core/src/bus/client.rs` | what a verb calls |
 | `cv/src/cmd/bus.rs` | the verbs and their text and `--json` output |
 | `cv/src/cmd/bus/caller.rs` | which agent is calling |
+| `cv/src/cmd/bus/calls.rs` | the hook's notes on sub-agents' commands |
+| `cv-core/src/bus/joined.rs` | who joined from this machine |
 
 Unix only for now. `client.rs` is the seam the verbs are written against:
 
@@ -160,14 +162,21 @@ Each verb is a new process, so `caller.rs` looks for what outlives it. Seen on m
 - **Session.** Only that harness's own variable: `CLAUDE_CODE_SESSION_ID` if `CLAUDE_PID` is that
   process, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`.
 - **Name.** `join` records the name and incarnation in `bus/agents/<pid>-<start>.json`. A Codex
-  thread or an Antigravity conversation is then known by its session. Claude Code sub-agents have
-  their parent's process and session, so once a session has sub-agents (their transcripts exist
-  before their first command) every call from it must say `--as <name>`, and a name already joined
-  from that process is refused to a second `join`.
+  thread or an Antigravity conversation is then known by its session.
+- **Claude Code sub-agents** have their parent's process and session, and nothing in their shell names
+  them. `cv hooks install claude --bus` adds a `PreToolUse` hook that is told the sub-agent and the
+  command, and notes both in `bus/calls/`. A verb takes the note whose command its shell is running.
+  The same command from two agents at the same moment cannot be told apart, and is refused. Without
+  the hook, once a session has sub-agents (their transcripts exist before their first command) every
+  call from it must say `--as <name>`. No sub-agent may use another's name; the main conversation may,
+  to run `cv bus done --as <name>` for one that has ended.
 - **What stays unseen.** When one of several agents in a process ends without `done`, the process
   lives on: its leases run to their TTL and its questions stay open. The overview names the agents
-  that share a process. The parent may run `cv bus done --as <name>` for it.
-- Codex's default sandbox denies sockets, so the bus works there only in commands run outside it.
+  that share a process.
+- **Codex's sandbox** denies sockets. `cv hooks install codex --bus` writes `rules/cv-bus.rules`, which
+  lets the agent verbs run outside it. Checked with 0.179.0: only when the whole command is made of
+  such verbs. With a redirection, a here-document, a substitution, a variable set in front or any other
+  command beside it, all of it stays inside. `hub`, `place` and `bridge` are not in the rule.
 
 ## Exit codes
 

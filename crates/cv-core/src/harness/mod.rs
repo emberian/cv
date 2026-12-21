@@ -928,6 +928,23 @@ pub trait Adapter: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the conversation in `transcript` is between turns, from what was written after byte
+    /// `from`. Default: the store does not say.
+    fn turn(&self, _transcript: &std::path::Path, _from: u64) -> Result<Option<crate::lanes::Turn>> {
+        Ok(None)
+    }
+
+    /// The same for a sub-agent, as its parent's transcript tells it: ends that leave no trace in the
+    /// sub-agent's own. Default: the parent does not say.
+    fn turn_by_parent(
+        &self,
+        _parent: &std::path::Path,
+        _agent: &str,
+        _from: u64,
+    ) -> Result<Option<crate::lanes::Turn>> {
+        Ok(None)
+    }
+
     /// The last status notice `parent`'s own records give each sub-agent, by agent id. Default:
     /// the parent records none.
     fn task_notices(

@@ -77,9 +77,14 @@ pub(crate) enum HooksCmd {
         /// raw harness transcript folder.
         #[arg(long, conflicts_with_all = ["retired", "receipts"])]
         nudge: bool,
+        /// Install only what `cv bus` needs. Claude Code: `cv hook bus` (PreToolUse on Bash) notes
+        /// which sub-agent runs a `cv bus` command, so that none has to say `--as`. Codex: a rule
+        /// that lets the bus's agent verbs, and nothing else, run outside the sandbox.
+        #[arg(long, conflicts_with_all = ["retired", "receipts", "hint", "no_hint", "nudge"])]
+        bus: bool,
     },
     /// Delete exactly the entries `install` wrote (and the copied skill), nothing else.
-    /// `--retired`, `--receipts`, `--hint`, and `--nudge` delete only those opt-in entries.
+    /// `--retired`, `--receipts`, `--hint`, `--nudge` and `--bus` delete only those opt-in entries.
     Remove {
         #[arg(default_value = "claude")]
         harness: String,
@@ -96,6 +101,9 @@ pub(crate) enum HooksCmd {
         /// Delete only the PreToolUse transcript-grep nudge (`cv hook nudge`).
         #[arg(long, conflicts_with_all = ["retired", "receipts"])]
         nudge: bool,
+        /// Delete only what `install --bus` wrote.
+        #[arg(long, conflicts_with_all = ["retired", "receipts", "hint", "nudge"])]
+        bus: bool,
     },
     /// Print what `install` would change: each entry present / missing, the skill, the settings path.
     Show {
@@ -141,6 +149,9 @@ pub(crate) enum HookName {
     /// `PreToolUse` (opt-in, `cv hooks install --nudge`): inject cv's compact verb map as
     /// `additionalContext` (never denying) when a search or shell call targets a transcript folder.
     Nudge,
+    /// `PreToolUse` matcher `Bash` (opt-in, `cv hooks install --bus`): note which sub-agent runs a
+    /// `cv bus` command. Says nothing to the harness, whatever happens.
+    Bus,
 }
 
 impl HookName {
@@ -155,6 +166,7 @@ impl HookName {
             HookName::Receipt => "receipt",
             HookName::Hint => "hint",
             HookName::Nudge => "nudge",
+            HookName::Bus => "bus",
         }
     }
     pub(crate) fn parse(s: &str) -> Option<HookName> {
@@ -168,6 +180,7 @@ impl HookName {
             HookName::Receipt,
             HookName::Hint,
             HookName::Nudge,
+            HookName::Bus,
         ]
         .into_iter()
         .find(|n| n.as_str() == s)
@@ -283,6 +296,83 @@ const CODEX_NUDGE: Spec = Spec {
     asynchronous: false,
 };
 
+/// Opt-in note of which sub-agent runs a `cv bus` command, Claude only (`cv hooks install --bus`).
+/// It must have ended when the command begins, so it is not asynchronous.
+const BUS: Spec = Spec {
+    event: "PreToolUse",
+    matcher: Some("Bash"),
+    name: HookName::Bus,
+    asynchronous: false,
+};
+
+/// Codex's counterpart is a file of its own under `rules/`, all of whose `*.rules` Codex reads.
+const BUS_RULE_FILE: &str = "cv-bus.rules";
+
+fn bus_rule() -> String {
+    let verbs: Vec<String> = super::bus::AGENT_VERBS.iter().map(|v| format!("{v:?}")).collect();
+    format!(
+        "# Written by `cv hooks install codex --bus`; `cv hooks remove codex --bus` deletes it.\n\
+         # The bus is a local socket, which the sandbox denies. These verbs talk to it and write only\n\
+         # cv's own bus files. `hub`, `place` and `bridge` run processes and are left out.\n\
+         prefix_rule(\n    pattern = [\"cv\", \"bus\", [{}]],\n    decision = \"allow\",\n    \
+         justification = \"cv bus: messages and locks between agents\",\n)\n",
+        verbs.join(", ")
+    )
+}
+
+fn bus_needs(harness: Harness) -> Option<BusNeeds> {
+    host(harness).map(|h| h.bus)
+}
+
+/// Where Codex reads the rule: `None` for a harness that needs none.
+fn bus_rule_path(harness: Harness, scope: Scope) -> Result<Option<PathBuf>> {
+    if bus_needs(harness) != Some(BusNeeds::Rule) {
+        return Ok(None);
+    }
+    let (settings, _) = paths(harness, scope)?;
+    Ok(settings.parent().map(|dir| dir.join("rules").join(BUS_RULE_FILE)))
+}
+
+fn install_bus(harness: Harness, scope: Scope) -> Result<()> {
+    let Some(path) = bus_rule_path(harness, scope)? else {
+        return install_settings_only(
+            harness,
+            scope,
+            |s, exe| with_single_spec(harness, s, exe, &BUS),
+            "the bus hook is already",
+            "the bus hook (PreToolUse, Bash)",
+            Some("(takes effect in new sessions; `cv hooks remove --bus` deletes it)"),
+        );
+    };
+    let rule = bus_rule();
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(rule.as_str()) {
+        println!(
+            "cv hooks: the bus rule is already in {}; nothing written",
+            home_rel(&path)
+        );
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    publish_hook_file(&path, &rule)?;
+    println!("cv hooks: installed the bus rule → {}", home_rel(&path));
+    println!(
+        "  (new Codex sessions run `cv bus <verb>` outside the sandbox when it is the whole command, without \
+         redirections; `cv hooks remove codex --bus` deletes it)"
+    );
+    Ok(())
+}
+
+/// Delete the rule file, if it is there. `Some(path)` when it was.
+fn remove_bus_rule(harness: Harness, scope: Scope) -> Result<Option<PathBuf>> {
+    let Some(path) = bus_rule_path(harness, scope)?.filter(|p| p.exists()) else {
+        return Ok(None);
+    };
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    Ok(Some(path))
+}
+
 fn nudge_spec(harness: Harness) -> &'static Spec {
     host(harness).and_then(|h| h.nudge).unwrap_or(&NUDGE)
 }
@@ -318,6 +408,16 @@ struct Host {
     receipts: bool,
     /// PreToolUse payloads carry sub-agent `agent_id` for the retired-agent guard.
     retired_guard: bool,
+    bus: BusNeeds,
+}
+
+/// What `cv bus` needs of a harness (`cv hooks install --bus`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusNeeds {
+    /// Sub-agents share a process and a session: the hook [`BUS`] tells them apart.
+    Hook,
+    /// The sandbox denies the socket: a rule lets the agent verbs out ([`bus_rule`]).
+    Rule,
 }
 
 /// The one per-harness table of `cv hooks`: `None` for a harness with no verified hook contract.
@@ -334,6 +434,7 @@ fn host(h: Harness) -> Option<Host> {
             policy: true,
             receipts: true,
             retired_guard: true,
+            bus: BusNeeds::Hook,
         }),
         Harness::Codex => Some(Host {
             harness: h,
@@ -346,6 +447,7 @@ fn host(h: Harness) -> Option<Host> {
             policy: false,
             receipts: true,
             retired_guard: true,
+            bus: BusNeeds::Rule,
         }),
         Harness::Grok
         | Harness::OpenCode
@@ -654,7 +756,7 @@ fn strip_where(settings: &mut Value, selected: impl Fn(HookName) -> bool) {
     for ev in SPECS
         .iter()
         .chain(RECEIPTS.iter())
-        .chain([&RETIRED, &HINT, &NUDGE])
+        .chain([&RETIRED, &HINT, &NUDGE, &BUS])
         .map(|s| s.event)
         .collect::<std::collections::BTreeSet<_>>()
     {
@@ -720,7 +822,12 @@ fn with_ours_opts(harness: Harness, settings: Value, exe: &str, include_hint: bo
         harness,
         settings,
         exe,
-        |n| !matches!(n, HookName::Retired | HookName::Receipt | HookName::Nudge),
+        |n| {
+            !matches!(
+                n,
+                HookName::Retired | HookName::Receipt | HookName::Nudge | HookName::Bus
+            )
+        },
         specs(harness).filter(|s| include_hint || s.name != HookName::Hint),
     )
 }
@@ -750,6 +857,9 @@ fn opt_in_specs(harness: Harness) -> Vec<(&'static Spec, &'static str)> {
         }
     }
     out.push((nudge_spec(harness), "--nudge"));
+    if bus_needs(harness) == Some(BusNeeds::Hook) {
+        out.push((&BUS, "--bus"));
+    }
     out
 }
 
@@ -876,6 +986,28 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
         HooksCmd::Install {
             harness,
             scope,
+            bus: true,
+            ..
+        } => install_bus(hook_harness(&harness)?, scope),
+        HooksCmd::Remove {
+            harness,
+            scope,
+            bus: true,
+            ..
+        } => {
+            let known = hook_harness(&harness)?;
+            match remove_bus_rule(known, scope)? {
+                Some(path) => println!("cv hooks: removed the bus rule {}", home_rel(&path)),
+                None if bus_needs(known) == Some(BusNeeds::Rule) => {
+                    println!("cv hooks: no bus rule here; nothing removed")
+                }
+                None => return remove_selected(&harness, scope, |n| n == HookName::Bus, "bus hook", "bus hook"),
+            }
+            Ok(())
+        }
+        HooksCmd::Install {
+            harness,
+            scope,
             receipts: true,
             ..
         } => {
@@ -943,6 +1075,7 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
             hint,
             no_hint,
             nudge,
+            bus: false,
         } => {
             let harness = hook_harness(&harness)?;
             if hint || nudge {
@@ -1012,6 +1145,7 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
             receipts: false,
             hint,
             nudge,
+            bus: false,
         } => {
             if hint || nudge {
                 let mut labels = Vec::new();
@@ -1046,6 +1180,9 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                     let _ = std::fs::remove_dir(dir); // only if empty
                 }
                 removed.push(format!("skill {}", home_rel(&skill_path)));
+            }
+            if let Some(path) = remove_bus_rule(harness, scope)? {
+                removed.push(format!("bus rule {}", home_rel(&path)));
             }
             if removed.is_empty() {
                 println!(
@@ -1087,7 +1224,12 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                 (HookName::Retired, true),
                 (HookName::Receipt, true),
                 (HookName::Nudge, true),
+                (HookName::Bus, true),
             ];
+            let bus_rule_path = bus_rule_path(harness, scope)?;
+            let bus_rule_present = bus_rule_path
+                .as_ref()
+                .map(|path| std::fs::read_to_string(path).ok().as_deref() == Some(bus_rule().as_str()));
             let hook_summary: Vec<Value> = all_hook_names
                 .iter()
                 .map(|&(hname, is_opt)| {
@@ -1102,10 +1244,11 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                         specs(harness).filter(|s| s.name == hname).collect()
                     };
                     let map = if is_opt { &have_opt } else { &have };
-                    let is_installed = !relevant.is_empty()
-                        && relevant
-                            .iter()
-                            .all(|s| map.get(&(s.event, s.matcher, s.name)) == Some(&want));
+                    let is_installed = hname == HookName::Bus && bus_rule_present == Some(true)
+                        || !relevant.is_empty()
+                            && relevant
+                                .iter()
+                                .all(|s| map.get(&(s.event, s.matcher, s.name)) == Some(&want));
                     json!({
                         "hook": hname.as_str(),
                         "opt_in": is_opt,
@@ -1166,6 +1309,10 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                 if needs_trust(harness) {
                     out["trust"] = json!(trust_summary(&trust, scope));
                 }
+                if let (Some(path), Some(present)) = (&bus_rule_path, bus_rule_present) {
+                    out["bus_rule_path"] = json!(path);
+                    out["bus_rule_present"] = json!(present);
+                }
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
@@ -1195,6 +1342,14 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                     .map(|t| format!(" · {}", t.trust.as_str()))
                     .unwrap_or_default();
                 println!("  {mark} {:<17}{matcher:<18} {want}{suffix}{trust}", s.event);
+            }
+            if let (Some(path), Some(present)) = (&bus_rule_path, bus_rule_present) {
+                let mark = match present {
+                    true => "✓",
+                    false if path.exists() => "~",
+                    false => "-",
+                };
+                println!("  {mark} bus rule {} (opt-in --bus)", home_rel(path));
             }
             println!(
                 "  {} skill {}",
@@ -1418,7 +1573,7 @@ fn invalid_frame(name: HookName, parse_err: Option<&serde_json::Error>) {
         );
     } else if !matches!(
         name,
-        HookName::Compact | HookName::Start | HookName::Decisions | HookName::Lane | HookName::Hint
+        HookName::Compact | HookName::Start | HookName::Decisions | HookName::Lane | HookName::Hint | HookName::Bus
     ) {
         match parse_err {
             Some(e) => eprintln!(
@@ -1558,6 +1713,13 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
         println!("{}", context("SessionStart", VERB_HINT.to_string()));
         return Ok(());
     }
+    if name == HookName::Bus {
+        // A note that cannot be written costs the agent a `--as`, never its command.
+        if bus_needs(harness) == Some(BusNeeds::Hook) {
+            let _ = super::bus::hook(&payload);
+        }
+        return Ok(());
+    }
     if name == HookName::Nudge {
         if let Some(v) = hook_nudge(&payload) {
             println!("{v}");
@@ -1605,7 +1767,8 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
             | HookName::Decisions
             | HookName::Lane
             | HookName::Hint
-            | HookName::Nudge => unreachable!(),
+            | HookName::Nudge
+            | HookName::Bus => unreachable!(),
             HookName::Edit => hook_edit(&event, &payload),
             HookName::Retired => hook_retired(&event, &payload),
             HookName::Receipt => hook_receipt(&event, &payload),
@@ -2274,6 +2437,41 @@ mod tests {
     }
 
     #[test]
+    fn the_bus_hook_survives_a_reinstall_and_the_codex_rule_is_a_file_of_its_own() {
+        let world = crate::test_world("hooks-bus");
+        let _ = &world;
+        let exe = "/opt/cv/bin/cv";
+        let with = with_single_spec(Harness::Claude, json!({"model": "x"}), exe, &BUS);
+        assert_eq!(
+            with["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/opt/cv/bin/cv hook bus --harness claude"
+        );
+        let all = with_ours(Harness::Claude, with.clone(), exe);
+        assert_eq!(present_specs([&BUS].into_iter(), &all).len(), 1);
+        let mut gone = with;
+        strip_where(&mut gone, |n| n == HookName::Bus);
+        assert_eq!(gone, json!({"model": "x"}));
+
+        assert_eq!(bus_rule_path(Harness::Claude, Scope::User).unwrap(), None);
+        let path = bus_rule_path(Harness::Codex, Scope::User).unwrap().unwrap();
+        assert!(path.ends_with("rules/cv-bus.rules"));
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("default.rules"), "# a person's\n").unwrap();
+        install_bus(Harness::Codex, Scope::User).unwrap();
+        let rule = std::fs::read_to_string(&path).unwrap();
+        assert!(rule.contains(r#"["cv", "bus", ["overview", "join""#), "{rule}");
+        for process in ["hub", "place", "bridge"] {
+            assert!(!rule.contains(&format!("{process:?}")), "{rule}");
+        }
+        assert_eq!(
+            remove_bus_rule(Harness::Codex, Scope::User).unwrap(),
+            Some(path.clone())
+        );
+        assert!(!path.exists() && dir.join("default.rules").exists());
+    }
+
+    #[test]
     fn receipt_log_installs_on_both_events_and_survives_a_reinstall() {
         let theirs =
             json!({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh"}]}]}});
@@ -2349,6 +2547,7 @@ mod tests {
             hint: false,
             no_hint: false,
             nudge: false,
+            bus: false,
         })
         .unwrap();
         let mut held = String::new();

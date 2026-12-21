@@ -8,6 +8,8 @@
 pub mod client;
 #[cfg(unix)]
 pub mod hub;
+#[cfg(unix)]
+pub mod joined;
 mod model;
 #[cfg(unix)]
 pub mod place;

@@ -390,6 +390,14 @@ impl Adapter for Claude {
         Ok(Some(subagent_end(transcript)?))
     }
 
+    fn turn(&self, transcript: &Path, from: u64) -> Result<Option<crate::lanes::Turn>> {
+        turn(transcript, from, own_turn).map(Some)
+    }
+
+    fn turn_by_parent(&self, parent: &Path, agent: &str, from: u64) -> Result<Option<crate::lanes::Turn>> {
+        turn(parent, from, |head| returned_agent(head, agent)).map(Some)
+    }
+
     fn task_notices(&self, parent: &SessionRef) -> Result<std::collections::HashMap<String, TaskNotice>> {
         task_notices(&parent.path)
     }
@@ -1726,6 +1734,102 @@ pub fn subagent_end(path: &std::path::Path) -> Result<SubagentEnd> {
         })?;
     }
     Ok(end)
+}
+
+/// The last record after `from` of which `says` tells whether a turn was over with it.
+fn turn(path: &Path, from: u64, says: impl Fn(&record::Head) -> Result<Option<bool>>) -> Result<crate::lanes::Turn> {
+    let mut turn = crate::lanes::Turn {
+        read_to: from,
+        last: None,
+    };
+    jsonl::Read::open(path)?.lines(from, |line| {
+        // A record still being written is read when it is whole.
+        if !line.complete {
+            return Ok(Flow::Stop);
+        }
+        turn.read_to = line.end;
+        let head = line
+            .view
+            .map(|view| record::Head::parse(view, record::Demand::Turn))
+            .transpose()?
+            .flatten();
+        if let Some(head) = head {
+            if let Some(over) = says(&head)? {
+                if let Some(at) = head.top.string("timestamp")?.as_deref().and_then(parse_ts) {
+                    turn.last = Some((at, over));
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    })?;
+    Ok(turn)
+}
+
+/// Seen with 2.1.354, where hooks tell only of the first: a turn ends with a reply that asks for no
+/// tool; an API error notice; or, when a person or `TaskStop` ended it, an interruption notice.
+fn own_turn(head: &record::Head) -> Result<Option<bool>> {
+    let flag =
+        |key: &str| -> Result<bool> { Ok(head.top.get(key).map(|v| v.as_bool()).transpose()?.flatten() == Some(true)) };
+    if !matches!(head.ty.as_str(), "user" | "assistant") {
+        return Ok(None);
+    }
+    let Some(message) = head
+        .top
+        .get("message")
+        .map(|m| super::store::document::Fields::parse(m, &["content", "stop_reason"]))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let mut last_text = None;
+    let mut last_type = None;
+    if let Some(content) = message.get("content") {
+        if content.is_string()? {
+            last_text = crate::projection::string_prefix(content, 64)?;
+        } else if let Some(blocks) = content.array()? {
+            for block in blocks {
+                if let Some(block) = super::store::document::Fields::parse(block?, &["type", "text"])? {
+                    last_type = block.string("type")?;
+                    last_text = block
+                        .get("text")
+                        .map(|t| crate::projection::string_prefix(t, 64))
+                        .transpose()?
+                        .flatten();
+                }
+            }
+        }
+    }
+    let text = last_text.as_deref().unwrap_or_default();
+    if head.ty == "user" {
+        // What a slash command leaves behind starts no turn.
+        // (`isMeta` does not tell: the message that resumes a sub-agent carries it too.)
+        if ["<command-", "<local-command-"].iter().any(|tag| text.starts_with(tag)) {
+            return Ok(None);
+        }
+        return Ok(Some(text.starts_with("[Request interrupted by user")));
+    }
+    if flag("isApiErrorMessage")? {
+        return Ok(Some(true));
+    }
+    // One record for each block: the thinking of a last reply comes before its text.
+    let stop = message.string("stop_reason")?;
+    Ok(Some(
+        last_type.as_deref() == Some("text") && !matches!(stop.as_deref(), None | Some("tool_use" | "pause_turn")),
+    ))
+}
+
+/// A foreground `Agent` call that came back. At its turn limit a sub-agent's own transcript just ends.
+fn returned_agent(head: &record::Head, agent: &str) -> Result<Option<bool>> {
+    let Some(result) = head.top.get("toolUseResult").filter(|_| head.ty == "user") else {
+        return Ok(None);
+    };
+    let Some(fields) = super::store::document::Fields::parse(result, &["status", "agentId"])? else {
+        return Ok(None);
+    };
+    let returned =
+        fields.string("agentId")?.as_deref() == Some(agent) && fields.string("status")?.as_deref() == Some("completed");
+    Ok(returned.then_some(true))
 }
 
 /// Scan a parent transcript for `<task-notification>` records and reduce them to the last notice

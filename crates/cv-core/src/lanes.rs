@@ -1195,6 +1195,72 @@ pub struct SubagentEnd {
     pub api_error: Option<ApiErrorNotice>,
 }
 
+/// What a stretch of a transcript says of its conversation's turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// Where the next read starts.
+    pub read_to: u64,
+    /// The last record that says anything: when, and whether the turn was over with it.
+    pub last: Option<(DateTime<Utc>, bool)>,
+}
+
+/// Follows one conversation from a point in its transcript, reading each byte once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnWatch {
+    pub harness: crate::ir::Harness,
+    pub transcript: PathBuf,
+    /// A sub-agent's id, and its parent's transcript.
+    pub parent: Option<(String, PathBuf)>,
+    from: u64,
+    parent_from: u64,
+    /// The last word of its own transcript: when, and whether the turn was over with it.
+    own: Option<(DateTime<Utc>, bool)>,
+    /// When the parent's records last showed the sub-agent back.
+    returned: Option<DateTime<Utc>>,
+}
+
+impl TurnWatch {
+    /// Watch from the present end of the transcripts on.
+    pub fn from_now(harness: crate::ir::Harness, transcript: PathBuf, parent: Option<(String, PathBuf)>) -> Self {
+        let len = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+        Self {
+            from: len(&transcript),
+            parent_from: parent.as_ref().map_or(0, |(_, path)| len(path)),
+            harness,
+            transcript,
+            parent,
+            own: None,
+            returned: None,
+        }
+    }
+
+    /// Whether the conversation has stopped and waits to be resumed. A transcript that has not grown
+    /// costs one `stat`.
+    pub fn has_stopped(&mut self) -> Result<bool> {
+        let Some(adapter) = crate::harness::rootless(self.harness) else {
+            return Ok(false);
+        };
+        let grown = |path: &PathBuf, from: u64| std::fs::metadata(path).is_ok_and(|m| m.len() > from);
+        // The parent first: a sub-agent resumed in between is then seen as resumed.
+        if let Some((agent, path)) = &self.parent {
+            if grown(path, self.parent_from) {
+                if let Some(turn) = adapter.turn_by_parent(path, agent, self.parent_from)? {
+                    self.parent_from = turn.read_to;
+                    self.returned = turn.last.map(|(at, _)| at).or(self.returned);
+                }
+            }
+        }
+        if grown(&self.transcript, self.from) {
+            if let Some(turn) = adapter.turn(&self.transcript, self.from)? {
+                self.from = turn.read_to;
+                self.own = turn.last.or(self.own);
+            }
+        }
+        let returned = self.returned.filter(|at| self.own.is_none_or(|(own, _)| *at >= own));
+        Ok(returned.is_some() || self.own.is_some_and(|(_, over)| over))
+    }
+}
+
 /// The harness-side status of one sub-agent, as the parent's own records report it
 /// (`completed` / `failed` / `killed` / `stopped`, Claude's `<task-notification>`), with the
 /// notice's timestamp.
@@ -2485,6 +2551,119 @@ mod tests {
             frozen.insert(format!("{n:02}"), serde_json::json!(expected));
         }
         frozen.check().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The records Claude Code 2.1.354 wrote in each way a sub-agent stopped, cut to what is read.
+    #[test]
+    fn a_turn_watch_sees_every_way_an_agent_stops_and_a_resume() {
+        use std::io::Write;
+        let dir = cv_testkit::temp_dir("turn-watch");
+        let (own, parent) = (dir.join("agent-a1.jsonl"), dir.join("parent.jsonl"));
+        let add = |path: &PathBuf, line: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .unwrap();
+            file.write_all(line.as_bytes()).unwrap();
+        };
+        let said = |sec: u32, ty: &str, rest: &str| {
+            format!("{{\"type\":\"{ty}\",\"timestamp\":\"2026-12-21T22:00:{sec:02}Z\",{rest}}}\n")
+        };
+        let reply = |sec, block: &str, stop: &str| {
+            let rest = format!(r#""message":{{"role":"assistant","content":[{block}],"stop_reason":"{stop}"}}"#);
+            said(sec, "assistant", &rest)
+        };
+        let (text, call) = (
+            r#"{"type":"text","text":"done"}"#,
+            r#"{"type":"tool_use","id":"t","name":"Bash","input":{}}"#,
+        );
+        // Before the watch began: not this turn's business.
+        add(&own, &reply(0, text, "end_turn"));
+        let mut watch = TurnWatch::from_now(
+            crate::ir::Harness::Claude,
+            own.clone(),
+            Some(("a1".into(), parent.clone())),
+        );
+        assert!(!watch.has_stopped().unwrap());
+
+        add(&own, &reply(1, call, "tool_use"));
+        assert!(!watch.has_stopped().unwrap());
+        add(&own, &reply(2, r#"{"type":"thinking","thinking":""}"#, "end_turn"));
+        assert!(!watch.has_stopped().unwrap(), "its last words are still to come");
+        let last = reply(3, text, "end_turn");
+        add(&own, &last[..40]);
+        assert!(!watch.has_stopped().unwrap(), "half a record");
+        add(&own, &last[40..]);
+        assert!(watch.has_stopped().unwrap(), "a finished turn");
+        assert!(watch.has_stopped().unwrap(), "nothing new changes nothing");
+        // What a restarted place reads back goes on from there.
+        let kept = serde_json::to_string(&watch).unwrap();
+        assert!(serde_json::from_str::<TurnWatch>(&kept).unwrap().has_stopped().unwrap());
+
+        add(
+            &own,
+            &said(
+                4,
+                "user",
+                r#""message":{"role":"user","content":"<command-name>/model</command-name>"}"#,
+            ),
+        );
+        assert!(watch.has_stopped().unwrap(), "a slash command is no turn");
+        add(&own, &said(5, "user", r#""isMeta":true,"message":{"role":"user","content":"go on"}"#));
+        assert!(!watch.has_stopped().unwrap(), "resumed");
+        add(
+            &own,
+            &said(
+                6,
+                "user",
+                r#""message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}"#,
+            ),
+        );
+        assert!(watch.has_stopped().unwrap(), "TaskStop, or a person's interrupt");
+        add(&own, &said(7, "user", r#""message":{"role":"user","content":"go on"}"#));
+        assert!(!watch.has_stopped().unwrap());
+        add(
+            &own,
+            &said(
+                8,
+                "assistant",
+                r#""isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"limit"}],"stop_reason":"stop_sequence"}"#,
+            ),
+        );
+        assert!(watch.has_stopped().unwrap(), "an API failure");
+
+        // The turn limit: its own transcript just ends in a tool result, and only the parent knows.
+        add(
+            &own,
+            &said(
+                9,
+                "user",
+                r#""message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"two"}]}"#,
+            ),
+        );
+        for (sec, agent, status) in [(8, "a1", "async_launched"), (10, "a2", "completed")] {
+            let rest = format!(
+                r#""message":{{"role":"user","content":[]}},"toolUseResult":{{"status":"{status}","agentId":"{agent}"}}"#
+            );
+            add(&parent, &said(sec, "user", &rest));
+            assert!(!watch.has_stopped().unwrap(), "{agent} {status}");
+        }
+        add(
+            &parent,
+            &said(
+                11,
+                "user",
+                r#""message":{"role":"user","content":[]},"toolUseResult":{"status":"completed","agentId":"a1"}"#,
+            ),
+        );
+        assert!(watch.has_stopped().unwrap());
+        add(
+            &own,
+            &said(12, "user", r#""message":{"role":"user","content":"go on"}"#),
+        );
+        assert!(!watch.has_stopped().unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

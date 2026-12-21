@@ -4,15 +4,18 @@
 //!
 //! The environment alone misleads: a Claude Code started by an Antigravity agent still carries the
 //! outer `ANTIGRAVITY_CONVERSATION_ID`. So the process tree names the harness, and only that
-//! harness's variables are read.
+//! harness's variables are read. Claude Code's sub-agents share all of that with their parent; the
+//! `cv hook bus` hook tells them apart ([`super::calls`]).
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
+use cv_core::bus::joined::{self, Joined, Queued};
 use cv_core::bus::{Actor, Process};
-use serde::{Deserialize, Serialize};
+use cv_core::ir::{Harness, SessionRef};
+use cv_core::lanes::TurnWatch;
 
+use super::calls::{self, Shell};
 use crate::util::usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +45,9 @@ const HARNESSES: &[(&str, Kind)] = &[
 ];
 
 /// Codex's default sandbox on macOS shows the harness process, and denies the boot id and sockets.
-pub(super) const SANDBOXED: &str = "a sandbox keeps this command from the bus. Run cv bus outside it: \
-                                    in Codex, ask for the command to run without the sandbox";
+pub(super) const SANDBOXED: &str = "a sandbox keeps this command from the bus. For Codex, a person \
+                                    runs this once: cv hooks install codex --bus. It lets the bus verbs, and nothing \
+                                    else, run outside the sandbox when `cv bus` is the whole command";
 
 /// Programs that only carry a command, and end with it.
 const CARRIERS: &[&str] = &[
@@ -257,29 +261,31 @@ fn hop_of(_pid: i64) -> Option<Hop> {
     None
 }
 
-/// A lock this agent is queued for. `wait` asks for it again, which keeps its turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Queued {
-    pub resources: Vec<String>,
-    pub ttl_ms: i64,
-    pub intent: Option<String>,
+/// One conversation, where it is certain which one is calling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Known {
+    session: Option<String>,
+    /// A sub-agent's own id; `None` is the main conversation.
+    agent: Option<String>,
 }
 
-/// A name joined from a process on this machine, so later calls need not repeat it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Me {
-    pub actor: Actor,
-    pub session: Option<String>,
-    pub joined_at: i64,
-    pub queued: Option<Queued>,
+impl Known {
+    /// A sub-agent's id is its own. A main conversation is its session: `/clear` begins another in
+    /// the same process.
+    fn is(&self, joined: &Joined) -> bool {
+        self.agent == joined.agent && (self.agent.is_some() || self.session == joined.session)
+    }
 }
 
-/// The harness process that is calling, and the names joined from it.
+/// The harness process that is calling, and the conversation in it.
 pub(super) struct Caller {
     pub process: Process,
     pub session: Option<String>,
     kind: Kind,
-    dir: PathBuf,
+    known: Option<Known>,
+    /// The session's transcript, where it is known.
+    transcript: Option<PathBuf>,
+    bus: PathBuf,
 }
 
 /// The part of a caller's flags that says who it is.
@@ -298,96 +304,158 @@ pub(crate) struct WhoArgs {
     pub pid: Option<i64>,
 }
 
+fn runs(pid: i64, started: i64) -> bool {
+    cv_core::state::tables::proc_start_time_of(pid) == Some(started)
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
 impl Caller {
     pub fn find(pid: Option<i64>) -> Result<Self> {
-        let dir = bus_dir()?.join("agents");
+        let bus = bus_dir()?;
         let started = |pid| cv_core::state::tables::proc_start_time_of(pid);
-        let file = |pid: i64, started: i64| dir.join(format!("{pid}-{started}.json"));
-        let recorded = |pid: i64| started(pid).is_some_and(|s| file(pid, s).exists());
+        let recorded = |pid: i64| started(pid).is_some_and(|s| joined::file(&bus, pid, s).exists());
         let var = |name: &str| cv_core::env::var(name).ok();
-        let found = find(&ancestors(), pid, &recorded, &var)?;
+        let chain = ancestors();
+        let found = find(&chain, pid, &recorded, &var)?;
         let Some(process) = cv_core::bus::place::process_of(found.pid) else {
             if started(found.pid).is_some() {
                 bail!("{SANDBOXED}");
             }
             bail!("process {} has ended", found.pid);
         };
-        Ok(Self {
+        let mut caller = Self {
             process,
             session: found.session,
             kind: found.kind,
-            dir,
-        })
+            known: None,
+            transcript: None,
+            bus,
+        };
+        caller.known = match caller.kind {
+            Kind::Codex | Kind::Antigravity => caller.session.clone().map(|session| Known {
+                session: Some(session),
+                agent: None,
+            }),
+            Kind::Claude => caller.known_claude(&chain)?,
+            // A person's shell is that person. A harness that says nothing of its sessions is not
+            // known to hold one agent.
+            Kind::Other => hop_of(found.pid).is_some_and(|hop| hop.is_carrier()).then_some(Known {
+                session: None,
+                agent: None,
+            }),
+        };
+        Ok(caller)
     }
 
-    /// Whether everything called from this process with this session is one agent. `false` also when
-    /// that cannot be shown.
-    fn is_sole(&self, joined: &[Me]) -> bool {
-        match (self.kind, &self.session) {
-            (Kind::Codex | Kind::Antigravity, Some(_)) => true,
-            // A sub-agent's transcript is created before its first command runs. A session resumed
-            // or cleared in this process may have left sub-agents of the earlier one running.
-            (Kind::Claude, Some(session)) => {
-                joined.iter().all(|me| me.session.as_ref() == Some(session))
-                    && session.strip_prefix("claude:").is_some_and(claude_has_one_agent)
+    fn known_claude(&mut self, chain: &[Hop]) -> Result<Option<Known>> {
+        let at = (self.process.pid, self.process.started);
+        let below = chain.iter().position(|hop| hop.pid == self.process.pid);
+        if let Some(shell) = below.filter(|at| *at > 0).and_then(|at| shell_of(chain[at - 1].pid)) {
+            if let Some(call) = calls::take(&self.bus, at, &shell, now_ms(), &runs)? {
+                self.transcript = Some(call.transcript);
+                return Ok(Some(Known {
+                    session: self.session.clone(),
+                    agent: call.agent,
+                }));
             }
-            // A person's shell, or a harness that says nothing of its sessions.
-            _ => self.kind == Kind::Other && joined.len() == 1 && self.is_shell(),
         }
-    }
-
-    fn is_shell(&self) -> bool {
-        hop_of(self.process.pid).is_some_and(|hop| hop.is_carrier())
+        // A sub-agent's transcript is created before its first command runs. A session resumed or
+        // cleared in this process may have left sub-agents of the earlier one running.
+        let one_session = self.read()?.iter().all(|other| other.session == self.session);
+        let id = self.session.as_deref().and_then(|s| s.strip_prefix("claude:"));
+        self.transcript = id.filter(|_| one_session).and_then(lone_claude);
+        Ok(self.transcript.is_some().then(|| Known {
+            session: self.session.clone(),
+            agent: None,
+        }))
     }
 
     /// The agent this call is from.
-    pub fn who(&self, who: &WhoArgs) -> Result<Me> {
-        let joined = self.read()?;
-        pick(&joined, who, self.session.as_deref(), self.is_sole(&joined))
+    pub fn who(&self, who: &WhoArgs) -> Result<Joined> {
+        pick(&self.read()?, who, self.known.as_ref())
     }
 
     fn file(&self) -> PathBuf {
-        self.dir
-            .join(format!("{}-{}.json", self.process.pid, self.process.started))
+        joined::file(&self.bus, self.process.pid, self.process.started)
     }
 
-    fn read(&self) -> Result<Vec<Me>> {
-        read_joined(&self.file())
+    fn read(&self) -> Result<Vec<Joined>> {
+        joined::read(&self.file())
     }
 
     /// Record a join under a lock, so that two sub-agents cannot take one name at the same time.
     /// `ask` puts it to the hub.
-    pub fn join(&self, channel: &str, name: &str, ask: impl FnOnce() -> Result<(Actor, i64)>) -> Result<Me> {
-        let _lock = self.lock()?;
-        let mut joined = self.read()?;
-        let same = |me: &Me| me.actor.channel == channel && me.actor.name == name;
-        if let Some(old) = joined.iter().find(|me| same(me)) {
-            if !(self.is_sole(&joined) && old.session == self.session) {
-                return usage(format!(
-                    "{name} was already joined from this {} at {}. If that was you, you are still joined: \
-                     go on with --as {name}. If it was another agent, take another name",
-                    self.whose(),
-                    super::clock(old.joined_at)
-                ));
+    pub fn join(&self, channel: &str, name: &str, ask: impl FnOnce() -> Result<Actor>) -> Result<()> {
+        joined::change(&self.bus, &self.file(), |all| {
+            let same = |other: &Joined| other.actor.channel == channel && other.actor.name == name;
+            if let Some(old) = all.iter().find(|other| same(other)) {
+                if !self.known.as_ref().is_some_and(|me| me.is(old)) {
+                    return usage(format!(
+                        "{name} was already joined from this {} at {}. If that was you, you are still joined: \
+                         go on with --as {name}. If it was another agent, take another name",
+                        self.whose(),
+                        super::clock(old.joined_at)
+                    ));
+                }
+            }
+            let watch = self.watch();
+            let actor = ask()?;
+            all.retain(|other| !same(other));
+            all.push(Joined {
+                actor,
+                session: self.session.clone(),
+                agent: self.agent().map(str::to_owned),
+                joined_at: now_ms(),
+                queued: None,
+                watch,
+            });
+            Ok(())
+        })?;
+        for (file, pid, started) in joined::files(&self.bus) {
+            if !runs(pid, started) {
+                let _ = std::fs::remove_file(file);
             }
         }
-        let (actor, joined_at) = ask()?;
-        joined.retain(|me| !same(me));
-        let me = Me {
-            actor,
-            session: self.session.clone(),
-            joined_at,
-            queued: None,
-        };
-        joined.push(me.clone());
-        self.write(&joined)?;
-        self.drop_ended();
-        Ok(me)
+        calls::drop_ended(&self.bus, &runs);
+        Ok(())
     }
 
-    /// Whether calls after this one need `--as`.
-    pub fn needs_name(&self) -> Result<bool> {
-        Ok(!self.is_sole(&self.read()?))
+    /// The harness's id of the sub-agent that is calling.
+    pub fn agent(&self) -> Option<&str> {
+        self.known.as_ref()?.agent.as_deref()
+    }
+
+    /// What will show that this conversation has stopped. Not for one that is not known: a watch on
+    /// another's transcript would tell of the other.
+    fn watch(&self) -> Option<TurnWatch> {
+        let known = self.known.as_ref()?;
+        let transcript = self.transcript.clone()?;
+        let (harness, id) = self.session.as_deref()?.split_once(':')?;
+        let harness = Harness::parse(harness)?;
+        let Some(agent) = &known.agent else {
+            return Some(TurnWatch::from_now(harness, transcript, None));
+        };
+        let adapter = cv_core::harness::rootless(harness)?;
+        let parent = SessionRef::new(id, harness, transcript.clone());
+        let own = adapter.agent_transcript(&parent, &adapter.agent_session_id(agent)?, None)?;
+        Some(TurnWatch::from_now(harness, own, Some((agent.clone(), transcript))))
+    }
+
+    /// Whether every call must say `--as`.
+    pub fn needs_name(&self) -> bool {
+        self.known.is_none()
+    }
+
+    /// Known only because the session has started no sub-agent yet.
+    pub fn is_lone_claude(&self) -> bool {
+        self.kind == Kind::Claude && self.known.is_some() && !self.has_notes()
+    }
+
+    fn has_notes(&self) -> bool {
+        calls::has_any(&self.bus, (self.process.pid, self.process.started))
     }
 
     pub fn is_claude(&self) -> bool {
@@ -403,56 +471,41 @@ impl Caller {
         }
     }
 
-    pub fn set_queued(&self, me: &Me, queued: Option<Queued>) -> Result<()> {
-        self.change(me, |joined, at| joined[at].queued = queued)
+    pub fn set_queued(&self, me: &Joined, queued: Option<Queued>) -> Result<()> {
+        self.change(me, |all, at| all[at].queued = queued)
     }
 
     /// The hub no longer knows this incarnation: the name must be joined again.
-    pub fn forget(&self, me: &Me) -> Result<()> {
-        self.change(me, |joined, at| {
-            joined.remove(at);
+    pub fn forget(&self, me: &Joined) -> Result<()> {
+        self.change(me, |all, at| {
+            all.remove(at);
         })
     }
 
-    fn change(&self, me: &Me, edit: impl FnOnce(&mut Vec<Me>, usize)) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut joined = self.read()?;
-        let Some(at) = joined.iter().position(|m| m.actor == me.actor) else {
-            return Ok(());
-        };
-        edit(&mut joined, at);
-        self.write(&joined)
-    }
-
-    fn lock(&self) -> Result<File> {
-        std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
-        let file = File::create(self.dir.join("lock"))?;
-        file.lock()?;
-        Ok(file)
-    }
-
-    fn write(&self, joined: &[Me]) -> Result<()> {
-        let bytes = serde_json::to_vec(joined)?;
-        cv_core::publish::publish_reader(&self.file(), "bus", &bytes[..], cv_core::publish::Claim::Replace)
-    }
-
-    /// Remove the files of processes that have ended.
-    fn drop_ended(&self) {
-        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let id = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".json"))
-                .and_then(|n| n.split_once('-'))
-                .and_then(|(pid, started)| Some((pid.parse::<i64>().ok()?, started.parse::<i64>().ok()?)));
-            if let Some((pid, started)) = id {
-                if cv_core::state::tables::proc_start_time_of(pid) != Some(started) {
-                    let _ = std::fs::remove_file(path);
-                }
+    fn change(&self, me: &Joined, edit: impl FnOnce(&mut Vec<Joined>, usize)) -> Result<()> {
+        joined::change(&self.bus, &self.file(), |all| {
+            if let Some(at) = all.iter().position(|other| other.actor == me.actor) {
+                edit(all, at);
             }
-        }
+            Ok(())
+        })
     }
+}
+
+/// `cv hook bus`, before every shell command of Claude Code: note which agent runs it. Only a local
+/// file is written, and nothing at all where no place has run.
+pub(crate) fn hook(payload: &serde_json::Value) -> Result<()> {
+    let bus = bus_dir()?;
+    if !bus.join("place.sock").exists() || cv_core::env::frozen() {
+        return Ok(());
+    }
+    let Some(claude) = ancestors().into_iter().find(|hop| hop.harness() == Some(Kind::Claude)) else {
+        return Ok(());
+    };
+    let Some(started) = cv_core::state::tables::proc_start_time_of(claude.pid) else {
+        return Ok(());
+    };
+    calls::note(&bus, (claude.pid, started), payload, now_ms())
 }
 
 pub(super) fn bus_dir() -> Result<PathBuf> {
@@ -462,77 +515,162 @@ pub(super) fn bus_dir() -> Result<PathBuf> {
     Ok(home.join("bus"))
 }
 
-fn read_joined(file: &Path) -> Result<Vec<Me>> {
-    match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("reading {}", file.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
-    }
-}
-
-fn pick(joined: &[Me], who: &WhoArgs, session: Option<&str>, sole: bool) -> Result<Me> {
-    let in_channel = |me: &&Me| who.channel.as_ref().is_none_or(|c| *c == me.actor.channel);
-    let names = || {
-        let names: Vec<String> = joined
+fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joined> {
+    let in_channel = |me: &&Joined| who.channel.as_ref().is_none_or(|c| *c == me.actor.channel);
+    let names = |of: &[&Joined]| {
+        let names: Vec<String> = of
             .iter()
             .map(|me| format!("{} (in {})", me.actor.name, me.actor.channel))
             .collect();
         names.join(", ")
     };
     const JOIN: &str = "cv bus join <name> \"<your goal>\" --channel <project>";
+    let all: Vec<&Joined> = joined.iter().collect();
     if joined.is_empty() {
         return usage(format!("you have not joined the bus. First: {JOIN}"));
     }
-    let candidates: Vec<&Me> = match &who.as_ {
-        Some(name) => joined
+    let candidates: Vec<&Joined> = match (&who.as_, known) {
+        (Some(name), _) => joined
             .iter()
             .filter(in_channel)
             .filter(|me| me.actor.name == *name)
             .collect(),
-        None if sole => joined
-            .iter()
-            .filter(in_channel)
-            .filter(|me| me.session.as_deref() == session)
-            .collect(),
-        None => {
+        (None, Some(known)) => joined.iter().filter(in_channel).filter(|me| known.is(me)).collect(),
+        (None, None) => {
             return usage(format!(
                 "cannot tell which agent is calling: several may share this process. \
                  Add --as <name>. Joined from here: {}. Not one of them? First: {JOIN}",
-                names()
+                names(&all)
             ))
         }
     };
     match (candidates.as_slice(), &who.as_) {
-        // Where every agent has a session of its own, a name belongs to the one that joined it.
-        ([me], Some(name)) if sole && me.session.as_deref() != session => usage(format!(
-            "{name} is {}, not this session. Take a name of your own: {JOIN}",
-            me.session.as_deref().unwrap_or("another agent")
-        )),
-        ([me], _) => Ok((*me).clone()),
+        ([me], Some(name)) => {
+            // A main conversation may speak for a sub-agent of its own process, to finish it when it
+            // has ended. No one else may use another's name.
+            let may = known.is_none_or(|k| k.is(me) || (k.agent.is_none() && me.agent.is_some()));
+            if !may {
+                return usage(format!(
+                    "{name} is another agent ({}), not you. Take a name of your own: {JOIN}",
+                    me.agent.as_deref().or(me.session.as_deref()).unwrap_or("unnamed")
+                ));
+            }
+            Ok((*me).clone())
+        }
+        ([me], None) => Ok((*me).clone()),
         ([], Some(name)) => usage(format!(
             "{name} has not joined from this process. Joined from here: {}. First: {JOIN}",
-            names()
+            names(&all)
         )),
-        ([], None) => usage(format!("you have not joined that channel. First: {JOIN}")),
-        (_, Some(name)) => usage(format!("{name} joined several channels: {}. Add --channel", names())),
-        (_, None) => usage(format!("you joined as {}. Add --as <name> or --channel", names())),
+        ([], None) => usage(format!(
+            "you have not joined the bus, or not that channel. First: {JOIN}"
+        )),
+        (some, Some(name)) => usage(format!(
+            "{name} joined several channels: {}. Add --channel",
+            names(some)
+        )),
+        (some, None) => usage(format!("you joined as {}. Add --as <name> or --channel", names(some))),
     }
 }
 
-/// Whether a Claude Code session has started no sub-agent. `false` when its transcript is not found.
-fn claude_has_one_agent(id: &str) -> bool {
+/// The transcript of a Claude Code session that has started no sub-agent. `None` when it has, or when
+/// its transcript is not found.
+fn lone_claude(id: &str) -> Option<PathBuf> {
     use cv_core::Adapter;
-    let mut found = false;
+    let mut found = None;
     for root in cv_core::harness::claude::Claude::detect().roots() {
         for project in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let project = project.path();
             if project.join(id).join("subagents").exists() {
-                return false;
+                return None;
             }
-            found |= project.join(format!("{id}.jsonl")).exists();
+            let transcript = project.join(format!("{id}.jsonl"));
+            if found.is_none() && transcript.exists() {
+                found = Some(transcript);
+            }
         }
     }
     found
+}
+
+/// The shell a harness started, with its command line.
+fn shell_of(pid: i64) -> Option<Shell> {
+    let started = cv_core::state::tables::proc_start_time_of(pid)?;
+    Some(Shell {
+        pid,
+        started,
+        started_at: started_at_ms(started)?,
+        command_line: command_line(pid)?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn started_at_ms(started: i64) -> Option<i64> {
+    // Rounded up, so that a hook that ended in the same millisecond is still before it.
+    Some(started / 1000 + 1)
+}
+
+#[cfg(target_os = "macos")]
+fn command_line(pid: i64) -> Option<String> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, libc::c_int::try_from(pid).ok()?];
+    let mut bytes = vec![0u8; 1 << 20];
+    let mut len = bytes.len();
+    // SAFETY: `name` has three entries, and `bytes`/`len` describe a live buffer.
+    let failed = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if failed != 0 || len < 4 {
+        return None;
+    }
+    // The argument count, the program's path, zeros, then the arguments, each ended by a zero.
+    let count = u32::from_ne_bytes(bytes[..4].try_into().ok()?) as usize;
+    let rest = &bytes[4..len];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let start = path_end + rest[path_end..].iter().position(|b| *b != 0)?;
+    let args: Vec<_> = rest[start..]
+        .split(|b| *b == 0)
+        .take(count)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(args.join(" "))
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(started: i64) -> Option<i64> {
+    // `started` counts clock ticks since boot, and `/proc/uptime` hundredths of a second.
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    // SAFETY: only reads a system constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let ago = uptime - started as f64 / ticks;
+    Some(now_ms() - (ago * 1000.0) as i64 + 20)
+}
+
+#[cfg(target_os = "linux")]
+fn command_line(pid: i64) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).replace('\0', " "))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn started_at_ms(_started: i64) -> Option<i64> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn command_line(_pid: i64) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -549,16 +687,18 @@ mod tests {
     fn vars(set: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         move |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
     }
-    fn me(name: &str, channel: &str, session: Option<&str>) -> Me {
-        Me {
+    fn me(name: &str, channel: &str, session: Option<&str>) -> Joined {
+        Joined {
             actor: Actor {
                 channel: channel.into(),
                 name: name.into(),
                 incarnation: 1,
             },
             session: session.map(Into::into),
+            agent: None,
             joined_at: 0,
             queued: None,
+            watch: None,
         }
     }
     fn who(as_: Option<&str>, channel: Option<&str>) -> WhoArgs {
@@ -636,42 +776,77 @@ mod tests {
         assert!(find(&nested, None, &|p| p == 7, &env).is_err());
     }
 
-    #[test]
-    fn agents_sharing_a_process_must_say_who_they_are() {
-        let s = Some("claude:s");
-        let joined = [me("root", "cv", s), me("verbs", "cv", s)];
-        let refused =
-            |joined: &[Me], w: &WhoArgs, session, sole| pick(joined, w, session, sole).unwrap_err().to_string();
+    fn known(session: &str, agent: Option<&str>) -> Known {
+        Known {
+            session: Some(session.into()),
+            agent: agent.map(Into::into),
+        }
+    }
 
-        // One name joined, but the caller may be a sub-agent that never did.
-        assert!(refused(&joined[..1], &who(None, None), s, false).contains("--as"));
-        assert_eq!(
-            pick(&joined, &who(Some("verbs"), None), s, false).unwrap().actor.name,
-            "verbs"
+    #[test]
+    fn agents_sharing_a_process_are_told_apart_or_must_say_who_they_are() {
+        let s = Some("claude:s");
+        let sub = |name: &str, id: &str| Joined {
+            agent: Some(id.into()),
+            ..me(name, "cv", s)
+        };
+        let joined = [me("root", "cv", s), sub("verbs", "a1"), sub("rules", "a2")];
+        let name = |joined: &[Joined], w: &WhoArgs, known: Option<&Known>| match pick(joined, w, known) {
+            Ok(me) => me.actor.name,
+            Err(e) => format!("no: {e}"),
+        };
+        let nobody = who(None, None);
+
+        // Without the hook: one name joined, but the caller may be a sub-agent that never did.
+        assert!(name(&joined[..1], &nobody, None).contains("Add --as"));
+        assert_eq!(name(&joined, &who(Some("verbs"), None), None), "verbs");
+        assert!(name(&joined, &who(Some("nobody"), None), None).contains("has not joined"));
+
+        // With it, each is itself without saying so.
+        let (root, a1, a3) = (
+            known("claude:s", None),
+            known("claude:s", Some("a1")),
+            known("claude:s", Some("a3")),
         );
-        assert_eq!(
-            pick(&joined[..1], &who(None, None), s, true).unwrap().actor.name,
-            "root"
-        );
-        assert!(refused(&joined, &who(Some("nobody"), None), s, false).contains("has not joined"));
+        assert_eq!(name(&joined, &nobody, Some(&root)), "root");
+        assert_eq!(name(&joined, &nobody, Some(&a1)), "verbs");
+        assert!(name(&joined, &nobody, Some(&a3)).contains("you have not joined"));
+        // No sub-agent speaks for another. The main conversation may, to finish one that has ended.
+        assert!(name(&joined, &who(Some("rules"), None), Some(&a1)).contains("another agent (a2)"));
+        assert!(name(&joined, &who(Some("root"), None), Some(&a1)).contains("not you"));
+        assert_eq!(name(&joined, &who(Some("rules"), None), Some(&root)), "rules");
+        // `/clear` began another conversation in the same process.
+        assert!(name(&joined, &nobody, Some(&known("claude:t", None))).contains("you have not joined"));
 
         // Two Codex threads in one app-server process.
         let threads = [me("a", "cv", Some("codex:1")), me("b", "cv", Some("codex:2"))];
-        assert_eq!(
-            pick(&threads, &who(None, None), Some("codex:2"), true)
-                .unwrap()
-                .actor
-                .name,
-            "b"
-        );
-        assert!(refused(&threads, &who(Some("a"), None), Some("codex:2"), true).contains("codex:1"));
+        let second = known("codex:2", None);
+        assert_eq!(name(&threads, &nobody, Some(&second)), "b");
+        assert!(name(&threads, &who(Some("a"), None), Some(&second)).contains("codex:1"));
 
         let twice = [me("root", "cv", s), me("root", "sig", s)];
-        assert!(refused(&twice, &who(None, None), s, true).contains("--channel"));
+        assert!(name(&twice, &nobody, Some(&root)).contains("--channel"));
         assert_eq!(
-            pick(&twice, &who(None, Some("sig")), s, true).unwrap().actor.channel,
+            pick(&twice, &who(None, Some("sig")), Some(&root))
+                .unwrap()
+                .actor
+                .channel,
             "sig"
         );
+    }
+
+    #[test]
+    fn a_running_command_line_can_be_read() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5 # it's \"cv bus wait\""])
+            .spawn()
+            .unwrap();
+        let read = shell_of(child.id() as i64);
+        let _ = child.kill();
+        let _ = child.wait();
+        let shell = read.expect("a child of this process can be read");
+        assert!(shell.command_line.contains("it's \"cv bus wait\""), "{shell:?}");
+        assert!((now_ms() - shell.started_at).abs() < 5_000, "{shell:?}");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! 4 the answer is no.
 
 mod caller;
+mod calls;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,8 +19,9 @@ use cv_core::ir::truncate;
 use cv_core::sanitize::{sanitize_line, strip_ansi_into};
 use serde_json::{json, Value};
 
-pub(crate) use caller::WhoArgs;
-use caller::{Caller, Me, Queued};
+use caller::Caller;
+pub(crate) use caller::{hook, WhoArgs};
+use cv_core::bus::joined::{Joined, Queued};
 
 use crate::util::{fmt_duration, parse_for, usage, UsageError};
 
@@ -222,6 +224,12 @@ pub(crate) enum BusCmd {
     /// Join stdin and stdout to the hub on this machine. A place runs this over ssh.
     Bridge,
 }
+
+/// What an agent types. These talk to this machine's place, and read and write nothing else but
+/// `bus/` and stdin, so `cv hooks install codex --bus` lets them out of its sandbox.
+pub(crate) const AGENT_VERBS: &[&str] = &[
+    "overview", "join", "say", "ask", "reply", "inbox", "wait", "lock", "renew", "release", "check", "status", "done",
+];
 
 fn question(s: &str) -> Result<i64, String> {
     s.trim_start_matches('#')
@@ -619,7 +627,7 @@ fn run(action: BusCmd) -> Result<i32> {
 struct Session {
     link: Client,
     caller: Caller,
-    me: Me,
+    me: Joined,
     /// ` --as <name>` when this agent needs it, for the commands printed as advice.
     suffix: String,
     json: bool,
@@ -882,7 +890,7 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
         };
         reply = ask_hub(&mut link, op)?;
         match &reply {
-            Some(Reply::Joined { actor, .. }) => Ok((actor.clone(), chrono::Utc::now().timestamp_millis())),
+            Some(Reply::Joined { actor, .. }) => Ok(actor.clone()),
             None => bail!("the hub cannot be reached, so the name cannot be promised. Try again when it is back"),
             other => unexpected(other),
         }
@@ -895,7 +903,7 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
     let Some(Reply::Joined { resumed, unread, .. }) = reply else {
         return unexpected(&reply);
     };
-    let needs_name = caller.needs_name()?;
+    let needs_name = caller.needs_name();
     let suffix = if needs_name {
         format!(" --as {name}")
     } else {
@@ -908,7 +916,10 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
         println!(
             "The bus sees that process end, not you: when you are finished, run cv bus done \"<what came of it>\"{suffix}"
         );
-    } else if caller.is_claude() {
+        if caller.is_claude() {
+            println!("(cv hooks install claude --bus, run once by a person, makes both unneeded.)");
+        }
+    } else if caller.is_lone_claude() {
         println!("Once you start sub-agents, add --as {name} to every cv bus call: they share your process.");
     }
     match unread {

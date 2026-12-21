@@ -140,6 +140,8 @@ pub(crate) enum Demand {
     Compact,
     /// The `message` whose role, text and tool calls the workflow readers mine.
     Tools,
+    /// What tells whether a turn is over.
+    Turn,
 }
 
 /// A read's tier picks the head: [`Tier::Discovery`] selects the listing keys, every other tier
@@ -168,6 +170,7 @@ impl<'a> Head<'a> {
             Demand::Facts => FACT_KEYS,
             Demand::Compact => &["type", "subtype", "compactMetadata"],
             Demand::Tools => &["type", "timestamp", "message"],
+            Demand::Turn => &["type", "timestamp", "message", "isApiErrorMessage", "toolUseResult"],
             // The listing keys, then the rest of what [`counts_as_turn`] decides on.
             Demand::Metadata => &[
                 "type",

@@ -300,6 +300,19 @@ fn json_times_are_rfc_3339() {
     assert_eq!(v["messages"][0]["expires_at"], "1970-01-01T00:00:01+00:00");
 }
 
+/// The three that run processes are a person's: `place --hub` starts ssh.
+#[test]
+fn agent_verbs_are_every_verb_but_the_processes() {
+    let tree = BusCmd::augment_subcommands(clap::Command::new("bus"));
+    let verbs: Vec<&str> = tree.get_subcommands().map(|c| c.get_name()).collect();
+    let agents: Vec<&str> = verbs
+        .iter()
+        .copied()
+        .filter(|v| !["hub", "place", "bridge"].contains(v))
+        .collect();
+    assert_eq!(agents, AGENT_VERBS);
+}
+
 #[test]
 fn a_message_that_came_late_shows_when_it_was_said() {
     let at = 1_800_000_000_000;
