@@ -33,6 +33,10 @@ const MAIL_BYTES: usize = 24_000;
 /// A status or a question older than this is pointed out.
 const STALE_MS: i64 = 15 * 60_000;
 
+/// Between two machines' clocks this much is nothing. More, and the message was spooled, or a clock is
+/// wrong: the reader is told when it was said.
+const SAID_APART_MS: i64 = 10_000;
+
 const NOT_YET: i32 = 3;
 const NO: i32 = 4;
 
@@ -1048,7 +1052,15 @@ fn message(m: &Message, suffix: &str) -> String {
         _ if m.to.is_none() => format!("{from} to everyone"),
         _ => format!("{from} to you"),
     };
-    let mut out = format!("#{} {} {head}: {}\n", m.seq, clock(m.at), body(&m.body));
+    let said = m.said_at.filter(|said| (m.at - said).abs() > SAID_APART_MS);
+    let said = said.map(|said| format!(", said {} by its sender's clock", clock(said)));
+    let mut out = format!(
+        "#{} {}{} {head}: {}\n",
+        m.seq,
+        clock(m.at),
+        said.unwrap_or_default(),
+        body(&m.body)
+    );
     if m.kind == MessageKind::Ask {
         out += &format!("    to answer: cv bus reply {} \"...\"{suffix}\n", m.seq);
     }

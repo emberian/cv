@@ -98,6 +98,12 @@ enum Step {
     Resend {
         back: usize,
     },
+    /// A home speaks under a name, perhaps another home's, and declares a process dead.
+    Rename {
+        home: usize,
+        to: usize,
+        pid: usize,
+    },
     Wait(i64),
     /// The hub's wall clock is set, while no time passes.
     SetClock(i64),
@@ -120,7 +126,7 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
         let who = rng.below(agents);
         let set = |rng: &mut Rng| 1 + rng.below((1 << things) - 1);
         let ttl = [5_000, 100_000, MAX_TTL_MS][rng.below(3)];
-        let kind = if only_locks { rng.below(12) } else { rng.below(28) };
+        let kind = if only_locks { rng.below(12) } else { rng.below(30) };
         out.push(match kind {
             0..=4 => Step::Lock {
                 who,
@@ -183,6 +189,11 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 spooled: rng.one_in(2),
             },
             25 | 26 => Step::Resend { back: rng.below(12) },
+            27 => Step::Rename {
+                home: rng.below(PLACES.len()),
+                to: rng.below(PLACES.len() + 1),
+                pid: rng.below(agents),
+            },
             _ => Step::Check {
                 what: rng.below(things),
                 back: rng.below(2) as i64,
@@ -198,7 +209,7 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
 struct MAgent {
     name: String,
     incarnation: i64,
-    place: String,
+    home: String,
     session: Option<String>,
     process: Option<Process>,
     /// `None` while present.
@@ -228,7 +239,14 @@ struct MMessage {
     re: Option<i64>,
     body: String,
     session: Option<String>,
+    said_at: Option<i64>,
     ask: Option<&'static str>,
+}
+#[derive(Clone)]
+struct MHome {
+    home: String,
+    place: String,
+    unheard: i64,
 }
 #[derive(Clone, Default)]
 struct Model {
@@ -240,36 +258,45 @@ struct Model {
     turns: Vec<MTurn>,
     /// `seq` is the position, from 1.
     messages: Vec<MMessage>,
-    answered: Vec<(String, String, Op, Reply)>,
-    unheard: Vec<(String, i64)>,
+    answered: Vec<(String, Reply)>,
+    homes: Vec<MHome>,
+    /// What the request at hand says about its time.
+    said_at: Option<i64>,
 }
 
 impl Model {
     fn apply(&mut self, request: &Request, wall: i64) -> Outcome {
+        self.said_at = request.said_at;
         let elapsed = (wall - self.wall).max(0);
         self.wall = wall;
         self.leases.iter_mut().for_each(|l| l.left -= elapsed);
         self.turns.iter_mut().for_each(|t| t.left -= elapsed);
-        self.unheard.iter_mut().for_each(|p| p.1 += elapsed);
+        self.homes.iter_mut().for_each(|h| h.unheard += elapsed);
         self.leases.retain(|l| l.left > 0);
         self.turns.retain(|t| t.left > 0);
-        self.unheard.retain(|p| p.0 != request.place);
-        self.unheard.push((request.place.clone(), 0));
+        // BUS.md: a name another home has is refused, and changes nothing.
+        if self
+            .homes
+            .iter()
+            .any(|h| h.place == request.place && h.home != request.home)
+        {
+            return Outcome::Refused(Refusal::PlaceTaken {
+                place: request.place.clone(),
+            });
+        }
+        self.homes.retain(|h| h.home != request.home);
+        self.homes.push(MHome {
+            home: request.home.clone(),
+            place: request.place.clone(),
+            unheard: 0,
+        });
 
         let kept = !matches!(
             request.op,
             Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. } | Op::Presence { .. }
         );
-        let earlier = self
-            .answered
-            .iter()
-            .find(|(place, id, ..)| *place == request.place && *id == request.op_id);
-        if let (true, Some((_, _, op, reply))) = (kept, earlier) {
-            if *op != request.op {
-                return Outcome::Refused(Refusal::OpReused {
-                    op_id: request.op_id.clone(),
-                });
-            }
+        let earlier = self.answered.iter().find(|(id, _)| *id == request.op_id);
+        if let (true, Some((_, reply))) = (kept, earlier) {
             if let Reply::Granted { leases } | Reply::Renewed { leases } = reply {
                 let live = |l: &Lease| {
                     self.leases
@@ -284,15 +311,10 @@ impl Model {
             return Outcome::Ok(reply.clone());
         }
         let before = self.clone();
-        match self.run(&request.place, &request.op) {
+        match self.run(&request.home, &request.op) {
             Ok(reply) => {
                 if kept && !matches!(reply, Reply::Queued { .. }) {
-                    self.answered.push((
-                        request.place.clone(),
-                        request.op_id.clone(),
-                        request.op.clone(),
-                        reply.clone(),
-                    ));
+                    self.answered.push((request.op_id.clone(), reply.clone()));
                 }
                 Outcome::Ok(reply)
             }
@@ -310,13 +332,13 @@ impl Model {
                         re: None,
                         body: String::new(),
                         session: None,
+                        said_at: None,
                         ask: None,
                     });
                     self.messages.len() as i64
                 });
                 let reply = Reply::Bounced { refusal, seq };
-                let (place, id) = (request.place.clone(), request.op_id.clone());
-                self.answered.push((place, id, request.op.clone(), reply.clone()));
+                self.answered.push((request.op_id.clone(), reply.clone()));
                 Outcome::Ok(reply)
             }
         }
@@ -325,8 +347,11 @@ impl Model {
     fn find(&self, name: &str) -> Option<usize> {
         self.agents.iter().position(|a| a.name == name)
     }
+    fn home(&self, agent: &MAgent) -> &MHome {
+        self.homes.iter().find(|h| h.home == agent.home).unwrap()
+    }
     fn state(&self, agent: &MAgent) -> AgentState {
-        let unheard = self.unheard.iter().find(|p| p.0 == agent.place).unwrap().1;
+        let unheard = self.home(agent).unheard;
         agent.ended.unwrap_or(if unheard > PLACE_SILENT_MS {
             AgentState::Unknown
         } else {
@@ -370,6 +395,7 @@ impl Model {
             re,
             body: body.into(),
             session: self.agents[i].session.clone(),
+            said_at: self.said_at,
             ask: (kind == MessageKind::Ask).then_some("open"),
         });
         self.messages.len() as i64
@@ -392,6 +418,7 @@ impl Model {
                     re: Some(i as i64 + 1),
                     body: String::new(),
                     session: None,
+                    said_at: None,
                     ask: None,
                 });
             }
@@ -540,7 +567,7 @@ impl Model {
         })
     }
 
-    fn run(&mut self, place: &str, op: &Op) -> Result<Reply, Refusal> {
+    fn run(&mut self, home: &str, op: &Op) -> Result<Reply, Refusal> {
         match op {
             Op::Join {
                 name, session, process, ..
@@ -553,7 +580,7 @@ impl Model {
                     self.agents.push(MAgent {
                         name: name.clone(),
                         incarnation: 1,
-                        place: place.into(),
+                        home: home.into(),
                         session: session.clone(),
                         process: process.clone(),
                         ended: None,
@@ -563,13 +590,13 @@ impl Model {
                     return Ok(joined(name, 1, false, 0));
                 };
                 let old = self.agents[i].clone();
-                let same_process = process.is_some() && old.process == *process && old.place == place;
+                let same_process = process.is_some() && old.process == *process && old.home == home;
                 let same_session = session.is_some() && old.session == *session;
                 if old.ended.is_none() && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
                         name: name.clone(),
-                        session: old.session,
-                        place: old.place,
+                        session: old.session.clone(),
+                        place: self.home(&old).place.clone(),
                     });
                 }
                 let still_running = old.ended.is_none()
@@ -579,7 +606,7 @@ impl Model {
                 }
                 let agent = &mut self.agents[i];
                 agent.incarnation += i64::from(!still_running);
-                agent.place = place.into();
+                agent.home = home.into();
                 agent.process = process.clone();
                 agent.ended = None;
                 // A successor does not speak in its predecessor's session.
@@ -722,11 +749,11 @@ impl Model {
             Op::Check { resource, fence, .. } => Ok(Reply::Checked {
                 live: self.lease(resource).is_some_and(|l| l.fence == *fence),
             }),
-            Op::Presence { dead, .. } => {
+            Op::Presence { dead } => {
                 let mut ending: Vec<usize> = (0..self.agents.len())
                     .filter(|i| {
                         let a = &self.agents[*i];
-                        a.ended.is_none() && a.place == place && a.process.as_ref().is_some_and(|p| dead.contains(p))
+                        a.ended.is_none() && a.home == home && a.process.as_ref().is_some_and(|p| dead.contains(p))
                     })
                     .collect();
                 ending.sort_by_key(|i| self.agents[*i].name.clone());
@@ -734,7 +761,7 @@ impl Model {
                     self.depart(i, AgentState::Gone);
                 }
                 let mut processes: Vec<Process> = Vec::new();
-                for a in self.agents.iter().filter(|a| a.ended.is_none() && a.place == place) {
+                for a in self.agents.iter().filter(|a| a.ended.is_none() && a.home == home) {
                     processes.extend(a.process.clone().filter(|p| !processes.contains(p)));
                 }
                 processes.sort_by_key(|p| p.pid);
@@ -763,6 +790,7 @@ impl Model {
             re: m.re,
             body: m.body.clone(),
             session: m.session.clone(),
+            said_at: m.said_at,
         }
     }
 
@@ -777,7 +805,7 @@ impl Model {
                 out,
                 "{} {} {:?} {:?} unread {unread}",
                 a.name,
-                a.place,
+                self.home(a).place,
                 self.state(a),
                 a.session
             );
@@ -854,7 +882,9 @@ struct Run {
     model: Model,
     wall: i64,
     ops: u64,
-    /// Every handle each name was ever given, and where from.
+    /// The name each home goes by.
+    names: Vec<(String, String)>,
+    /// Every handle each name was ever given, and the home it is from.
     handles: Vec<Vec<(Actor, String)>>,
     sent: Vec<Request>,
     /// Mark the next request as spooled.
@@ -869,6 +899,7 @@ impl Run {
             model: Model::default(),
             wall: 1_700_000_000_000,
             ops: 0,
+            names: PLACES.iter().map(|p| (format!("home of {p}"), p.to_string())).collect(),
             handles: vec![Vec::new(); NAMES.len()],
             sent: Vec::new(),
             spooled: false,
@@ -909,9 +940,11 @@ impl Run {
         let look = Request {
             v: PROTOCOL,
             id: 0,
-            place: request.place.clone(),
+            place: "a looker-on".into(),
+            home: "elsewhere".into(),
             op_id: "look".into(),
             spooled: false,
+            said_at: None,
             op: Op::Overview {
                 channel: Some("c".into()),
             },
@@ -953,23 +986,28 @@ impl Run {
         Ok(())
     }
 
-    fn op(&mut self, place: &str, op: Op) -> Result<Outcome, String> {
+    fn op(&mut self, home: &str, op: Op) -> Result<Outcome, String> {
         self.ops += 1;
         let spooled = std::mem::take(&mut self.spooled);
         self.send(Request {
             v: PROTOCOL,
             id: 0,
-            place: place.into(),
+            place: self.called(home),
+            home: home.into(),
             op_id: format!("op-{}", self.ops),
             spooled,
+            said_at: Some(self.ops as i64),
             op,
         })
     }
+    fn called(&self, home: &str) -> String {
+        self.names.iter().find(|n| n.0 == home).unwrap().1.clone()
+    }
     fn by(&mut self, who: usize, op: impl FnOnce(Actor) -> Op) -> Result<Option<Outcome>, String> {
-        let Some((actor, place)) = self.handles[who].last().cloned() else {
+        let Some((actor, home)) = self.handles[who].last().cloned() else {
             return Ok(None);
         };
-        self.op(&place, op(actor)).map(Some)
+        self.op(&home, op(actor)).map(Some)
     }
 
     fn step(&mut self, step: &Step) -> Result<(), String> {
@@ -993,8 +1031,9 @@ impl Run {
                     process: pid.map(process),
                     goal: None,
                 };
-                if let Outcome::Ok(Reply::Joined { actor, .. }) = self.op(PLACES[place], op)? {
-                    self.handles[who].push((actor, PLACES[place].into()));
+                let home = self.names[place].0.clone();
+                if let Outcome::Ok(Reply::Joined { actor, .. }) = self.op(&home, op)? {
+                    self.handles[who].push((actor, home));
                 }
             }
             Step::Lock { who, set, ttl } => {
@@ -1028,8 +1067,9 @@ impl Run {
                     .iter()
                     .find(|f| f.0 == RESOURCES[what])
                     .map_or(0, |f| f.1);
+                let home = self.names[0].0.clone();
                 self.op(
-                    "mac",
+                    &home,
                     Op::Check {
                         channel: "c".into(),
                         resource: RESOURCES[what].into(),
@@ -1091,16 +1131,16 @@ impl Run {
                 })?;
             }
             Step::Dead { place, pid } => {
+                let home = self.names[place].0.clone();
                 self.op(
-                    PLACES[place],
+                    &home,
                     Op::Presence {
-                        alive: vec![],
                         dead: vec![process(pid)],
                     },
                 )?;
             }
             Step::Stale { who, lock, spooled } => {
-                if let Some((actor, place)) = self.handles[who].iter().rev().nth(1).cloned() {
+                if let Some((actor, home)) = self.handles[who].iter().rev().nth(1).cloned() {
                     let op = if lock {
                         Op::Lock {
                             actor,
@@ -1116,12 +1156,23 @@ impl Run {
                         }
                     };
                     self.spooled = spooled;
-                    self.op(&place, op)?;
+                    self.op(&home, op)?;
                 }
             }
             Step::Resend { back } => {
-                if let Some(request) = self.sent.iter().rev().nth(back).cloned() {
+                if let Some(mut request) = self.sent.iter().rev().nth(back).cloned() {
+                    // A place resends under the name it has now.
+                    request.place = self.called(&request.home);
                     self.send(request)?;
+                }
+            }
+            Step::Rename { home, to, pid } => {
+                let new = PLACES.get(to).copied().unwrap_or("renamed").to_owned();
+                let old = std::mem::replace(&mut self.names[home].1, new);
+                let id = self.names[home].0.clone();
+                let dead = vec![process(pid)];
+                if let Outcome::Refused(_) = self.op(&id, Op::Presence { dead })? {
+                    self.names[home].1 = old;
                 }
             }
             Step::Wait(ms) => self.wall += ms,

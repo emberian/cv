@@ -19,8 +19,10 @@ impl World {
             v: PROTOCOL,
             id: 0,
             place: place.into(),
+            home: format!("the home of {place}"),
             op_id: op_id.into(),
             spooled: false,
+            said_at: None,
             op,
         };
         self.bus.apply(&request, self.now).unwrap()
@@ -225,29 +227,11 @@ fn a_dead_process_gives_up_its_leases_and_its_questions_bounce() {
         started: 999,
         ..process(2)
     };
-    w.at(
-        "hbox",
-        Op::Presence {
-            alive: vec![],
-            dead: vec![reused],
-        },
-    );
-    w.at(
-        "mac",
-        Op::Presence {
-            alive: vec![],
-            dead: vec![process(2)],
-        },
-    );
+    w.at("hbox", Op::Presence { dead: vec![reused] });
+    w.at("mac", Op::Presence { dead: vec![process(2)] });
     assert_eq!(w.state("b"), AgentState::Live);
 
-    w.at(
-        "hbox",
-        Op::Presence {
-            alive: vec![],
-            dead: vec![process(2)],
-        },
-    );
+    w.at("hbox", Op::Presence { dead: vec![process(2)] });
     assert_eq!(w.state("b"), AgentState::Gone);
     fence(&w.lock(&a, &["x"]));
     let mail = w.inbox(&a);
@@ -296,13 +280,7 @@ fn a_silent_place_is_unknown_and_its_leases_run_to_their_ttl() {
         }
     ));
     assert_eq!(w.inbox(&a).len(), 0);
-    w.at(
-        "hbox",
-        Op::Presence {
-            alive: vec![process(2)],
-            dead: vec![],
-        },
-    );
+    w.at("hbox", Op::Presence { dead: vec![] });
     assert_eq!(w.state("b"), AgentState::Live);
 }
 
@@ -313,13 +291,6 @@ fn an_operation_sent_twice_happens_once() {
     let first = w.send("mac", "same", say(&a, Some("b"), "hello"));
     assert_eq!(w.send("mac", "same", say(&a, Some("b"), "hello")), first);
     assert_eq!(w.inbox(&b).len(), 1);
-    let other = w.send("mac", "same", say(&a, Some("b"), "goodbye"));
-    assert_eq!(other, Outcome::Refused(Refusal::OpReused { op_id: "same".into() }));
-    // Another place may use the same id.
-    assert!(matches!(
-        w.send("hbox", "same", say(&a, Some("b"), "hello")),
-        Outcome::Ok(_)
-    ));
 
     // A resent release does not end a later lease; a resent grant is repeated only while it holds.
     let granted = w.send("mac", "lock-1", lock(&a, &["x"]));

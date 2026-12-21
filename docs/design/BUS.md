@@ -30,7 +30,13 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
   which joins stdin and stdout to `hub.sock`. It reconnects with backoff, 15 s at most. It looks at
   its agents' processes `(pid, start time, boot id)` every second and reports the dead at once. The
   hub's answer to each `presence` lists the processes to look for, so a restarted place misses none.
-  A place's name belongs to one home: two homes under one name would report each other's agents dead.
+- **Home.** Every request carries its place's name and its *home*: the machine's hardware id and the
+  directory. A name belongs to the first home that used it, however long that home is silent, and the
+  hub refuses it to any other with `PlaceTaken`, which ends that place with a message naming `--name`.
+  Otherwise two machines under one name would report each other's agents dead. Agents belong to the
+  home, so a place started under a new `--name` keeps its agents and gives the old name up. A copied
+  home is another home. A wiped one, or a machine that moves network, is still itself; one with a new
+  hardware id, or a home that was moved to another directory, needs a new name.
 - **Agent.** `cv bus <verb>` is a short-lived client of the place's socket.
 - **One of each.** The hub and the place each hold a lock file for as long as they live. A second one
   on the same home fails at once; a socket left by a crash is replaced. At start each makes `bus/`
@@ -100,13 +106,17 @@ waiting:
     ← {"tick":  {"id": 7, "at": 42, "hub": "<hub run id>"}}
 
 The hub counts applied changes. A watch is answered when the count passes `after`, at once if `hub`
-is another run, and after 25 s regardless. A place keeps one watch open and wakes its local waiters,
+is another run. A place keeps one watch open and wakes its local waiters,
 which ask their own question again. A waiter also asks again every 5 s, since a lease that expires
 applies no change. A connection has one watch; a new one replaces it.
 
+`said_at` in a request is the sending machine's clock when the agent spoke. It comes back in
+`Message.said_at` beside the hub's own `at`, and decides nothing. With `Message.session` it finds the
+transcript moment that sent the message. `cv bus` prints it when the two are over 10 s apart.
+
 A place says three things a hub does not:
 
-    ← {"hello":   {"v": 1, "place": "mac"}}                first, to every client
+    ← {"hello":   {"place": "mac"}}                        first, to every client
     ← {"spooled": {"id": 3}}
     ← {"failed":  {"id": 3, "reason": "the hub cannot be reached, …"}}
 
@@ -175,4 +185,4 @@ else (`gpu:hbox`, `build:persvati`) is taken as written.
 
 Work (a wanted outcome, in the requester's words, and the check that proves it) and jobs (a fair
 queue on each place, with a result for each request and not only for its batch). Links from a message
-to the transcript moment that sent it: `Message.session` and `Message.at` carry what that needs.
+to the transcript moment that sent it: `Message.session` and `Message.said_at` carry what that needs.

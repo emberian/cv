@@ -20,25 +20,22 @@ const OVERVIEW_BYTES: usize = 900 * 1024;
 const SCHEMA: &str = r#"
 CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
 INSERT INTO clock VALUES (1, 0);
-CREATE TABLE places (place TEXT PRIMARY KEY, seen_at INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE ops (
-    place TEXT NOT NULL, op_id TEXT NOT NULL, digest BLOB NOT NULL, reply TEXT NOT NULL, at INTEGER NOT NULL,
-    PRIMARY KEY (place, op_id)
-) WITHOUT ROWID;
+CREATE TABLE places (home TEXT PRIMARY KEY, place TEXT NOT NULL UNIQUE, seen_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE ops (op_id TEXT PRIMARY KEY, reply TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX ops_at ON ops(at);
 CREATE TABLE agents (
-    channel TEXT NOT NULL, name TEXT NOT NULL, incarnation INTEGER NOT NULL, place TEXT NOT NULL,
+    channel TEXT NOT NULL, name TEXT NOT NULL, incarnation INTEGER NOT NULL, home TEXT NOT NULL,
     session TEXT, pid INTEGER, started INTEGER, boot TEXT,
     state TEXT NOT NULL CHECK (state IN ('live', 'gone', 'done')),
     goal TEXT, status TEXT, status_at INTEGER,
     direct_cursor INTEGER NOT NULL, broadcast_cursor INTEGER NOT NULL,
     PRIMARY KEY (channel, name)
 ) WITHOUT ROWID;
-CREATE INDEX agents_process ON agents(place, pid) WHERE state = 'live';
+CREATE INDEX agents_process ON agents(home, pid) WHERE state = 'live';
 CREATE TABLE messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL,
     sender TEXT NOT NULL, recipient TEXT, re INTEGER REFERENCES messages(seq), body TEXT NOT NULL, session TEXT,
-    ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot'))
+    said_at INTEGER, ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot'))
 );
 CREATE INDEX messages_to ON messages(channel, recipient, seq);
 CREATE INDEX messages_open ON messages(channel, recipient) WHERE ask_state = 'open';
@@ -122,7 +119,7 @@ impl Bus {
 
     /// Apply one request. An error means it was not applied. A refusal undoes all that was asked, and
     /// keeps only what any request brings: the time, what has lapsed by then, and that the place was
-    /// heard. A turn the agent already had stays.
+    /// heard. A turn the agent already had stays. A place that may not speak brings nothing.
     pub fn apply(&mut self, request: &Request, wall_ms: i64) -> Result<Outcome, BusError> {
         if request.v != PROTOCOL {
             return Ok(Outcome::Refused(invalid(format!(
@@ -130,20 +127,30 @@ impl Bus {
                 request.v
             ))));
         }
+        if request.home.is_empty() {
+            return Ok(Outcome::Refused(invalid(
+                "the request does not say which home it is from",
+            )));
+        }
         let mut tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !may_use_name(&tx, request)? {
+            return Ok(Outcome::Refused(Refusal::PlaceTaken {
+                place: request.place.clone(),
+            }));
+        }
         let now = wall_ms;
         set_clock(&tx, now)?;
         tx.execute("DELETE FROM leases WHERE expires_at <= ?1", [now])?;
         tx.execute("DELETE FROM turns WHERE keep_until <= ?1", [now])?;
         tx.execute(
-            "INSERT INTO places VALUES (?1, ?2) ON CONFLICT DO UPDATE SET seen_at = excluded.seen_at",
-            params![request.place, now],
+            "INSERT INTO places VALUES (?1, ?2, ?3)
+             ON CONFLICT DO UPDATE SET place = excluded.place, seen_at = excluded.seen_at",
+            params![request.home, request.place, now],
         )?;
-        let digest = blake3::hash(&serde_json::to_vec(&request.op)?);
         // Presence is not remembered: it may be repeated, and it comes every few seconds.
         let remembered = !request.op.is_read() && !matches!(request.op, Op::Presence { .. });
         if remembered {
-            if let Some(earlier) = earlier_answer(&tx, request, digest.as_bytes())? {
+            if let Some(earlier) = earlier_answer(&tx, request)? {
                 tx.commit()?;
                 return Ok(earlier);
             }
@@ -152,25 +159,25 @@ impl Bus {
         let outcome = match (At {
             tx: &savepoint,
             now,
-            place: &request.place,
+            request,
         })
         .run(&request.op)
         {
             Ok(reply) => {
                 // A queued lock is not remembered: asking again is how it keeps its turn.
                 if remembered && !matches!(reply, Reply::Queued { .. }) {
-                    remember(&savepoint, request, digest.as_bytes(), &reply, now)?;
+                    remember(&savepoint, request, &reply, now)?;
                 }
                 savepoint.commit()?;
                 Outcome::Ok(reply)
             }
             Err(Stop::Refused(refusal)) => {
                 drop(savepoint);
-                match last_words(&request.op).filter(|_| request.spooled) {
+                match request.op.said().filter(|_| request.spooled) {
                     Some((actor, text)) => {
                         let seq = return_to_sender(&tx, request, actor, text, &refusal, now)?;
                         let reply = Reply::Bounced { refusal, seq };
-                        remember(&tx, request, digest.as_bytes(), &reply, now)?;
+                        remember(&tx, request, &reply, now)?;
                         Outcome::Ok(reply)
                     }
                     None => Outcome::Refused(refusal),
@@ -206,25 +213,24 @@ fn set_clock(tx: &Connection, now: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn remember(tx: &Connection, request: &Request, digest: &[u8], reply: &Reply, now: i64) -> Result<(), BusError> {
+/// A name belongs to the first home that used it, however long that home is silent: under it, another
+/// machine would declare agents dead whose processes it cannot see. A home that takes a new name
+/// keeps its agents and gives the old name up.
+fn may_use_name(tx: &Connection, request: &Request) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM places WHERE place = ?1 AND home <> ?2)",
+        params![request.place, request.home],
+        |r| r.get(0),
+    )
+}
+
+fn remember(tx: &Connection, request: &Request, reply: &Reply, now: i64) -> Result<(), BusError> {
     tx.execute(
-        "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![request.place, request.op_id, digest, serde_json::to_string(reply)?, now],
+        "INSERT INTO ops VALUES (?1, ?2, ?3)",
+        params![request.op_id, serde_json::to_string(reply)?, now],
     )?;
     tx.execute("DELETE FROM ops WHERE at < ?1", [now - OPS_KEEP_MS])?;
     Ok(())
-}
-
-/// Who said what, for the operations a place may spool.
-fn last_words(op: &Op) -> Option<(&Actor, &str)> {
-    match op {
-        Op::Status { actor, text } => Some((actor, text)),
-        Op::Done { actor, summary } => Some((actor, summary)),
-        Op::Say { actor, body, .. } | Op::Ask { actor, body, .. } | Op::Reply { actor, body, .. } => {
-            Some((actor, body))
-        }
-        _ => None,
-    }
 }
 
 /// Put a refused spooled operation in its sender's inbox, whichever process has the name now.
@@ -246,20 +252,11 @@ fn return_to_sender(
     Ok((told == 1).then(|| tx.last_insert_rowid()))
 }
 
-fn earlier_answer(tx: &Transaction<'_>, request: &Request, digest: &[u8]) -> Result<Option<Outcome>, BusError> {
-    let row: Option<(Vec<u8>, String)> = tx
-        .query_row(
-            "SELECT digest, reply FROM ops WHERE place = ?1 AND op_id = ?2",
-            params![request.place, request.op_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+fn earlier_answer(tx: &Transaction<'_>, request: &Request) -> Result<Option<Outcome>, BusError> {
+    let reply: Option<String> = tx
+        .query_row("SELECT reply FROM ops WHERE op_id = ?1", [&request.op_id], |r| r.get(0))
         .optional()?;
-    let Some((seen, reply)) = row else { return Ok(None) };
-    if seen != digest {
-        return Ok(Some(Outcome::Refused(Refusal::OpReused {
-            op_id: request.op_id.clone(),
-        })));
-    }
+    let Some(reply) = reply else { return Ok(None) };
     let reply: Reply = serde_json::from_str(&reply)?;
     // A grant is repeated only while it is still true.
     if let (Op::Lock { actor, .. } | Op::Renew { actor, .. }, Reply::Granted { leases } | Reply::Renewed { leases }) =
@@ -315,6 +312,7 @@ fn check_body(body: &str) -> Result<(), Refusal> {
 
 struct Agent {
     incarnation: i64,
+    home: String,
     place: String,
     session: Option<String>,
     process: Option<Process>,
@@ -332,7 +330,7 @@ struct Turn {
 struct At<'a> {
     tx: &'a Connection,
     now: i64,
-    place: &'a str,
+    request: &'a Request,
 }
 
 impl At<'_> {
@@ -454,16 +452,17 @@ impl At<'_> {
             } => Ok(Reply::Checked {
                 live: live_fence(self.tx, channel, resource)? == Some(*fence),
             }),
-            Op::Presence { alive: _, dead } => {
+            Op::Presence { dead } => {
                 for process in dead {
                     let mut find = self.tx.prepare_cached(
                         "SELECT channel, name FROM agents
-                         WHERE place = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4 AND state = 'live'",
+                         WHERE home = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4 AND state = 'live'",
                     )?;
                     let ended: Vec<(String, String)> = find
-                        .query_map(params![self.place, process.pid, process.started, process.boot], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })?
+                        .query_map(
+                            params![self.request.home, process.pid, process.started, process.boot],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?
                         .collect::<Result<_, _>>()?;
                     for (channel, name) in ended {
                         self.depart(&channel, &name, AgentState::Gone)?;
@@ -473,9 +472,9 @@ impl At<'_> {
                     .tx
                     .prepare_cached(
                         "SELECT DISTINCT pid, started, boot FROM agents
-                         WHERE place = ?1 AND state = 'live' AND pid IS NOT NULL",
+                         WHERE home = ?1 AND state = 'live' AND pid IS NOT NULL",
                     )?
-                    .query_map([self.place], |r| {
+                    .query_map([&self.request.home], |r| {
                         Ok(Process {
                             pid: r.get(0)?,
                             started: r.get(1)?,
@@ -494,19 +493,20 @@ impl At<'_> {
     fn agent(&self, channel: &str, name: &str) -> rusqlite::Result<Option<Agent>> {
         self.tx
             .prepare_cached(
-                "SELECT a.incarnation, a.place, a.session, a.pid, a.started, a.boot, a.state, p.seen_at,
+                "SELECT a.incarnation, a.home, p.place, a.session, a.pid, a.started, a.boot, a.state, p.seen_at,
                         a.direct_cursor, a.broadcast_cursor
-                 FROM agents a JOIN places p USING (place) WHERE a.channel = ?1 AND a.name = ?2",
+                 FROM agents a JOIN places p USING (home) WHERE a.channel = ?1 AND a.name = ?2",
             )?
             .query_row(params![channel, name], |r| {
                 Ok(Agent {
                     incarnation: r.get(0)?,
-                    place: r.get(1)?,
-                    session: r.get(2)?,
-                    process: process_of(r, 3)?,
-                    state: self.state_of(&r.get::<_, String>(6)?, r.get(7)?),
-                    direct_cursor: r.get(8)?,
-                    broadcast_cursor: r.get(9)?,
+                    home: r.get(1)?,
+                    place: r.get(2)?,
+                    session: r.get(3)?,
+                    process: process_of(r, 4)?,
+                    state: self.state_of(&r.get::<_, String>(7)?, r.get(8)?),
+                    direct_cursor: r.get(9)?,
+                    broadcast_cursor: r.get(10)?,
                 })
             })
             .optional()
@@ -543,7 +543,8 @@ impl At<'_> {
             None => (1, false, last, last),
             Some(old) => {
                 let same_session = session.is_some() && old.session.as_deref() == session;
-                let same_process = process.is_some() && old.process.as_ref() == process && old.place == self.place;
+                let same_process =
+                    process.is_some() && old.process.as_ref() == process && old.home == self.request.home;
                 if same_process {
                     session = session.or(old.session.as_deref());
                 }
@@ -571,10 +572,10 @@ impl At<'_> {
             }
         };
         self.tx.execute(
-            "INSERT INTO agents (channel, name, incarnation, place, session, pid, started, boot, state, goal,
+            "INSERT INTO agents (channel, name, incarnation, home, session, pid, started, boot, state, goal,
                                  direct_cursor, broadcast_cursor)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'live', ?9, ?10, ?11)
-             ON CONFLICT DO UPDATE SET incarnation = excluded.incarnation, place = excluded.place,
+             ON CONFLICT DO UPDATE SET incarnation = excluded.incarnation, home = excluded.home,
                 session = excluded.session, pid = excluded.pid, started = excluded.started,
                 boot = excluded.boot, state = 'live',
                 -- A successor takes over the name and its mail, not what its predecessor was doing.
@@ -584,7 +585,7 @@ impl At<'_> {
                 channel,
                 name,
                 incarnation,
-                self.place,
+                self.request.home,
                 session,
                 process.map(|p| p.pid),
                 process.map(|p| p.started),
@@ -687,8 +688,8 @@ impl At<'_> {
         body: &str,
     ) -> Step<i64> {
         self.tx.execute(
-            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body, session, ask_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body, session, said_at, ask_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 self.now,
                 actor.channel,
@@ -698,6 +699,7 @@ impl At<'_> {
                 re,
                 body,
                 sender.session,
+                self.request.said_at,
                 (kind == MessageKind::Ask).then_some("open")
             ],
         )?;
@@ -752,11 +754,11 @@ impl At<'_> {
         // A broadcast is not news to its sender; a direct message to oneself is mail.
         let mut find = self.tx.prepare_cached(
             "SELECT * FROM (
-                SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
+                SELECT seq, at, kind, sender, recipient, re, body, session, said_at FROM messages
                 WHERE channel = ?1 AND recipient = ?2 AND seq > ?3 ORDER BY seq LIMIT ?6)
              UNION ALL
              SELECT * FROM (
-                SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
+                SELECT seq, at, kind, sender, recipient, re, body, session, said_at FROM messages
                 WHERE channel = ?1 AND recipient IS NULL AND seq > ?4 AND sender <> ?2 AND NOT ?5
                 ORDER BY seq LIMIT ?6)
              ORDER BY seq",
@@ -780,6 +782,7 @@ impl At<'_> {
                 re: r.get(5)?,
                 body: r.get(6)?,
                 session: r.get(7)?,
+                said_at: r.get(8)?,
             };
             bytes += serde_json::to_string(&message)?.len();
             if messages.len() == limit || (bytes > PAGE_BYTES && !messages.is_empty()) {
@@ -972,10 +975,10 @@ impl At<'_> {
         let agents = self
             .tx
             .prepare(
-                "SELECT a.channel, a.name, a.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
+                "SELECT a.channel, a.name, p.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
                     (SELECT count(*) FROM messages m
                      WHERE m.channel = a.channel AND m.recipient = a.name AND m.seq > a.direct_cursor)
-                 FROM agents a JOIN places p USING (place)
+                 FROM agents a JOIN places p USING (home)
                  WHERE ?1 IS NULL OR a.channel = ?1 ORDER BY a.channel, a.name",
             )?
             .query_map([channel], |r| {

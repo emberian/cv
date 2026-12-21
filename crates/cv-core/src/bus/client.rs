@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use super::serve::{bus_dir, WATCH_MAX};
+use super::hub::now_ms;
+use super::serve::bus_dir;
 use super::wire::{Frame, Lines, Signal};
 use super::{Op, Outcome, Request, PROTOCOL};
 
@@ -58,10 +59,7 @@ impl Link {
             place: String::new(),
         };
         match link.read(Instant::now() + RETURN_MAX)? {
-            Some(Frame::Signal(Signal::Hello { v: PROTOCOL, place })) => link.place = place,
-            Some(Frame::Signal(Signal::Hello { v, .. })) => {
-                bail!("the place speaks protocol {v}, this cv {PROTOCOL}; restart it with this cv")
-            }
+            Some(Frame::Signal(Signal::Hello { place })) => link.place = place,
             Some(other) => bail!("the place began with {other:?}"),
             None => bail!("the place did not say hello within {RETURN_MAX:?}"),
         }
@@ -118,9 +116,11 @@ impl Client {
         let line = Frame::Request(Request {
             v: PROTOCOL,
             id,
-            place: self.link.place.clone(),
+            place: String::new(),
+            home: String::new(),
             op_id: uuid::Uuid::new_v4().to_string(),
             spooled: false,
+            said_at: Some(now_ms()),
             op,
         })
         .encode()?;
@@ -179,37 +179,27 @@ impl Client {
         let until = Instant::now() + within;
         loop {
             match self.watch(until) {
-                Ok(Some(true)) => return Ok(true),
-                Ok(Some(false)) => {}
-                Ok(None) => return Ok(false),
+                Ok(changed) => return Ok(changed),
                 Err(lost) => self.reopen(lost)?,
             }
         }
     }
 
-    /// Whether a tick told of a change; `None` when `until` passed first.
-    fn watch(&mut self, until: Instant) -> Result<Option<bool>> {
+    fn watch(&mut self, until: Instant) -> Result<bool> {
         self.last_id += 1;
         let id = self.last_id;
-        let watch = Signal::Watch {
-            id,
-            after: self.seen.1,
-            hub: self.seen.0.clone(),
-        };
-        self.link.write(&Frame::Signal(watch).encode()?)?;
-        while let Some(frame) = self.link.read(until.min(Instant::now() + 2 * WATCH_MAX))? {
-            if let Frame::Signal(Signal::Tick { id: ticked, at, hub }) = frame {
-                if ticked == id {
-                    let now = (hub, at);
-                    let moved = now != self.seen;
-                    self.seen = now;
-                    return Ok(Some(moved));
+        let (hub, after) = self.seen.clone();
+        self.link
+            .write(&Frame::Signal(Signal::Watch { id, after, hub }).encode()?)?;
+        while let Some(frame) = self.link.read(until)? {
+            match frame {
+                Frame::Signal(Signal::Tick { id: ticked, at, hub }) if ticked == id => {
+                    self.seen = (hub, at);
+                    return Ok(true);
                 }
+                _ => {}
             }
         }
-        if Instant::now() < until {
-            bail!("the place stopped answering");
-        }
-        Ok(None)
+        Ok(false)
     }
 }

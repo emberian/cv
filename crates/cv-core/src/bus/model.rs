@@ -3,8 +3,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
-/// A lease nobody renews ends after this long.
-pub const DEFAULT_TTL_MS: i64 = 180_000;
 pub const MAX_TTL_MS: i64 = 3_600_000;
 /// A queued lock request keeps its turn for this long after it last asked.
 pub const QUEUE_KEEP_MS: i64 = 60_000;
@@ -17,13 +15,17 @@ pub struct Request {
     pub v: u32,
     /// Correlates the response on a shared connection.
     pub id: u64,
+    /// The name its place goes by, and the home that has the name: this machine and its cv home.
     pub place: String,
+    pub home: String,
     /// Names this operation for good: resent after a lost answer, it returns the first answer.
     pub op_id: String,
     /// The place took this in while the hub was away and told the agent so. A refusal then goes to
     /// the agent's inbox, since nobody waits for the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spooled: bool,
+    /// When the agent spoke, on its own machine's clock. It decides nothing.
+    pub said_at: Option<i64>,
     pub op: Op,
 }
 
@@ -135,9 +137,8 @@ pub enum Op {
         resource: String,
         fence: i64,
     },
-    /// From the place itself: the processes it looked for and found, or found gone.
+    /// From the place itself: it is here, and these processes of its agents have ended.
     Presence {
-        alive: Vec<Process>,
         dead: Vec<Process>,
     },
     Overview {
@@ -150,13 +151,17 @@ impl Op {
     pub fn is_read(&self) -> bool {
         matches!(self, Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. })
     }
-    /// Only these may wait in a place's spool while the hub is unreachable. A lock may not: nobody
-    /// can promise it.
-    pub fn may_spool(&self) -> bool {
-        matches!(
-            self,
-            Op::Status { .. } | Op::Say { .. } | Op::Reply { .. } | Op::Ask { .. } | Op::Done { .. }
-        )
+    /// Who says what. Only these may wait in a place's spool while the hub is unreachable. A lock may
+    /// not: nobody can promise it.
+    pub fn said(&self) -> Option<(&Actor, &str)> {
+        match self {
+            Op::Status { actor, text } => Some((actor, text)),
+            Op::Done { actor, summary } => Some((actor, summary)),
+            Op::Say { actor, body, .. } | Op::Ask { actor, body, .. } | Op::Reply { actor, body, .. } => {
+                Some((actor, body))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -232,8 +237,11 @@ pub enum Refusal {
     Deadlock { with: Vec<String> },
     #[error("not held any more: {resources:?}")]
     NotHeld { resources: Vec<String> },
-    #[error("operation {op_id} was already used for something else")]
-    OpReused { op_id: String },
+    #[error(
+        "the place name {place} belongs to another machine or cv home; \
+         start this one under a name of its own: cv bus place --name <name>"
+    )]
+    PlaceTaken { place: String },
     #[error("{reason}")]
     Invalid { reason: String },
 }
@@ -268,8 +276,11 @@ pub struct Message {
     pub to: Option<String>,
     pub re: Option<i64>,
     pub body: String,
-    /// The sender's session, so a reader can open the transcript at `at`.
+    /// The sender's session, so a reader can open the transcript at `said_at`.
     pub session: Option<String>,
+    /// When it was said, on the sending machine's clock. Long before `at` if it was spooled. `None`
+    /// for what the hub itself says.
+    pub said_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

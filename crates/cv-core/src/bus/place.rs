@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use super::serve::{bus_dir, log, refused, serve, survive_broken_pipes, Seat, Ticks};
 use super::spool::Spool;
 use super::wire::{Frame, Lines, Signal};
-use super::{Op, Outcome, Process, Reply, Request, Response, PROTOCOL};
+use super::{Op, Outcome, Process, Refusal, Reply, Request, Response, PROTOCOL};
 use crate::lanes::current_boot_id;
 use crate::state::tables::proc_start_time_of;
 
@@ -48,6 +48,8 @@ pub(super) const TIMING: Timing = Timing {
     retry_max: Duration::from_secs(15),
 };
 
+const NAME_MAX: usize = 128;
+
 /// How to reach the hub.
 #[derive(Debug, Clone)]
 pub(super) enum Reach {
@@ -69,7 +71,8 @@ impl Reach {
 }
 
 /// Be this home's place until stopped: `name`, else this machine's, linked to the hub on the ssh
-/// host `hub`, else in this home. A second one fails at once. Two homes must not share a name.
+/// host `hub`, else in this home. A second one fails at once, and so does one whose name the hub
+/// knows as another home's.
 pub fn run(name: Option<String>, hub: Option<String>) -> Result<()> {
     let dir = bus_dir()?;
     let reach = match hub {
@@ -87,6 +90,29 @@ pub fn machine_name() -> String {
     let name = String::from_utf8_lossy(&buffer);
     let name = name.split(['\0', '.']).next().unwrap_or_default();
     if name.is_empty() { "unnamed" } else { name }.to_owned()
+}
+
+/// What makes this home this one and no other: the machine's hardware id and the directory. A home
+/// copied elsewhere is another home; one that is wiped, or whose machine moves, is still itself.
+fn home_of(dir: &Path) -> Result<String> {
+    let machine = machine_id().context("this machine has no id to tell it from others by")?;
+    Ok(format!("{machine}:{}", dir.canonicalize()?.display()))
+}
+
+#[cfg(target_os = "macos")]
+fn machine_id() -> Option<String> {
+    let mut id = [0u8; 16];
+    let patience = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+    // SAFETY: `id` has the 16 bytes a uuid takes, and both pointers outlive the call.
+    let found = unsafe { libc::gethostuuid(id.as_mut_ptr(), &patience) } == 0;
+    found.then(|| uuid::Uuid::from_bytes(id).to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn machine_id() -> Option<String> {
+    let id = std::fs::read_to_string("/etc/machine-id").ok()?;
+    let id = id.trim();
+    (id.len() >= 32).then(|| id.to_owned())
 }
 
 /// The identity of a running process, as a place recognises it. `None` if there is no such process.
@@ -136,16 +162,20 @@ fn is_zombie(_pid: libc::pid_t) -> bool {
 }
 
 pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Result<()> {
-    if name.is_empty() || name.len() > 128 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("a place's name is 1 to 128 bytes without spaces: {name:?}");
+    if name.is_empty() || name.len() > NAME_MAX || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("a place's name is 1 to {NAME_MAX} bytes without spaces: {name:?}");
     }
     survive_broken_pipes();
     let seat = Seat::take(dir, "place")?;
+    let home = home_of(dir)?;
     let spool = Spool::open(&dir.join("spool.jsonl"))?;
     let kept = spool.len();
+    let (stop, stopped) = channel::<String>();
     let place = Arc::new(Place {
         name: name.to_owned(),
+        home,
         timing,
+        stop: stop.clone(),
         ticks: Arc::new(Ticks::new(String::new())),
         state: Mutex::new(State {
             spool,
@@ -159,10 +189,7 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
     let listener = seat.listen()?;
     log(format_args!("place: {name} ready in {}, {kept} spooled", dir.display()));
 
-    // A place with one of these gone would look alive and do nothing, so it ends with the first.
-    let (alive, ended) = channel::<()>();
     let hello = Signal::Hello {
-        v: PROTOCOL,
         place: place.name.clone(),
     };
     let mut parts: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
@@ -173,21 +200,23 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
     let at = place.clone();
     parts.push(Box::new(move || at.stay_linked(&reach)));
     parts.push(Box::new(move || place.keep_watch()));
+    // A place with one of these gone would look alive and do nothing, so it ends with the first.
     for part in parts {
-        let alive = alive.clone();
+        let stop = stop.clone();
         thread::Builder::new().spawn(move || {
-            let _alive = alive;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(part));
-            let _ = _alive.send(());
+            let _ = stop.send("a part of the place stopped".into());
         })?;
     }
-    let _ = ended.recv();
-    bail!("a part of the place stopped")
+    bail!(stopped.recv()?)
 }
 
 struct Place {
     name: String,
+    home: String,
     timing: Timing,
+    /// Ends the place, with the reason.
+    stop: Sender<String>,
     ticks: Arc<Ticks>,
     /// Never held while reading from or writing to a connection.
     state: Mutex<State>,
@@ -246,14 +275,17 @@ impl Place {
     /// Take one operation from an agent and wait for its answer.
     fn submit(&self, mut request: Request) -> Frame {
         let id = request.id;
-        request.place.clone_from(&self.name);
+        // Checked at its longest, since a line the hub will not read would block the spool. It may be
+        // sent under a longer name than this one.
         request.id = u64::MAX;
         request.spooled = true;
-        // Checked at its longest, since a line the hub will not read would block the spool.
+        request.place = "\\".repeat(NAME_MAX);
+        request.home.clone_from(&self.home);
         if let Err(long) = Frame::Request(request.clone()).encode() {
             return refused(id, long.to_string());
         }
         request.spooled = false;
+        request.place.clone_from(&self.name);
         let said = match self.take(request) {
             Ok(said) => said,
             Err((number, answer)) => self.await_answer(number, &answer),
@@ -270,7 +302,7 @@ impl Place {
         let mut state = self.state();
         let up = state.open.as_ref().is_some_and(|open| open.up);
         if !up {
-            if request.op.may_spool() {
+            if request.op.said().is_some() {
                 return Ok(state.keep(request));
             }
             if let Some(fault) = &state.fault {
@@ -288,10 +320,8 @@ impl Place {
     }
 
     fn await_answer(&self, number: u64, answer: &Receiver<Said>) -> Said {
-        match answer.recv_timeout(self.timing.hold) {
-            Ok(said) => return said,
-            Err(RecvTimeoutError::Disconnected) => return Said::Failed("the place dropped it".into()),
-            Err(RecvTimeoutError::Timeout) => {}
+        if let Ok(said) = answer.recv_timeout(self.timing.hold) {
+            return said;
         }
         match self.state().waiting.remove(&number) {
             Some(waiting) => Said::Failed(waiting.without_answer("the hub has not answered")),
@@ -342,7 +372,7 @@ impl Place {
             stop.stop();
             return (false, format!("starting a thread: {error}"));
         }
-        self.state().linked(out, stop.clone(), &self.name);
+        self.state().linked(out, stop.clone(), self);
         let mut from = Lines::new(from);
         let ended = loop {
             let heard = match from.next_line() {
@@ -379,7 +409,7 @@ impl Place {
                 if let Some(open) = &mut state.open {
                     open.watching = false;
                 }
-                state.go_on(&self.ticks);
+                state.go_on(self);
                 return Ok(());
             }
             other => return Err(format!("the hub said {other:?}")),
@@ -401,7 +431,13 @@ impl Place {
             Asker::Beat => {
                 match outcome? {
                     Outcome::Ok(Reply::Present { processes }) => state.processes = processes.into_iter().collect(),
-                    other => return Err(format!("the hub does not take this place: {other:?}")),
+                    Outcome::Refused(refusal) => {
+                        if matches!(refusal, Refusal::PlaceTaken { .. }) {
+                            let _ = self.stop.send(refusal.to_string());
+                        }
+                        return Err(refusal.to_string());
+                    }
+                    other => return Err(format!("the hub answered presence with {other:?}")),
                 }
                 if let Some(open) = &mut state.open {
                     open.greeted = true;
@@ -420,7 +456,7 @@ impl Place {
                 state.spool.delivered().map_err(|error| format!("the spool: {error}"))?;
             }
         }
-        state.go_on(&self.ticks);
+        state.go_on(self);
         Ok(())
     }
 
@@ -430,7 +466,7 @@ impl Place {
         loop {
             thread::sleep(self.timing.look);
             let known: Vec<Process> = self.state().processes.iter().cloned().collect();
-            let (dead, alive): (Vec<_>, Vec<_>) = known.into_iter().partition(has_ended);
+            let dead: Vec<Process> = known.into_iter().filter(has_ended).collect();
             let mut state = self.state();
             if let Some(why) = state.overdue(&self.timing) {
                 state.drop_link(why);
@@ -444,7 +480,7 @@ impl Place {
             }
             // While the spool is on its way the dead are left out: their last words go first.
             let dead = if open.up { dead } else { Vec::new() };
-            state.beat(&self.name, alive, dead);
+            state.beat(self, dead);
         }
     }
 }
@@ -488,15 +524,17 @@ impl State {
     }
 
     /// Say that this place is here. The answer names the processes to look for.
-    fn beat(&mut self, place: &str, alive: Vec<Process>, dead: Vec<Process>) {
+    fn beat(&mut self, place: &Place, dead: Vec<Process>) {
         let number = self.enqueue(
             Request {
                 v: PROTOCOL,
                 id: 0,
-                place: place.to_owned(),
+                place: place.name.clone(),
+                home: place.home.clone(),
                 op_id: uuid::Uuid::new_v4().to_string(),
                 spooled: false,
-                op: Op::Presence { alive, dead },
+                said_at: None,
+                op: Op::Presence { dead },
             },
             Asker::Beat,
         );
@@ -506,7 +544,7 @@ impl State {
         }
     }
 
-    fn linked(&mut self, out: Sender<Vec<u8>>, stop: Stop, place: &str) {
+    fn linked(&mut self, out: Sender<Vec<u8>>, stop: Stop, place: &Place) {
         self.open = Some(Open {
             out,
             stop,
@@ -516,18 +554,21 @@ impl State {
             beat_at: Instant::now(),
             dropped: None,
         });
-        self.beat(place, Vec::new(), Vec::new());
+        self.beat(place, Vec::new());
     }
 
     /// Send what may be sent now: the spool first, one at a time, and then everything else.
-    fn go_on(&mut self, ticks: &Ticks) {
+    fn go_on(&mut self, place: &Place) {
         let Some(open) = &mut self.open else { return };
         if !open.greeted {
             return;
         }
         if let Some(first) = self.spool.first() {
             if !self.waiting.values().any(|w| matches!(w.asker, Asker::Spool)) {
-                let first = first.clone();
+                let mut first = first.clone();
+                // Taken, perhaps, before the place was given another name.
+                first.place.clone_from(&place.name);
+                first.home.clone_from(&place.home);
                 let number = self.enqueue(first, Asker::Spool);
                 self.send(number);
             }
@@ -540,7 +581,7 @@ impl State {
         }
         if !open.watching {
             open.watching = true;
-            let (hub, after) = ticks.read();
+            let (hub, after) = place.ticks.read();
             let watch = Frame::Signal(Signal::Watch { id: 0, after, hub });
             let _ = open.out.send(watch.encode().expect("a watch is short"));
         }
@@ -582,7 +623,7 @@ impl State {
         self.fault = (!was_up).then(|| why.to_owned());
         for (number, mut waiting) in std::mem::take(&mut self.waiting) {
             let Asker::Agent(agent) = &waiting.asker else { continue };
-            if waiting.request.op.may_spool() {
+            if waiting.request.op.said().is_some() {
                 let said = self.keep(waiting.request);
                 let _ = agent.send(said);
             } else if was_up {

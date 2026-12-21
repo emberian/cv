@@ -127,6 +127,19 @@ struct Running(Child);
 
 impl Running {
     fn start(dir: &Path, role: &str, hub: &str) -> Self {
+        Self::start_to(Stdio::inherit(), dir, role, hub)
+    }
+    /// What a place says as it gives up.
+    fn refusal(dir: &Path, role: &str, hub: &str) -> String {
+        let mut place = Self::start_to(Stdio::piped(), dir, role, hub);
+        let _open = place.0.stdin.take(); // Closed, it would end the child for another reason.
+        until("it gives up", || place.0.try_wait().unwrap().is_some());
+        let mut said = String::new();
+        place.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+        assert_eq!(place.0.wait().unwrap().code(), Some(1), "{said}");
+        said
+    }
+    fn start_to(errors: Stdio, dir: &Path, role: &str, hub: &str) -> Self {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["bus::tests::role", "--exact", "--nocapture"])
             .env("CV_BUS_TEST_ROLE", role)
@@ -134,6 +147,7 @@ impl Running {
             .env("CV_BUS_TEST_HUB", hub)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
+            .stderr(errors)
             .spawn()
             .unwrap();
         Self(child)
@@ -225,6 +239,21 @@ fn until(what: &str, mut done: impl FnMut() -> bool) -> Duration {
         thread::sleep(Duration::from_millis(20));
     }
     began.elapsed()
+}
+
+/// A request as a client writes it.
+fn line(op: Op) -> Vec<u8> {
+    let request = Request {
+        v: PROTOCOL,
+        id: 1,
+        place: String::new(),
+        home: String::new(),
+        op_id: uuid::Uuid::new_v4().to_string(),
+        spooled: false,
+        said_at: Some(hub::now_ms()),
+        op,
+    };
+    Frame::Request(request).encode().unwrap()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -491,9 +520,7 @@ fn a_second_hub_or_place_fails_and_a_dead_ones_socket_does_not_matter() {
     for role in ["hub", "place"] {
         let error = Seat::take(&home.bus(), role).err().unwrap().to_string();
         assert!(error.contains("already running"), "{error}");
-        let mut second = Running::start(&home.bus(), role, &home.hub_socket());
-        let _open = second.0.stdin.take(); // Closed, it would end the child for another reason.
-        assert_eq!(second.0.wait().unwrap().code(), Some(1));
+        Running::refusal(&home.bus(), role, &home.hub_socket());
     }
     assert!(ann.reaches_hub(), "the first ones were not disturbed");
 
@@ -503,6 +530,82 @@ fn a_second_hub_or_place_fails_and_a_dead_ones_socket_does_not_matter() {
     let _hub = home.hub();
     let _place = home.place("p", &home.hub_socket());
     until("both serve again", || ann.reaches_hub());
+}
+
+#[test]
+fn another_machine_cannot_take_a_places_name_or_end_its_agents() {
+    let (a, b) = (Home::new(), Home::new());
+    let _hub = a.hub();
+    let place = a.place("mac", &a.hub_socket());
+    let (mut child, process) = sleeper();
+    let mut ann = a.joined_in("ann", process);
+    ann.lock("gpu").unwrap();
+    let refused = |when: &str| {
+        let said = Running::refusal(&b.bus(), "mac", &a.hub_socket());
+        assert!(said.contains("cv bus place --name"), "{when}: {said}");
+    };
+    refused("while the first is up");
+    place.kill();
+    refused("while the first is away");
+    let _there = b.place("mac2", &a.hub_socket());
+    let mut bob = b.joined("bob");
+    assert_eq!(bob.lock("gpu"), None);
+
+    // The first is still itself, and still answers for its agents.
+    let _place = a.place("mac", &a.hub_socket());
+    until("the first is linked", || ann.reaches_hub());
+    assert_eq!(ann.lock("gpu"), Some(1));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until("ann is found gone", || bob.lock("gpu").is_some());
+}
+
+#[test]
+fn a_renamed_place_keeps_its_agents_and_delivers_its_spool_once() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("old", &home.hub_socket());
+    let (mut child, process) = sleeper();
+    let mut ann = home.joined_in("ann", process);
+    let mut bob = home.joined("bob");
+    ann.lock("gpu").unwrap();
+    hub.kill();
+    assert_eq!(ann.say("bob", "one"), Answer::Spooled);
+    let spool = home.bus().join("spool.jsonl");
+    let kept = fs::read(&spool).unwrap();
+    let _hub = home.hub();
+    until("it arrives", || bob.heard() == ["one"]);
+    until("the spool is emptied", || fs::metadata(&spool).unwrap().len() == 0);
+    place.kill();
+    fs::write(&spool, kept).unwrap();
+
+    let _place = home.place("new", &home.hub_socket());
+    until("the spool is emptied again", || {
+        fs::metadata(&spool).unwrap().len() == 0
+    });
+    assert_eq!(bob.heard(), ["one"]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until("ann is found gone", || bob.lock("gpu").is_some());
+}
+
+#[test]
+fn a_spooled_message_keeps_the_time_it_was_said() {
+    let home = Home::new();
+    let hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    hub.kill();
+    let before = hub::now_ms();
+    assert_eq!(ann.say("bob", "one"), Answer::Spooled);
+    let after = hub::now_ms();
+    thread::sleep(Duration::from_millis(500));
+    let _hub = home.hub();
+    until("it arrives", || !bob.mail().is_empty());
+    let message = bob.mail().remove(0);
+    let said = message.said_at.unwrap();
+    assert!((before..=after).contains(&said), "{before} {said} {after}");
+    assert!(message.at >= after + 500, "the hub's order goes by its own clock");
 }
 
 #[test]
@@ -518,16 +621,7 @@ fn a_client_that_stalls_holds_up_nobody() {
         half.write_all(br#"{"v":1,"id":1,"place":"#).unwrap();
         let mut deaf = connect();
         deaf.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
-        let line = Frame::Request(Request {
-            v: PROTOCOL,
-            id: 1,
-            place: "q".into(),
-            op_id: "q".into(),
-            spooled: false,
-            op: Op::Overview { channel: None },
-        })
-        .encode()
-        .unwrap();
+        let line = line(Op::Overview { channel: None });
         let began = Instant::now();
         while deaf.write_all(&line).is_ok() {
             assert!(began.elapsed() < SOON, "the server never stopped reading");
@@ -546,20 +640,11 @@ fn an_unfinished_line_does_nothing_and_an_endless_one_is_cut_off() {
     let _hub = home.hub();
     let _place = home.place("p", &home.hub_socket());
     let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
-    let mut line = Frame::Request(Request {
-        v: PROTOCOL,
-        id: 1,
-        place: "p".into(),
-        op_id: "unfinished".into(),
-        spooled: false,
-        op: Op::Say {
-            actor: ann.actor(),
-            to: None,
-            body: "half".into(),
-        },
-    })
-    .encode()
-    .unwrap();
+    let mut line = line(Op::Say {
+        actor: ann.actor(),
+        to: None,
+        body: "half".into(),
+    });
     line.pop();
     for socket in ["hub.sock", "place.sock"] {
         let mut stream = UnixStream::connect(home.bus().join(socket)).unwrap();
@@ -582,27 +667,12 @@ fn a_line_the_hub_would_not_read_is_refused_by_the_place() {
     let _hub = home.hub();
     let _place = home.place("p", &home.hub_socket());
     let mut ann = home.joined("ann");
-    let request = |body: String| {
-        let op = Op::Say {
-            actor: ann.actor(),
-            to: None,
-            body,
-        };
-        Frame::Request(Request {
-            v: PROTOCOL,
-            id: 2,
-            place: "p".into(),
-            op_id: uuid::Uuid::new_v4().to_string(),
-            spooled: false,
-            op,
-        })
-    };
-    let room = MAX_LINE + 1 - request(String::new()).encode().unwrap().len();
-    let longest = Op::Say {
+    let say = |body: String| Op::Say {
         actor: ann.actor(),
         to: None,
-        body: "x".repeat(room),
+        body,
     };
+    let longest = say("x".repeat(MAX_LINE + 1 - line(say(String::new())).len()));
     let answer = ann.client.call(longest).unwrap();
     assert!(
         matches!(answer, Answer::Hub(Outcome::Refused(Refusal::Invalid { .. }))),

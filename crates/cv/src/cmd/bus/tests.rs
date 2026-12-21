@@ -55,7 +55,7 @@ impl Link for Hub {
         }
         self.ops += 1;
         let mut request: Request = serde_json::from_value(json!({
-            "v": PROTOCOL, "id": self.ops, "place": self.place, "op_id": self.ops.to_string(),
+            "v": PROTOCOL, "id": self.ops, "place": self.place, "home": self.place, "op_id": self.ops.to_string(),
             "op": Op::Overview { channel: None },
         }))?;
         request.op = op;
@@ -89,7 +89,7 @@ fn say(actor: &Actor, to: Option<&str>, body: &str) -> Op {
 fn queued(names: &[&str]) -> Queued {
     Queued {
         resources: names.iter().map(|n| n.to_string()).collect(),
-        ttl_ms: DEFAULT_TTL_MS,
+        ttl_ms: 180_000,
         intent: Some("why".into()),
     }
 }
@@ -232,10 +232,7 @@ fn the_overview_shows_silence() {
         body: "is it\ndone?".into(),
     });
     hub.ask(say(&gone, None, "hello"));
-    hub.ask(Op::Presence {
-        alive: Vec::new(),
-        dead: vec![process(9)],
-    });
+    hub.ask(Op::Presence { dead: vec![process(9)] });
     let fresh = render_overview(&overview(&mut hub, None).unwrap(), false, false);
     for line in [
         "mac  heard from 0s ago",
@@ -301,4 +298,28 @@ fn json_times_are_rfc_3339() {
     assert_eq!(v["at"], "1970-01-01T00:00:00+00:00");
     assert_eq!(v["seq"], 5);
     assert_eq!(v["messages"][0]["expires_at"], "1970-01-01T00:00:01+00:00");
+}
+
+#[test]
+fn a_message_that_came_late_shows_when_it_was_said() {
+    let at = 1_800_000_000_000;
+    let mail = |said_at| Message {
+        seq: 7,
+        at,
+        kind: MessageKind::Say,
+        from: "b".into(),
+        to: None,
+        re: None,
+        body: "hello".into(),
+        session: None,
+        said_at,
+    };
+    let hour_ago = at - 3_600_000;
+    let late = message(&mail(Some(hour_ago)), "");
+    let expected = format!("#7 {}, said {} by its sender's clock", clock(at), clock(hour_ago));
+    assert!(late.starts_with(&expected), "{late}");
+    for unremarkable in [Some(at - 900), Some(at + 900), None] {
+        assert!(!message(&mail(unremarkable), "").contains("said"));
+    }
+    assert!(rfc3339(json!(mail(Some(hour_ago))))["said_at"].is_string());
 }

@@ -64,7 +64,7 @@ pub(super) fn run_in(dir: &Path) -> Result<()> {
     })
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
@@ -74,7 +74,7 @@ fn now_ms() -> i64 {
 fn others_can_see(request: &Request, outcome: &Outcome) -> bool {
     match (&request.op, outcome) {
         (_, Outcome::Refused(_) | Outcome::Ok(Reply::Queued { .. })) => false,
-        (Op::Presence { dead, .. }, _) => !dead.is_empty(),
+        (Op::Presence { dead }, _) => !dead.is_empty(),
         (Op::Ack { .. } | Op::Renew { .. }, _) => false,
         (op, _) => !op.is_read(),
     }

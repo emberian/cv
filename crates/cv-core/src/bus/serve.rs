@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -19,8 +19,6 @@ use super::wire::{Frame, Lines, Signal};
 use super::{Outcome, Refusal, Request, Response};
 use crate::lockfile::FileLock;
 
-/// A watch is answered after this long though nothing changed.
-pub(super) const WATCH_MAX: Duration = Duration::from_secs(25);
 /// A connection that says nothing for this long is closed. A place speaks every 10 s.
 const IDLE_MAX: Duration = Duration::from_secs(60);
 /// A peer that does not take its answer for this long is closed.
@@ -124,7 +122,7 @@ struct Now {
     hub: String,
     at: u64,
     /// One watch per connection: a newer one replaces it.
-    watches: HashMap<u64, Option<(Watched, Instant)>>,
+    watches: HashMap<u64, Option<Watched>>,
 }
 
 struct Watched {
@@ -162,9 +160,7 @@ impl Ticks {
     }
 
     fn watch(&self, connection: u64, watched: Watched) {
-        let until = Instant::now() + WATCH_MAX;
-        let mut now = self.now.lock().unwrap();
-        now.watches.insert(connection, Some((watched, until)));
+        self.now.lock().unwrap().watches.insert(connection, Some(watched));
         self.moved.notify_all();
     }
 
@@ -178,23 +174,15 @@ impl Ticks {
         let mut now = self.now.lock().unwrap();
         loop {
             let Now { hub, at, watches } = &mut *now;
-            let slot = watches.get_mut(&connection)?;
-            let left = slot
-                .as_ref()
-                .map(|(_, until)| until.saturating_duration_since(Instant::now()));
-            if let Some((watched, _)) =
-                slot.take_if(|(w, _)| w.hub != *hub || *at > w.after || left == Some(Duration::ZERO))
-            {
+            let watch = watches.get_mut(&connection)?;
+            if let Some(watched) = watch.take_if(|w| w.hub != *hub || *at > w.after) {
                 return Some(Signal::Tick {
                     id: watched.id,
                     at: *at,
                     hub: hub.clone(),
                 });
             }
-            now = match left {
-                Some(left) => self.moved.wait_timeout(now, left).unwrap().0,
-                None => self.moved.wait(now).unwrap(),
-            };
+            now = self.moved.wait(now).unwrap();
         }
     }
 }

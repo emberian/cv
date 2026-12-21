@@ -23,10 +23,9 @@ pub enum Frame {
 pub enum Signal {
     /// A place's first line to a client.
     Hello {
-        v: u32,
         place: String,
     },
-    /// Answer when the count of run `hub` has passed `after`, or when another run counts.
+    /// Answer once the count of run `hub` has passed `after`, or another run counts.
     Watch {
         id: u64,
         after: u64,
@@ -148,8 +147,10 @@ mod tests {
                 v: PROTOCOL,
                 id: 3,
                 place: "mac".into(),
+                home: "a:/b".into(),
                 op_id: "a".into(),
                 spooled: true,
+                said_at: Some(5),
                 op: Op::Overview { channel: None },
             }),
             Frame::Response(Response {
@@ -160,10 +161,7 @@ mod tests {
                 id: 4,
                 outcome: Outcome::Refused(Refusal::NotYourAsk { ask: 9 }),
             }),
-            Frame::Signal(Signal::Hello {
-                v: 1,
-                place: "mac".into(),
-            }),
+            Frame::Signal(Signal::Hello { place: "mac".into() }),
             Frame::Signal(Signal::Tick {
                 id: 7,
                 at: 42,
