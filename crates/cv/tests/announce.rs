@@ -1,13 +1,13 @@
 //! The behaviour contract behind docs/INTERFACE-V2.md §2, "blocking is opt-in and announced":
 //! every command `cv schema --commands --json` lists, run with stdout piped and stdin from
-//! /dev/null, exits within 5 s — except the two daemons (`serve`, `watch`), which must have said
+//! /dev/null, exits within 5 s — except the daemons ([`DAEMONS`]), which must have said
 //! on stderr within the 3 s test allowance what they are doing (see ANNOUNCE). Then the follow/for flags and the terminal-on-stdin
 //! readers, case by case.
 
 use cv_testkit::{claude, World};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ const ANNOUNCE: Duration = Duration::from_secs(3);
 /// Everything else has this long to exit.
 const BUDGET: Duration = Duration::from_secs(5);
 /// The commands that keep running on a pipe by design.
-const DAEMONS: [&str; 2] = ["serve", "watch"];
+const DAEMONS: [&str; 4] = ["serve", "watch", "bus hub", "bus place"];
 
 /// One `cv` child with its stderr streamed line by line and its stdout drained on the side (a full
 /// pipe must never be what stops a command). Killed on drop: it is this test's own child.
@@ -31,8 +31,11 @@ struct Run {
 
 impl Run {
     fn spawn(w: &World, argv: &[String], stdin: Stdio) -> Run {
-        let mut child = w
-            .cv_command()
+        Run::start(w.cv_command(), argv, stdin)
+    }
+
+    fn start(mut cv: Command, argv: &[String], stdin: Stdio) -> Run {
+        let mut child = cv
             .args(argv)
             .stdin(stdin)
             .stdout(Stdio::piped())
@@ -91,6 +94,14 @@ impl Drop for Run {
     }
 }
 
+struct ShortHome(std::path::PathBuf);
+
+impl Drop for ShortHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The command words plus a value for every required argument (the first allowed value, else
 /// `1`/`x`), so the command gets past clap; `serve` binds a free port.
 fn argv_for(cmd: &Value) -> Vec<String> {
@@ -144,9 +155,15 @@ fn every_command_on_a_pipe_exits_or_is_a_daemon_that_announced() {
     let (out, _) = w.cv_ok(&["schema", "--commands", "--json"]);
     let commands: Vec<Value> = serde_json::from_str(&out).expect("the command tree is JSON");
     assert!(commands.len() > 30, "the tree lists {} commands", commands.len());
+    // A socket's path is limited to about 104 bytes, which a world's own home can exceed.
+    let short = ShortHome(format!("/tmp/cv-announce-{}", std::process::id()).into());
     for cmd in &commands {
         let argv = argv_for(cmd);
-        let mut run = Run::spawn(&w, &argv, Stdio::null());
+        let mut cv = w.cv_command();
+        if argv[0] == "bus" {
+            cv.env("CLUSTERVISION_HOME", &short.0);
+        }
+        let mut run = Run::start(cv, &argv, Stdio::null());
         // The daemon itself, not any one-shot action under its prefix.
         if DAEMONS.contains(&cmd["name"].as_str().unwrap()) {
             let line = run.announced(ANNOUNCE);

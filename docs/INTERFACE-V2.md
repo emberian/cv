@@ -100,12 +100,13 @@ The two tables below are generated from the clap tree, and a unit test
 | **Read** | `ls` `show` `cat` `search` `events` `touched` `tools` `workflow` `lanes` `stats` `blame` `doctor` |
 | **Reshape** | `prune` `rewind` `distill` `adopt` `retire` `splice` `port` `resume` |
 | **Export** | `export` `dataset` `pack` |
-| **Fleet & live** | `task` `watch` `archive` `serve` `share` |
+| **Fleet & live** | `task` `bus` `watch` `archive` `serve` `share` |
 | **System** | `index` `config` `schema` `formats` `recipes` `hooks` `hook` |
 
 | command | subcommands |
 |---|---|
 | `task` | `open` `list` `show` `claim` `release` `note` `done` `status` `abandon` `supersede` `tag` `block` `decide` `resolve` `events` `sweep` `inbox` |
+| `bus` | `overview` `join` `say` `ask` `reply` `inbox` `wait` `lock` `renew` `release` `check` `status` `done` `hub` `place` `bridge` |
 | `archive` | `sync` `ls` `path` |
 | `hooks` | `install` `remove` `show` |
 <!-- end: cv schema --commands -->
@@ -153,8 +154,9 @@ command that would wait (`workflow --follow`) prints its current state once, exi
 says on stderr how to follow: `--follow` keeps following, `--for <duration>` (`30s`, `5m`, `2h`)
 bounds it and implies it; unbounded following needs `--follow` spelled out. Following announces
 what it waits for within a second, before the first discovery, and ends with Ctrl-C or `--for`;
-on a terminal the interactive default stays and announces the same way. The daemons (`serve`,
-`watch`) keep running and print their ready line (address, home, what they do) to stderr
+on a terminal the interactive default stays and announces the same way. `bus wait` is asked to
+wait by its name, so it waits on a pipe too, announced, and always for a bounded time. The daemons (`serve`,
+`watch`, `bus hub`, `bus place`) keep running and print their ready line (address, home, what they do) to stderr
 within a second. A reader of protocol input on stdin says so when stdin is a terminal: `hook` exits
 2 with usage, and `task … -` announces what it is reading. `crates/cv/tests/announce.rs` runs
 every command of the clap tree on a pipe under this contract.

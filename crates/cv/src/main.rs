@@ -27,8 +27,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cmd::hooks::{HookName, HooksCmd};
 use cmd::task::TaskCmd;
 use cmd::{
-    archive, blame, browse, cat, config, doctor, events, formats, hooks, pack, port, recipes, reshape, schema, search,
-    serve, session_reports, share, task, tools, view, workflow,
+    archive, blame, browse, bus, cat, config, doctor, events, formats, hooks, pack, port, recipes, reshape, schema,
+    search, serve, session_reports, share, task, tools, view, workflow,
 };
 use std::path::PathBuf;
 use util::{usage, UsageError, WindowArgs};
@@ -70,7 +70,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("Export", &["export", "dataset", "pack"]),
-    ("Fleet & live", &["task", "watch", "archive", "serve", "share"]),
+    ("Fleet & live", &["task", "bus", "watch", "archive", "serve", "share"]),
     (
         "System",
         &["index", "config", "schema", "formats", "recipes", "hooks", "hook"],
@@ -1155,6 +1155,11 @@ enum Cmd {
         #[command(subcommand)]
         action: TaskCmd,
     },
+    /// Coordinate with agents on this and other machines: join, talk, lock, wait, see who does what.
+    Bus {
+        #[command(subcommand)]
+        action: bus::BusCmd,
+    },
     /// Follow live activity and archive every session as it changes, forever (archives what
     /// already exists on the first poll).
     Watch {
@@ -1969,6 +1974,7 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Task { action } => task::cmd_task(action),
+        Cmd::Bus { action } => bus::cmd_bus(action),
         Cmd::Watch {
             interval,
             harness,

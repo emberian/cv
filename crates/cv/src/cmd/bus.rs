@@ -1,0 +1,1472 @@
+//! `cv bus` — agents on several machines: who is here, what they say, what they hold. The rules are
+//! the hub's (`cv_core::bus`); this file says who is calling ([`caller`]), asks, and prints.
+//!
+//! Exit codes: 0 done, 1 it broke, 2 the call was wrong, 3 not yet (queued, or the time ran out),
+//! 4 the answer is no.
+
+mod caller;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use clap::Subcommand;
+use cv_core::bus::client::{Answer, Client, NoAnswer};
+use cv_core::bus::*;
+use cv_core::ir::truncate;
+use cv_core::sanitize::{sanitize_line, strip_ansi_into};
+use serde_json::{json, Value};
+
+pub(crate) use caller::WhoArgs;
+use caller::{Caller, Me, Queued};
+
+use crate::util::{fmt_duration, parse_for, usage, UsageError};
+
+/// Claude Code gives a command two minutes unless told otherwise, and a place that has lost the hub
+/// takes up to 20 seconds to say so.
+const WAIT: &str = "90s";
+/// An expiring lease applies no change on the hub, so a waiter also asks again this often.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
+/// Harnesses cut long output. Mail past this is left unread for the next call, never cut.
+const MAIL_BYTES: usize = 24_000;
+/// A status or a question older than this is pointed out.
+const STALE_MS: i64 = 15 * 60_000;
+
+const NOT_YET: i32 = 3;
+const NO: i32 = 4;
+
+#[derive(Subcommand)]
+pub(crate) enum BusCmd {
+    /// Who is alive where, what each is doing, who holds what, which questions are open.
+    Overview {
+        /// Only this channel.
+        #[arg(long)]
+        channel: Option<String>,
+        /// List finished and ended agents in full too.
+        #[arg(long)]
+        all: bool,
+        /// Print every text whole.
+        #[arg(long)]
+        wide: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a name in a channel: `cv bus join parser "make the parser stream" --channel cv`.
+    Join {
+        /// Your name, unique in the channel.
+        name: String,
+        /// What you are here to do.
+        goal: Option<String>,
+        /// One channel for each project. Agents see only the channel they joined.
+        #[arg(long)]
+        channel: String,
+        /// The harness process, when cv cannot find it: a process that runs for as long as you do,
+        /// never the shell a command runs in.
+        #[arg(long)]
+        pid: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tell one agent, or `all`: `cv bus say rules "store.rs is yours"`.
+    Say {
+        /// An agent's name, or `all`.
+        to: String,
+        /// The text; `-` reads it from stdin.
+        text: String,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask one agent. The question stays open until it is answered, and comes back if that agent
+    /// finishes or its process ends.
+    Ask {
+        /// An agent's name.
+        to: String,
+        /// The question; `-` reads it from stdin.
+        text: String,
+        /// Wait this long for the answer (`30s`, `5m`). Exits 0 only with the answer.
+        #[arg(long = "for", value_name = "DURATION")]
+        for_: Option<String>,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a question by its number: `cv bus reply 12 "yes"`.
+    Reply {
+        /// The question's number, as `inbox` prints it.
+        #[arg(value_parser = question)]
+        question: i64,
+        /// The answer; `-` reads it from stdin.
+        text: String,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print unread messages whole, then mark them read.
+    Inbox {
+        /// Leave messages to everyone unread.
+        #[arg(long)]
+        direct: bool,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Return when something happens for you: mail, an answer, a lock you are queued for, or a named
+    /// agent ending. Prints what happened; exits 3 when the time runs out.
+    Wait {
+        /// Also return when one of these agents finishes or its process ends.
+        agents: Vec<String>,
+        /// How long (`30s`, `5m`). Keep it under your harness's limit for one command.
+        #[arg(long = "for", value_name = "DURATION", default_value = WAIT)]
+        for_: String,
+        /// Do not return for messages to everyone.
+        #[arg(long)]
+        direct: bool,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hold things, all or none, in the order asked: `cv bus lock file:src/a.rs --why "new parser"`.
+    /// Exits 0 only when you hold them.
+    Lock {
+        /// `file:<path>` for a file on this machine; `<kind>:<name>` for anything else
+        /// (`build:hbox`, `gpu:hbox`, `concept:parser`).
+        #[arg(required = true)]
+        resources: Vec<String>,
+        /// What you will do with it, for whoever has to wait.
+        #[arg(long)]
+        why: Option<String>,
+        /// The lock ends after this long unless renewed (at most `1h`).
+        #[arg(long, value_name = "DURATION", default_value = "3m")]
+        ttl: String,
+        /// Wait this long for your turn (`30s`, `5m`).
+        #[arg(long = "for", value_name = "DURATION")]
+        for_: Option<String>,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep locks longer, counted from now. Without names, all you hold.
+    Renew {
+        resources: Vec<String>,
+        #[arg(long, value_name = "DURATION", default_value = "3m")]
+        ttl: String,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give locks back, or give up a queued turn. Exits 4 when one had already ended.
+    Release {
+        #[arg(required_unless_present = "all")]
+        resources: Vec<String>,
+        /// Everything you hold and wait for.
+        #[arg(long, conflicts_with = "resources")]
+        all: bool,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether a lock is still yours, just before a write that must not collide:
+    /// `cv bus check file:src/a.rs 7 && mv new.rs src/a.rs`.
+    Check {
+        resource: String,
+        /// The fence `lock` printed.
+        fence: i64,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say in your own words where your work stands. Replaces the last status.
+    Status {
+        /// `-` reads it from stdin.
+        text: String,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Finish: gives back every lock and returns open questions to their askers.
+    Done {
+        /// What came of it; `-` reads it from stdin.
+        summary: String,
+        #[command(flatten)]
+        who: WhoArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the hub: one for all machines, until stopped.
+    Hub,
+    /// Run this machine's place: agents here talk to it, and it to the hub. Until stopped.
+    Place {
+        /// The ssh host the hub runs on. Without it, the hub is on this machine.
+        #[arg(long, value_name = "HOST")]
+        hub: Option<String>,
+        /// This machine's name on the bus (default: its host name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Join stdin and stdout to the hub on this machine. A place runs this over ssh.
+    Bridge,
+}
+
+fn question(s: &str) -> Result<i64, String> {
+    s.trim_start_matches('#')
+        .parse()
+        .map_err(|_| format!("a question's number, such as 12, not {s:?}"))
+}
+
+/// What the verbs need from the place.
+trait Link {
+    fn call(&mut self, op: Op) -> Result<Answer>;
+    fn changed(&mut self, within: Duration) -> Result<bool>;
+}
+
+impl Link for Client {
+    fn call(&mut self, op: Op) -> Result<Answer> {
+        Client::call(self, op)
+    }
+    fn changed(&mut self, within: Duration) -> Result<bool> {
+        Client::changed(self, within)
+    }
+}
+
+fn connect() -> Result<Client> {
+    Client::connect().map_err(|e| {
+        let denied = e
+            .chain()
+            .filter_map(|c| c.downcast_ref::<std::io::Error>())
+            .any(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+        if denied {
+            e.context(caller::SANDBOXED)
+        } else {
+            e
+        }
+    })
+}
+
+/// The hub said no.
+#[derive(Debug)]
+struct Refused(Refusal);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", said_no(&self.0))
+    }
+}
+impl std::error::Error for Refused {}
+
+/// A refusal, and what to do next.
+fn said_no(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::NameTaken { name, session, place } => format!(
+            "{name} is in use on {place} by {}. Take another name. It is free again when that agent finishes or its \
+             process ends",
+            session.as_deref().unwrap_or("another process")
+        ),
+        Refusal::NotJoined { name } => {
+            format!("the hub has no living agent {name}, and nothing is held under that name. Run cv bus join again")
+        }
+        Refusal::Superseded { name } => format!(
+            "another process has joined as {name} since you did. What you held is no longer yours. Join under another name"
+        ),
+        Refusal::Finished { name } => format!("{name} has finished. Run cv bus join again to go on"),
+        Refusal::NoSuchRecipient { name } => {
+            format!("no agent {name} has joined this channel. cv bus overview lists who has")
+        }
+        Refusal::NotYourAsk { ask } => {
+            format!("#{ask} is not an open question to you. It may be answered already; cv bus overview lists the open ones")
+        }
+        Refusal::Deadlock { with } => format!(
+            "{} waits for something you hold, so waiting here would stop you both. Release what you hold, \
+             then lock everything you need in one call",
+            with.join(", ")
+        ),
+        Refusal::NotHeld { resources } => format!(
+            "no longer yours: {}. Someone else may have written there since. Lock again and read it again before writing",
+            resources.join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// The hub's reply; `None` when the place has kept the operation to send later.
+fn ask_hub(link: &mut dyn Link, op: Op) -> Result<Option<Reply>> {
+    match link.call(op)? {
+        Answer::Hub(Outcome::Ok(reply)) => Ok(Some(reply)),
+        Answer::Hub(Outcome::Refused(refusal)) => Err(Refused(refusal).into()),
+        Answer::Spooled => Ok(None),
+    }
+}
+
+fn unexpected<T>(reply: &Option<Reply>) -> Result<T> {
+    bail!("the hub answered something else: {reply:?}")
+}
+
+pub(crate) fn cmd_bus(action: BusCmd) -> Result<()> {
+    if cv_core::env::frozen() && !matches!(action, BusCmd::Overview { .. } | BusCmd::Check { .. }) {
+        return usage(
+            "--frozen (CV_FROZEN=1) allows only `cv bus overview` and `cv bus check`: the rest write to the bus",
+        );
+    }
+    let json = action.json();
+    let code = match run(action) {
+        Ok(code) => code,
+        Err(e) => match e.downcast_ref::<Refused>() {
+            Some(Refused(refusal)) => {
+                if json {
+                    println!("{}", json!({ "refused": refusal, "text": said_no(refusal) }));
+                } else {
+                    eprintln!("Refused: {}.", said_no(refusal));
+                }
+                NO
+            }
+            None => return Err(e),
+        },
+    };
+    std::io::stdout().flush()?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+impl BusCmd {
+    fn json(&self) -> bool {
+        match self {
+            BusCmd::Overview { json, .. }
+            | BusCmd::Join { json, .. }
+            | BusCmd::Say { json, .. }
+            | BusCmd::Ask { json, .. }
+            | BusCmd::Reply { json, .. }
+            | BusCmd::Inbox { json, .. }
+            | BusCmd::Wait { json, .. }
+            | BusCmd::Lock { json, .. }
+            | BusCmd::Renew { json, .. }
+            | BusCmd::Release { json, .. }
+            | BusCmd::Check { json, .. }
+            | BusCmd::Status { json, .. }
+            | BusCmd::Done { json, .. } => *json,
+            BusCmd::Hub | BusCmd::Place { .. } | BusCmd::Bridge => false,
+        }
+    }
+}
+
+fn run(action: BusCmd) -> Result<i32> {
+    match action {
+        BusCmd::Hub => hub::run()?,
+        BusCmd::Bridge => hub::bridge()?,
+        BusCmd::Place { hub, name } => place::run(name, hub)?,
+        BusCmd::Overview {
+            channel,
+            all,
+            wide,
+            json,
+        } => {
+            let overview = overview(&mut connect()?, channel)?;
+            if json {
+                print_json(&overview)?;
+            } else {
+                print!("{}", render_overview(&overview, all, wide));
+            }
+        }
+        BusCmd::Join {
+            name,
+            goal,
+            channel,
+            pid,
+            json,
+        } => return join(name, goal, channel, pid, json),
+        BusCmd::Say { to, text, who, json } => {
+            let mut s = Session::open(&who, json)?;
+            let to = (to != "all").then_some(to);
+            let body = text_arg(text)?;
+            let op = Op::Say {
+                actor: s.actor(),
+                to: to.clone(),
+                body,
+            };
+            let reply = s.call(op)?;
+            s.sent(&reply, to.as_deref().unwrap_or("everyone"), false)?;
+            s.hint_unread();
+        }
+        BusCmd::Ask {
+            to,
+            text,
+            for_,
+            who,
+            json,
+        } => {
+            let within = for_.as_deref().map(parse_for).transpose()?;
+            let mut s = Session::open(&who, json)?;
+            let body = text_arg(text)?;
+            let op = Op::Ask {
+                actor: s.actor(),
+                to: to.clone(),
+                body,
+            };
+            let reply = s.call(op)?;
+            let Some(within) = within else {
+                s.sent(&reply, &to, true)?;
+                s.hint_unread();
+                return Ok(0);
+            };
+            return match reply {
+                Some(Reply::Sent { seq, .. }) => s.wait(Goal::Answer(seq), Vec::new(), within, true),
+                None => {
+                    s.sent(&reply, &to, true)?;
+                    Ok(NOT_YET)
+                }
+                other => unexpected(&other),
+            };
+        }
+        BusCmd::Reply {
+            question,
+            text,
+            who,
+            json,
+        } => {
+            let mut s = Session::open(&who, json)?;
+            let body = text_arg(text)?;
+            let op = Op::Reply {
+                actor: s.actor(),
+                ask: question,
+                body,
+            };
+            let reply = s.call(op)?;
+            s.sent(&reply, &format!("the asker of #{question}"), false)?;
+            s.hint_unread();
+        }
+        BusCmd::Inbox { direct, who, json } => {
+            let mut s = Session::open(&who, json)?;
+            let mail = unread(&mut s.link, &s.me.actor, direct)?;
+            s.show(&Woken {
+                mail,
+                ..Woken::default()
+            })?;
+        }
+        BusCmd::Wait {
+            agents,
+            for_,
+            direct,
+            who,
+            json,
+        } => {
+            let within = parse_for(&for_)?;
+            let mut s = Session::open(&who, json)?;
+            if agents.contains(&s.me.actor.name) {
+                return usage(format!(
+                    "{} is you. Name other agents to wait for, or none",
+                    s.me.actor.name
+                ));
+            }
+            return s.wait(Goal::Anything, agents, within, direct);
+        }
+        BusCmd::Lock {
+            resources,
+            why,
+            ttl,
+            for_,
+            who,
+            json,
+        } => {
+            let within = for_.as_deref().map(parse_for).transpose()?;
+            let ttl_ms = ttl_ms(&ttl)?;
+            let mut s = Session::open(&who, json)?;
+            let queued = Queued {
+                resources: s.resources(&resources)?,
+                ttl_ms,
+                intent: why,
+            };
+            return s.lock(queued, within);
+        }
+        BusCmd::Renew {
+            resources,
+            ttl,
+            who,
+            json,
+        } => {
+            let ttl_ms = ttl_ms(&ttl)?;
+            let mut s = Session::open(&who, json)?;
+            let op = Op::Renew {
+                actor: s.actor(),
+                resources: s.resources(&resources)?,
+                ttl_ms,
+            };
+            let reply = s.call(op)?;
+            let Some(Reply::Renewed { leases }) = &reply else {
+                return unexpected(&reply);
+            };
+            if json {
+                print_json(&reply)?;
+            } else if leases.is_empty() {
+                println!("You hold nothing.");
+            } else {
+                for lease in leases {
+                    println!(
+                        "{}, fence {}: yours for {ttl} more.",
+                        clean(&lease.resource),
+                        lease.fence
+                    );
+                }
+            }
+            s.hint_unread();
+        }
+        BusCmd::Release {
+            resources, who, json, ..
+        } => {
+            let mut s = Session::open(&who, json)?;
+            let resources = s.resources(&resources)?;
+            let op = Op::Release {
+                actor: s.actor(),
+                resources: resources.clone(),
+            };
+            let reply = s.call(op)?;
+            let Some(Reply::Released { resources: given, lost }) = &reply else {
+                return unexpected(&reply);
+            };
+            let queued = s.me.queued.take();
+            let gave_up = queued.filter(|q| resources.is_empty() || q.resources.iter().any(|r| resources.contains(r)));
+            if gave_up.is_some() {
+                s.caller.set_queued(&s.me, None)?;
+            }
+            if json {
+                print_json(&reply)?;
+            } else {
+                for resource in given {
+                    println!("Released {}.", clean(resource));
+                }
+                if let Some(q) = &gave_up {
+                    println!("Gave up the turn for {}.", clean(&q.resources.join(", ")));
+                }
+                if given.is_empty() && lost.is_empty() && gave_up.is_none() {
+                    println!("You held nothing.");
+                }
+                for resource in lost {
+                    println!(
+                        "{} was no longer yours. Someone else may have written there since: check that your change stands.",
+                        clean(resource)
+                    );
+                }
+            }
+            let code = if lost.is_empty() { 0 } else { NO };
+            s.hint_unread();
+            return Ok(code);
+        }
+        BusCmd::Check {
+            resource,
+            fence,
+            who,
+            json,
+        } => {
+            let mut link = connect()?;
+            // A guarded script may be told the channel instead of running under an agent.
+            let channel = match (&who.channel, &who.as_) {
+                (Some(channel), None) => channel.clone(),
+                _ => Caller::find(who.pid)?.who(&who)?.actor.channel,
+            };
+            let resource = qualify(link.place(), &resource)?;
+            let op = Op::Check {
+                channel,
+                resource: resource.clone(),
+                fence,
+            };
+            let reply = ask_hub(&mut link, op)?;
+            let Some(Reply::Checked { live }) = reply else {
+                return unexpected(&reply);
+            };
+            if json {
+                print_json(&reply)?;
+            } else if live {
+                println!("Fence {fence} is live on {}.", clean(&resource));
+            } else {
+                println!(
+                    "Fence {fence} is not live on {}: do not write. Lock it again and read it again before you do.",
+                    clean(&resource)
+                );
+            }
+            return Ok(if live { 0 } else { NO });
+        }
+        BusCmd::Status { text, who, json } => {
+            let mut s = Session::open(&who, json)?;
+            let op = Op::Status {
+                actor: s.actor(),
+                text: text_arg(text)?,
+            };
+            let reply = s.call(op)?;
+            s.plain(&reply, "Status set.")?;
+            s.hint_unread();
+        }
+        BusCmd::Done { summary, who, json } => return done(&who, text_arg(summary)?, json),
+    }
+    Ok(0)
+}
+
+/// One verb by one agent.
+struct Session {
+    link: Client,
+    caller: Caller,
+    me: Me,
+    /// ` --as <name>` when this agent needs it, for the commands printed as advice.
+    suffix: String,
+    json: bool,
+    /// The hub was out of reach just now.
+    spooling: bool,
+}
+
+impl Session {
+    fn open(who: &WhoArgs, json: bool) -> Result<Self> {
+        let caller = Caller::find(who.pid)?;
+        let me = caller.who(who)?;
+        let mut suffix = String::new();
+        if let Some(name) = &who.as_ {
+            suffix = format!(" --as {name}");
+        }
+        Ok(Self {
+            link: connect()?,
+            caller,
+            me,
+            suffix,
+            json,
+            spooling: false,
+        })
+    }
+
+    fn actor(&self) -> Actor {
+        self.me.actor.clone()
+    }
+
+    fn call(&mut self, op: Op) -> Result<Option<Reply>> {
+        let answer = ask_hub(&mut self.link, op);
+        self.spooling = matches!(answer, Ok(None));
+        self.noting_loss(answer)
+    }
+
+    /// A refusal that ends this incarnation frees the name to be joined again from here.
+    fn noting_loss<T>(&self, answer: Result<T>) -> Result<T> {
+        if let Err(e) = &answer {
+            if let Some(Refused(Refusal::NotJoined { .. } | Refusal::Superseded { .. } | Refusal::Finished { .. })) =
+                e.downcast_ref()
+            {
+                self.caller.forget(&self.me)?;
+            }
+        }
+        answer
+    }
+
+    fn resources(&self, raw: &[String]) -> Result<Vec<String>> {
+        raw.iter().map(|r| qualify(self.link.place(), r)).collect()
+    }
+
+    fn plain(&self, reply: &Option<Reply>, text: &str) -> Result<()> {
+        match reply {
+            _ if self.json => print_json(&spooled_or(reply)),
+            None => {
+                println!("{SPOOLED}");
+                Ok(())
+            }
+            Some(_) => {
+                println!("{text}");
+                Ok(())
+            }
+        }
+    }
+
+    fn sent(&self, reply: &Option<Reply>, to: &str, is_question: bool) -> Result<()> {
+        let Some(Reply::Sent { seq, recipient }) = reply else {
+            return if reply.is_none() {
+                self.plain(reply, "")
+            } else {
+                unexpected(reply)
+            };
+        };
+        let kind = if is_question { "Question " } else { "" };
+        let after = match recipient {
+            None | Some(AgentState::Live) if is_question => {
+                format!(" The answer comes to your inbox: cv bus wait{}", self.suffix)
+            }
+            None | Some(AgentState::Live) => String::new(),
+            Some(AgentState::Unknown) => {
+                " Its machine has not been heard from; it can read this when it is back.".to_string()
+            }
+            Some(state @ (AgentState::Gone | AgentState::Done)) => format!(
+                " But that agent {}, so nobody reads this unless the name is joined again.",
+                if *state == AgentState::Done {
+                    "has finished"
+                } else {
+                    "is gone: its process ended"
+                }
+            ),
+        };
+        self.plain(reply, &format!("{kind}#{seq} sent to {to}.{after}"))
+    }
+
+    /// One line on stderr when mail waits: agents that never look at their inbox still see it.
+    fn hint_unread(&mut self) {
+        if self.spooling {
+            return;
+        }
+        let op = Op::Inbox {
+            actor: self.actor(),
+            direct_only: true,
+            limit: 20,
+        };
+        if let Ok(Some(Reply::Inbox { messages, more })) = ask_hub(&mut self.link, op) {
+            if !messages.is_empty() {
+                eprintln!(
+                    "{}{} unread for you: cv bus inbox{}",
+                    messages.len(),
+                    if more { "+" } else { "" },
+                    self.suffix
+                );
+            }
+        }
+    }
+
+    fn lock(&mut self, queued: Queued, within: Option<Duration>) -> Result<i32> {
+        let reply = self.call(lock_op(&self.me.actor, &queued))?;
+        match &reply {
+            Some(Reply::Granted { leases }) => {
+                self.queue(None)?;
+                self.show(&Woken {
+                    granted: leases.clone(),
+                    ..Woken::default()
+                })?;
+                self.hint_unread();
+                Ok(0)
+            }
+            Some(Reply::Queued { behind }) => {
+                self.queue(Some(queued))?;
+                match within {
+                    Some(within) => self.wait(Goal::Lock, Vec::new(), within, true),
+                    None => {
+                        if self.json {
+                            print_json(&reply)?;
+                        } else {
+                            println!(
+                                "{} Your turn is kept for 60s after each time you ask. To wait for it: cv bus wait{}",
+                                queued_text(behind),
+                                self.suffix
+                            );
+                        }
+                        self.hint_unread();
+                        Ok(NOT_YET)
+                    }
+                }
+            }
+            _ => unexpected(&reply),
+        }
+    }
+
+    /// Remember what this agent is queued for, so that `wait` keeps its turn.
+    fn queue(&mut self, queued: Option<Queued>) -> Result<()> {
+        if self.me.queued != queued {
+            self.caller.set_queued(&self.me, queued.clone())?;
+            self.me.queued = queued;
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, goal: Goal, agents: Vec<String>, within: Duration, direct: bool) -> Result<i32> {
+        let mut what: Vec<String> = vec![match goal {
+            Goal::Answer(seq) => format!("the answer to #{seq}"),
+            _ => "mail".into(),
+        }];
+        if let Some(q) = &self.me.queued {
+            what.push(format!("the lock on {}", clean(&q.resources.join(", "))));
+        }
+        if !agents.is_empty() {
+            what.push(format!("{} to end", agents.join(" or ")));
+        }
+        eprintln!(
+            "cv bus: waiting for {}, for {}",
+            what.join(", or "),
+            fmt_duration(within.as_millis() as u64)
+        );
+        let deadline = Instant::now() + within;
+        let queued = self.me.queued.clone();
+        let woken = wait_for(
+            &mut self.link,
+            &self.me.actor,
+            queued.as_ref(),
+            &agents,
+            direct,
+            deadline,
+        );
+        if woken.as_ref().is_err_and(|e| e.is::<Refused>()) {
+            // The hub has not queued this again, so later waits must not ask for it.
+            self.queue(None)?;
+        }
+        let woken = self.noting_loss(woken)?;
+        if !woken.happened() && !self.json {
+            println!("{}", timeout_text(&woken, &agents, within, &self.suffix));
+        } else {
+            self.show(&woken)?;
+        }
+        if !woken.granted.is_empty() {
+            self.queue(None)?;
+        }
+        Ok(match goal {
+            Goal::Anything if woken.happened() => 0,
+            Goal::Lock if !woken.granted.is_empty() => 0,
+            Goal::Answer(seq) => match woken.mail.messages.iter().find(|m| m.re == Some(seq)) {
+                Some(m) if m.kind == MessageKind::Bounce => NO,
+                Some(_) => 0,
+                None => NOT_YET,
+            },
+            _ => NOT_YET,
+        })
+    }
+
+    /// Print what happened, and only then mark its mail read: a call that dies first shows it again.
+    fn show(&mut self, woken: &Woken) -> Result<()> {
+        let mut out = std::io::stdout().lock();
+        if self.json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&woken.json())?)?;
+        } else {
+            out.write_all(woken.text(&self.suffix).as_bytes())?;
+        }
+        out.flush()?;
+        drop(out);
+        if let Some(last) = woken.mail.messages.last() {
+            let ack = Op::Ack {
+                actor: self.actor(),
+                through: last.seq,
+                direct_only: woken.mail.direct,
+            };
+            if let Err(e) = self.call(ack) {
+                eprintln!("These could not be marked read and will be shown again: {e:#}");
+            }
+        }
+        Ok(())
+    }
+}
+
+const SPOOLED: &str =
+    "Spooled: the hub cannot be reached now. This machine's place keeps this and sends it when the hub is back.";
+
+fn spooled_or(reply: &Option<Reply>) -> Value {
+    match reply {
+        Some(reply) => json!(reply),
+        None => json!({ "reply": "spooled" }),
+    }
+}
+
+fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, json: bool) -> Result<i32> {
+    if name == "all" {
+        return usage("`all` means everyone in `cv bus say all`. Take another name");
+    }
+    let caller = Caller::find(pid)?;
+    let mut link = connect()?;
+    let mut reply = None;
+    let joined = caller.join(&channel, &name, || {
+        let op = Op::Join {
+            channel: channel.clone(),
+            name: name.clone(),
+            session: caller.session.clone(),
+            process: Some(caller.process.clone()),
+            goal,
+        };
+        reply = ask_hub(&mut link, op)?;
+        match &reply {
+            Some(Reply::Joined { actor, .. }) => Ok((actor.clone(), chrono::Utc::now().timestamp_millis())),
+            None => bail!("the hub cannot be reached, so the name cannot be promised. Try again when it is back"),
+            other => unexpected(other),
+        }
+    });
+    joined?;
+    if json {
+        print_json(&reply)?;
+        return Ok(0);
+    }
+    let Some(Reply::Joined { resumed, unread, .. }) = reply else {
+        return unexpected(&reply);
+    };
+    let needs_name = caller.needs_name()?;
+    let suffix = if needs_name {
+        format!(" --as {name}")
+    } else {
+        String::new()
+    };
+    let again = if resumed { " again" } else { "" };
+    println!("Joined {channel}{again} as {name}, on {}.", link.place());
+    if needs_name {
+        println!("Other agents may share your harness process, so add --as {name} to every cv bus call.");
+        println!(
+            "The bus sees that process end, not you: when you are finished, run cv bus done \"<what came of it>\"{suffix}"
+        );
+    } else if caller.is_claude() {
+        println!("Once you start sub-agents, add --as {name} to every cv bus call: they share your process.");
+    }
+    match unread {
+        0 => println!("No unread messages. To be woken: cv bus wait{suffix}"),
+        n => println!("{n} unread: cv bus inbox{suffix}"),
+    }
+    Ok(0)
+}
+
+fn done(who: &WhoArgs, summary: String, json: bool) -> Result<i32> {
+    let mut s = Session::open(who, json)?;
+    // Told now, since a finished agent has no inbox.
+    let unanswered: Vec<OpenAsk> = overview(&mut s.link, Some(s.me.actor.channel.clone()))
+        .map(|o| o.open_asks)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ask| ask.to == s.me.actor.name)
+        .collect();
+    let op = Op::Done {
+        actor: s.actor(),
+        summary,
+    };
+    let reply = s.call(op)?;
+    s.caller.forget(&s.me)?;
+    s.plain(&reply, "Finished. Every lock is given back.")?;
+    if !json {
+        for ask in unanswered {
+            println!(
+                "#{} from {} went back unanswered: {}",
+                ask.seq,
+                clean(&ask.from),
+                truncate(&clean(&ask.body), 200)
+            );
+        }
+    }
+    Ok(0)
+}
+
+// Waiting.
+
+enum Goal {
+    /// Whatever comes first.
+    Anything,
+    Lock,
+    Answer(i64),
+}
+
+#[derive(Default)]
+struct Mail {
+    messages: Vec<Message>,
+    more: bool,
+    /// Messages to everyone were left out, and stay unread.
+    direct: bool,
+}
+
+/// What a wait came back with.
+#[derive(Default)]
+struct Woken {
+    granted: Vec<Lease>,
+    mail: Mail,
+    ended: Vec<AgentRow>,
+    behind: Vec<Blocker>,
+    /// Agents waited for that have not joined.
+    absent: Vec<String>,
+    /// Why the last question to the hub failed, when it did.
+    unreachable: Option<String>,
+}
+
+impl Woken {
+    fn happened(&self) -> bool {
+        !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+    }
+
+    fn json(&self) -> Value {
+        rfc3339(json!({
+            "happened": self.happened(),
+            "granted": self.granted,
+            "messages": self.mail.messages,
+            "more": self.mail.more,
+            "ended": self.ended,
+            "queued_behind": self.behind,
+            "unreachable": self.unreachable,
+        }))
+    }
+
+    fn text(&self, suffix: &str) -> String {
+        let mut out = String::new();
+        for lease in &self.granted {
+            out += &format!(
+                "Locked {}, fence {}, until {} unless renewed.\n",
+                clean(&lease.resource),
+                lease.fence,
+                clock(lease.expires_at)
+            );
+        }
+        if !self.granted.is_empty() {
+            let names: Vec<String> = self
+                .granted
+                .iter()
+                .map(|l| crate::util::shell_quote(&l.resource).to_string())
+                .collect();
+            if self.granted.iter().any(|l| l.resource.starts_with("file:")) {
+                out += "Read it again before you edit: it may have changed since you last did. ";
+            }
+            out += &format!("Afterwards: cv bus release {}{suffix}\n", names.join(" "));
+        }
+        for agent in &self.ended {
+            out += &match (agent.state, &agent.status) {
+                (AgentState::Done, Some(status)) => format!("{} has finished: {}\n", clean(&agent.name), body(status)),
+                (AgentState::Done, None) => format!("{} has finished.\n", clean(&agent.name)),
+                (_, Some(status)) => format!(
+                    "{} is gone: its process ended without a last word. Its last status: {}\n",
+                    clean(&agent.name),
+                    body(status)
+                ),
+                (_, None) => format!("{} is gone: its process ended without a word.\n", clean(&agent.name)),
+            };
+        }
+        for m in &self.mail.messages {
+            out += &message(m, suffix);
+        }
+        if self.mail.more {
+            out += &format!("More is unread: cv bus inbox{suffix}\n");
+        }
+        if !self.happened() {
+            out += "Nothing unread.\n";
+        } else if self.granted.is_empty() && !self.behind.is_empty() {
+            out += &format!("{}\n", queued_text(&self.behind));
+        }
+        out
+    }
+}
+
+fn message(m: &Message, suffix: &str) -> String {
+    let from = clean(&m.from);
+    let head = match (m.kind, m.re) {
+        (MessageKind::Ask, _) => format!("{from} asks you"),
+        (MessageKind::Reply, Some(re)) => format!("{from} answers your #{re}"),
+        (MessageKind::Bounce, Some(re)) => format!("your question #{re} came back"),
+        (MessageKind::Bounce, None) => "something you said was refused".into(),
+        _ if m.to.is_none() => format!("{from} to everyone"),
+        _ => format!("{from} to you"),
+    };
+    let mut out = format!("#{} {} {head}: {}\n", m.seq, clock(m.at), body(&m.body));
+    if m.kind == MessageKind::Ask {
+        out += &format!("    to answer: cv bus reply {} \"...\"{suffix}\n", m.seq);
+    }
+    out
+}
+
+fn lock_op(actor: &Actor, queued: &Queued) -> Op {
+    Op::Lock {
+        actor: actor.clone(),
+        resources: queued.resources.clone(),
+        ttl_ms: queued.ttl_ms,
+        intent: queued.intent.clone(),
+    }
+}
+
+fn unread(link: &mut dyn Link, actor: &Actor, direct: bool) -> Result<Mail> {
+    let reply = ask_hub(
+        link,
+        Op::Inbox {
+            actor: actor.clone(),
+            direct_only: direct,
+            limit: 200,
+        },
+    )?;
+    let Some(Reply::Inbox { mut messages, mut more }) = reply else {
+        return unexpected(&reply);
+    };
+    let mut bytes = 0;
+    let fits = messages
+        .iter()
+        .take_while(|m| {
+            let first = bytes == 0;
+            bytes += m.body.len() + 80;
+            first || bytes <= MAIL_BYTES
+        })
+        .count();
+    more |= fits < messages.len();
+    messages.truncate(fits);
+    Ok(Mail { messages, more, direct })
+}
+
+fn overview(link: &mut dyn Link, channel: Option<String>) -> Result<Overview> {
+    match ask_hub(link, Op::Overview { channel })? {
+        Some(Reply::Overview(overview)) => Ok(overview),
+        other => unexpected(&other),
+    }
+}
+
+/// Ask until something has happened or `deadline` passes. A hub out of reach is waited out: it is
+/// reported only if it is still so at the end.
+fn wait_for(
+    link: &mut dyn Link,
+    actor: &Actor,
+    queued: Option<&Queued>,
+    agents: &[String],
+    direct: bool,
+    deadline: Instant,
+) -> Result<Woken> {
+    loop {
+        let mut woken = Woken::default();
+        if let Err(e) = look(link, actor, queued, agents, direct, &mut woken) {
+            if !e.is::<NoAnswer>() {
+                return Err(e);
+            }
+            woken.unreachable = Some(format!("{e:#}"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if woken.happened() || left.is_zero() {
+            return Ok(woken);
+        }
+        link.changed(left.min(ASK_AGAIN))?;
+    }
+}
+
+fn look(
+    link: &mut dyn Link,
+    actor: &Actor,
+    queued: Option<&Queued>,
+    agents: &[String],
+    direct: bool,
+    woken: &mut Woken,
+) -> Result<()> {
+    if let Some(queued) = queued {
+        match ask_hub(link, lock_op(actor, queued))? {
+            Some(Reply::Granted { leases }) => woken.granted = leases,
+            Some(Reply::Queued { behind }) => woken.behind = behind,
+            other => return unexpected(&other),
+        }
+    }
+    woken.mail = unread(link, actor, direct)?;
+    if !agents.is_empty() {
+        let rows = overview(link, Some(actor.channel.clone()))?.agents;
+        for name in agents {
+            match rows.iter().find(|row| row.name == *name) {
+                Some(row) if matches!(row.state, AgentState::Done | AgentState::Gone) => woken.ended.push(row.clone()),
+                Some(_) => {}
+                None => woken.absent.push(name.clone()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn timeout_text(woken: &Woken, agents: &[String], within: Duration, suffix: &str) -> String {
+    let mut out = format!(
+        "Time ran out: nothing happened for you in {}.",
+        fmt_duration(within.as_millis() as u64)
+    );
+    if let Some(why) = &woken.unreachable {
+        out += &format!(" But something may have, unseen: {why}");
+    }
+    if !woken.behind.is_empty() {
+        out += &format!(
+            "\n{} Your turn is kept for 60s: ask again with cv bus wait{suffix}, or give it up with cv bus release.",
+            queued_text(&woken.behind)
+        );
+    }
+    if !woken.absent.is_empty() {
+        out += &format!("\nNot joined yet: {}.", woken.absent.join(", "));
+    } else if !agents.is_empty() && woken.unreachable.is_none() {
+        out += &format!("\nNot ended: {}.", agents.join(", "));
+    }
+    out
+}
+
+fn queued_text(behind: &[Blocker]) -> String {
+    let mut out = String::from("Queued, not locked.");
+    for b in behind {
+        out += &format!(
+            " {} {} {}{}.",
+            clean(&b.name),
+            if b.holds { "holds" } else { "is ahead of you for" },
+            clean(&b.resource),
+            b.intent
+                .as_ref()
+                .map(|why| format!(" ({})", truncate(&clean(why), 100)))
+                .unwrap_or_default()
+        );
+    }
+    out
+}
+
+// Resources.
+
+/// The one name of a resource on every machine. A `file:` gets this place and its real path, since
+/// the same path on two machines is two files; anything else is taken as written.
+fn qualify(place: &str, raw: &str) -> Result<String> {
+    let Some((kind, rest)) = raw
+        .split_once(':')
+        .filter(|(kind, rest)| !kind.is_empty() && !kind.contains('/') && !rest.is_empty())
+    else {
+        return usage(format!(
+            "{raw:?} needs a kind, so that everyone names it alike: file:{raw} for a file, or such as build:{raw}, concept:{raw}"
+        ));
+    };
+    if kind != "file" || rest.split_once(":/").is_some_and(|(place, _)| !place.contains('/')) {
+        return Ok(raw.to_owned());
+    }
+    let cwd = cv_core::env::current_dir().context("reading the current directory")?;
+    let path = match rest.strip_prefix("~/") {
+        Some(rest) => crate::util::dirs_home().context("no home directory")?.join(rest),
+        None => PathBuf::from(rest),
+    };
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    // Beside you, or from the top of the repository as agents usually write it.
+    let places: Vec<PathBuf> = std::iter::once(cwd.join(&path))
+        .chain(root.map(|root| root.join(&path)))
+        .collect();
+    let in_a_directory = |p: &&PathBuf| p.parent().is_some_and(Path::is_dir);
+    let Some(found) = places
+        .iter()
+        .find(|p| p.exists())
+        .or_else(|| places.iter().find(in_a_directory))
+    else {
+        return Err(UsageError(format!(
+            "file:{rest}: there is no such directory under {}. Give the whole path, or others will not collide with you",
+            cwd.display()
+        ))
+        .into());
+    };
+    let real = match (found.canonicalize(), found.parent(), found.file_name()) {
+        (Ok(real), ..) => real,
+        (Err(_), Some(parent), Some(name)) => parent.canonicalize()?.join(name),
+        (Err(e), ..) => return Err(e).with_context(|| format!("file:{rest}")),
+    };
+    Ok(format!("file:{place}:{}", real.display()))
+}
+
+fn ttl_ms(s: &str) -> Result<i64> {
+    match cv_core::task::project::parse_duration(s).map(|d| d.num_milliseconds()) {
+        Some(ms) if (1..=MAX_TTL_MS).contains(&ms) => Ok(ms),
+        _ => usage(format!(
+            "--ttl wants a duration up to 1h, such as 90s or 10m, not {s:?}"
+        )),
+    }
+}
+
+fn text_arg(text: String) -> Result<String> {
+    if text != "-" {
+        return Ok(text);
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("cv bus: reading the text from the terminal; end it with Ctrl-D");
+    }
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .context("reading the text from stdin")?;
+    Ok(buf)
+}
+
+// Text.
+
+fn clean(s: &str) -> String {
+    sanitize_line(s).into_owned()
+}
+
+/// A text of any length: on the line when it is one line, else indented below it.
+fn body(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    strip_ansi_into(s.trim_end(), &mut text);
+    if text.contains('\n') {
+        format!("\n    {}", text.replace('\n', "\n    "))
+    } else {
+        text
+    }
+}
+
+fn clock(ms: i64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(at) => crate::util::fmt_local(at, "%m-%d %H:%M:%S"),
+        None => "?".into(),
+    }
+}
+
+fn span(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match minutes {
+        0 => format!("{}s", ms.max(0) / 1000),
+        1..60 => format!("{minutes}m"),
+        60..2880 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&rfc3339(json!(value)))?);
+    Ok(())
+}
+
+/// The wire counts milliseconds; cv's JSON writes times as RFC 3339.
+fn rfc3339(mut value: Value) -> Value {
+    fn walk(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let is_time = key == "at" || key == "now" || key.ends_with("_at");
+                    match value.as_i64().filter(|_| is_time) {
+                        Some(ms) => {
+                            *value = json!(chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339()));
+                        }
+                        None => walk(value),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut value);
+    value
+}
+
+fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
+    let cut = |s: &str, at: usize| {
+        let line = clean(s);
+        if wide {
+            line
+        } else {
+            truncate(&line, at)
+        }
+    };
+    let mut out = format!("The bus at {}\n\nMachines\n", clock(o.now));
+    for p in &o.places {
+        let ago = span(o.now - p.seen_at);
+        out += &if p.silent {
+            format!(
+                "  {}  SILENT for {ago}: what its agents do now is not known\n",
+                clean(&p.place)
+            )
+        } else {
+            format!("  {}  heard from {ago} ago\n", clean(&p.place))
+        };
+    }
+    if o.places.is_empty() {
+        out += "  none has connected\n";
+    }
+    let mut channels: Vec<&str> = o.agents.iter().map(|a| a.channel.as_str()).collect();
+    channels.dedup();
+    if channels.is_empty() {
+        out += "\nNobody has joined.\n";
+    }
+    for channel in channels {
+        out += &format!("\nChannel {}\n", clean(channel));
+        let agents: Vec<&AgentRow> = o.agents.iter().filter(|a| a.channel == channel).collect();
+        let is_here = |a: &AgentRow| matches!(a.state, AgentState::Live | AgentState::Unknown);
+        let (shown, ended): (Vec<&AgentRow>, Vec<&AgentRow>) = agents.iter().partition(|a| all || is_here(a));
+        let name_width = shown.iter().map(|a| a.name.chars().count()).max().unwrap_or(0);
+        let place_width = shown.iter().map(|a| a.place.chars().count()).max().unwrap_or(0);
+        for a in &shown {
+            let state = match a.state {
+                AgentState::Live => "alive",
+                AgentState::Unknown => "UNKNOWN",
+                AgentState::Gone => "GONE",
+                AgentState::Done => "finished",
+            };
+            let mut doing = match (&a.status, a.status_at, &a.goal) {
+                (Some(status), Some(at), _) => {
+                    let ago = o.now - at;
+                    let stale = if ago > STALE_MS && is_here(a) {
+                        "SILENT since, "
+                    } else {
+                        ""
+                    };
+                    format!("{} ({stale}{} ago)", cut(status, 110), span(ago))
+                }
+                (_, _, Some(goal)) => format!("has set no status; came to: {}", cut(goal, 90)),
+                _ => "has not said what it is doing".into(),
+            };
+            if a.unread_direct > 0 && is_here(a) {
+                doing += &format!(" [{} unread]", a.unread_direct);
+            }
+            out += &format!(
+                "  {:<name_width$}  {:<place_width$}  {state:<8}  {doing}\n",
+                clean(&a.name),
+                clean(&a.place)
+            );
+        }
+        for (state, what) in [
+            (AgentState::Done, "finished"),
+            (AgentState::Gone, "gone, their processes ended without a word"),
+        ] {
+            let names: Vec<String> = ended
+                .iter()
+                .filter(|a| a.state == state)
+                .map(|a| clean(&a.name))
+                .collect();
+            if !names.is_empty() {
+                let more = names.len().saturating_sub(8);
+                let tail = if more > 0 {
+                    format!(" and {more} more (--all)")
+                } else {
+                    String::new()
+                };
+                out += &format!("  {what}: {}{tail}\n", names[..names.len().min(8)].join(", "));
+            }
+        }
+        let mut shared: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        for a in agents.iter().filter(|a| is_here(a)) {
+            if let Some(session) = &a.session {
+                shared.entry(session).or_default().push(clean(&a.name));
+            }
+        }
+        for (session, names) in shared.iter().filter(|(_, names)| names.len() > 1) {
+            out += &format!(
+                "  {} share {}: if one ends without `done`, the bus cannot see it\n",
+                names.join(", "),
+                cut(session, 24)
+            );
+        }
+
+        out += "  Held\n";
+        let held: Vec<&LeaseRow> = o.leases.iter().filter(|l| l.channel == channel).collect();
+        for l in &held {
+            let why = l
+                .lease
+                .intent
+                .as_ref()
+                .map(|why| format!(" ({})", cut(why, 80)))
+                .unwrap_or_default();
+            let waiting = if l.waiting.is_empty() {
+                String::new()
+            } else {
+                format!("; waiting: {}", clean(&l.waiting.join(", ")))
+            };
+            out += &format!(
+                "    {} by {}{why}, {} left{waiting}\n",
+                clean(&l.lease.resource),
+                clean(&l.lease.holder),
+                span(l.lease.expires_at - o.now)
+            );
+        }
+        if held.is_empty() {
+            out += "    nothing\n";
+        }
+        out += "  Unanswered questions\n";
+        let asks: Vec<&OpenAsk> = o.open_asks.iter().filter(|a| a.channel == channel).collect();
+        for ask in &asks {
+            let ago = o.now - ask.at;
+            let age = if ago > STALE_MS {
+                format!("OPEN FOR {}", span(ago))
+            } else {
+                format!("{} ago", span(ago))
+            };
+            out += &format!(
+                "    #{} {} asked {}, {age}: {}\n",
+                ask.seq,
+                clean(&ask.from),
+                clean(&ask.to),
+                cut(&ask.body, 110)
+            );
+        }
+        if asks.is_empty() {
+            out += "    none\n";
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

@@ -117,7 +117,7 @@ impl Wait {
 }
 
 /// `--for 30s` / `5m` / `2h` (the task deadline grammar) as a duration; anything else is exit 2.
-fn parse_for(s: &str) -> Result<std::time::Duration> {
+pub(crate) fn parse_for(s: &str) -> Result<std::time::Duration> {
     match cv_core::task::project::parse_duration(s).and_then(|d| d.to_std().ok()) {
         Some(d) => Ok(d),
         None => usage(format!("--for wants a duration such as 30s, 5m or 2h, not {s:?}")),
