@@ -20,6 +20,10 @@ pub struct Request {
     pub place: String,
     /// Names this operation for good: resent after a lost answer, it returns the first answer.
     pub op_id: String,
+    /// The place took this in while the hub was away and told the agent so. A refusal then goes to
+    /// the agent's inbox, since nobody waits for the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spooled: bool,
     pub op: Op,
 }
 
@@ -104,7 +108,9 @@ pub enum Op {
         through: i64,
         direct_only: bool,
     },
-    /// All of `resources` or none, first come first served. Ask again to keep the turn.
+    /// All of `resources` or none, first come first served; but an agent holding what an earlier one
+    /// waits for goes before it. Ask again to keep the turn. An agent has one turn: asking for other
+    /// things gives up the first.
     Lock {
         actor: Actor,
         resources: Vec<String>,
@@ -117,7 +123,8 @@ pub enum Op {
         resources: Vec<String>,
         ttl_ms: i64,
     },
-    /// Release leases, or give up a queued turn for them. Empty means all.
+    /// Release leases, or give up a queued turn that asks for any of them. Empty means all. To give up
+    /// a turn and keep what is held, name only what is not held.
     Release {
         actor: Actor,
         resources: Vec<String>,
@@ -189,6 +196,15 @@ pub enum Reply {
     },
     Checked {
         live: bool,
+    },
+    /// Where the live agents of the place that asked are running, so it knows whom to look for.
+    Present {
+        processes: Vec<Process>,
+    },
+    /// A spooled operation was refused. `seq` is the message that tells its agent, if there is one.
+    Bounced {
+        refusal: Refusal,
+        seq: Option<i64>,
     },
     Overview(Overview),
 }
@@ -262,6 +278,7 @@ pub struct Lease {
     pub holder: String,
     /// Rises with every grant of this resource and never repeats.
     pub fence: i64,
+    /// On the hub's clock: compare it with [`Overview::now`].
     pub expires_at: i64,
     pub intent: Option<String>,
 }

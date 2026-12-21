@@ -1,0 +1,676 @@
+//! Hubs and places as real processes, so that they can be killed. Two directories on this machine
+//! stand in for two machines, and `sh` stands in for ssh.
+
+use std::fs::{self, File, Permissions};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::client::{Answer, Client, NoAnswer};
+use super::place::{process_of, Reach, Timing, TIMING};
+use super::serve::Seat;
+use super::wire::{Frame, Lines, MAX_LINE};
+use super::*;
+
+/// Patience for things that should take milliseconds, on a machine that is busy with builds.
+const SOON: Duration = Duration::from_secs(20);
+
+/// The child side of [`Running`]: does nothing in an ordinary test run.
+#[test]
+fn role() {
+    let Ok(role) = std::env::var("CV_BUS_TEST_ROLE") else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var("CV_BUS_TEST_DIR").unwrap());
+    if role != "bridge" {
+        thread::spawn(|| {
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0); // The test that started this is over.
+        });
+    }
+    let ended = match role.as_str() {
+        "hub" => hub::run_in(&dir),
+        // SAFETY: the shell that started this opened 3 and passed on 0, and nothing else owns them.
+        "bridge" => unsafe { hub::bridge_in(&dir, File::from_raw_fd(0), File::from_raw_fd(3)) },
+        name => {
+            let to = std::env::var("CV_BUS_TEST_HUB").unwrap();
+            let reach = match to.strip_prefix("sh:") {
+                Some(script) => Reach::Command(vec!["sh".into(), "-c".into(), script.into()]),
+                None => Reach::Socket(to.into()),
+            };
+            place::run_in(&dir, name, reach, QUICK)
+        }
+    };
+    if let Err(error) = ended {
+        eprintln!("{role}: {error:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+const QUICK: Timing = Timing {
+    look: Duration::from_millis(100),
+    beat: Duration::from_millis(500),
+    answer: Duration::from_millis(1500),
+    greet: Duration::from_secs(10),
+    hold: Duration::from_secs(8),
+    retry_max: Duration::from_millis(300),
+};
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let home = std::env::temp_dir().join(format!("cvb{}", &id[..8]));
+        fs::create_dir(&home).unwrap();
+        Self(home)
+    }
+    fn bus(&self) -> PathBuf {
+        self.0.join("bus")
+    }
+    fn hub(&self) -> Running {
+        let hub = Running::start(&self.bus(), "hub", "");
+        until("the hub listens", || {
+            UnixStream::connect(self.bus().join("hub.sock")).is_ok()
+        });
+        hub
+    }
+    fn place(&self, name: &str, hub: &str) -> Running {
+        let place = Running::start(&self.bus(), name, hub);
+        until("the place listens", || Client::connect_in(&self.bus()).is_ok());
+        place
+    }
+    fn hub_socket(&self) -> String {
+        self.bus().join("hub.sock").to_str().unwrap().to_owned()
+    }
+    /// A bridge to this home's hub, by way of a shell. It leaves its pid in `pids`.
+    fn bridge(&self, pids: &Path) -> String {
+        format!(
+            "sh:echo $$ >> '{}'; export CV_BUS_TEST_ROLE=bridge CV_BUS_TEST_DIR='{}'; \
+             exec '{}' bus::tests::role --exact --nocapture 3>&1 >/dev/null",
+            pids.display(),
+            self.bus().display(),
+            std::env::current_exe().unwrap().display(),
+        )
+    }
+    fn client(&self) -> Agent {
+        Agent {
+            client: Client::connect_in(&self.bus()).unwrap(),
+            actor: None,
+        }
+    }
+    fn joined(&self, name: &str) -> Agent {
+        self.joined_in(name, process_of(std::process::id().into()).unwrap())
+    }
+    fn joined_in(&self, name: &str, process: Process) -> Agent {
+        let mut agent = self.client();
+        agent.join(name, process);
+        agent
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Running(Child);
+
+impl Running {
+    fn start(dir: &Path, role: &str, hub: &str) -> Self {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["bus::tests::role", "--exact", "--nocapture"])
+            .env("CV_BUS_TEST_ROLE", role)
+            .env("CV_BUS_TEST_DIR", dir)
+            .env("CV_BUS_TEST_HUB", hub)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+    fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Agent {
+    client: Client,
+    actor: Option<Actor>,
+}
+
+impl Agent {
+    fn actor(&self) -> Actor {
+        self.actor.clone().unwrap()
+    }
+    fn join(&mut self, name: &str, process: Process) {
+        let op = Op::Join {
+            channel: "c".into(),
+            name: name.into(),
+            session: None,
+            process: Some(process),
+            goal: None,
+        };
+        match self.client.call(op).unwrap() {
+            Answer::Hub(Outcome::Ok(Reply::Joined { actor, .. })) => self.actor = Some(actor),
+            other => panic!("{other:?}"),
+        }
+    }
+    fn say(&mut self, to: &str, body: &str) -> Answer {
+        let op = Op::Say {
+            actor: self.actor(),
+            to: Some(to.into()),
+            body: body.into(),
+        };
+        self.client.call(op).unwrap()
+    }
+    fn try_lock(&mut self, resource: &str) -> anyhow::Result<Answer> {
+        self.client.call(Op::Lock {
+            actor: self.actor(),
+            resources: vec![resource.into()],
+            ttl_ms: MAX_TTL_MS,
+            intent: None,
+        })
+    }
+    /// The fence, once granted.
+    fn lock(&mut self, resource: &str) -> Option<i64> {
+        match self.try_lock(resource).unwrap() {
+            Answer::Hub(Outcome::Ok(Reply::Granted { leases })) => Some(leases[0].fence),
+            Answer::Hub(Outcome::Ok(Reply::Queued { .. })) => None,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn mail(&mut self) -> Vec<Message> {
+        let op = Op::Inbox {
+            actor: self.actor(),
+            direct_only: false,
+            limit: 100,
+        };
+        match self.client.call(op) {
+            Ok(Answer::Hub(Outcome::Ok(Reply::Inbox { messages, .. }))) => messages,
+            Err(error) if error.is::<NoAnswer>() => Vec::new(),
+            other => panic!("{other:?}"),
+        }
+    }
+    fn heard(&mut self) -> Vec<String> {
+        self.mail().into_iter().map(|m| m.body).collect()
+    }
+    fn reaches_hub(&mut self) -> bool {
+        self.client.call(Op::Overview { channel: None }).is_ok()
+    }
+}
+
+#[track_caller]
+fn until(what: &str, mut done: impl FnMut() -> bool) -> Duration {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < SOON, "never happened: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    began.elapsed()
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn agents_on_two_machines_talk_and_exclude_each_other() {
+    let (a, b) = (Home::new(), Home::new());
+    let _hub = a.hub();
+    let _here = a.place("here", &a.hub_socket());
+    let _there = b.place("there", &a.bridge(&b.0.join("pids")));
+    let (mut ann, mut bob) = (a.joined("ann"), b.joined("bob"));
+    assert_eq!((ann.client.place(), bob.client.place()), ("here", "there"));
+
+    assert!(matches!(
+        ann.say("bob", "hello"),
+        Answer::Hub(Outcome::Ok(Reply::Sent { .. }))
+    ));
+    assert_eq!(bob.heard(), ["hello"]);
+
+    assert_eq!(ann.lock("gpu"), Some(1));
+    assert_eq!(bob.lock("gpu"), None);
+    while bob.client.changed(Duration::from_millis(300)).unwrap() {}
+    let release = Op::Release {
+        actor: ann.actor(),
+        resources: vec![],
+    };
+    ann.client.call(release).unwrap();
+    assert!(
+        bob.client.changed(SOON).unwrap(),
+        "a release wakes a waiter on the other machine"
+    );
+    assert_eq!(bob.lock("gpu"), Some(2));
+}
+
+#[test]
+fn a_waiting_lock_does_not_wake_other_waiters() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    ann.lock("gpu").unwrap();
+    while ann.client.changed(Duration::from_millis(300)).unwrap() {}
+    for _ in 0..3 {
+        assert_eq!(bob.lock("gpu"), None);
+    }
+    assert!(!ann.client.changed(Duration::from_millis(500)).unwrap());
+}
+
+/// Passes lines between a place and the hub, and cuts the connection instead of passing on the
+/// answer to the first operation that `picked` picks.
+fn cutting_proxy(home: &Home, picked: fn(&Op) -> bool) -> (String, Arc<AtomicU32>) {
+    let path = home.0.join("proxy");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hub = home.hub_socket();
+    let cuts = Arc::new(AtomicU32::new(0));
+    let counted = cuts.clone();
+    thread::spawn(move || {
+        for place in listener.incoming() {
+            let (mut place, Ok(mut to_hub)) = (place.unwrap(), UnixStream::connect(&hub)) else {
+                continue;
+            };
+            let marked = Arc::new(Mutex::new(None));
+            let (from_place, from_hub) = (place.try_clone().unwrap(), to_hub.try_clone().unwrap());
+            let (mark, cuts) = (marked.clone(), counted.clone());
+            thread::spawn(move || {
+                let mut lines = Lines::new(from_place);
+                while let Ok(Some(mut line)) = lines.next_line() {
+                    if let Ok(Frame::Request(request)) = Frame::decode(&line) {
+                        if picked(&request.op) && cuts.load(Ordering::SeqCst) == 0 {
+                            *mark.lock().unwrap() = Some(request.id);
+                        }
+                    }
+                    line.push(b'\n');
+                    if to_hub.write_all(&line).is_err() {
+                        break;
+                    }
+                }
+                let _ = to_hub.shutdown(std::net::Shutdown::Both);
+            });
+            let cuts = counted.clone();
+            thread::spawn(move || {
+                let mut lines = Lines::new(from_hub);
+                while let Ok(Some(mut line)) = lines.next_line() {
+                    if let Ok(Frame::Response(response)) = Frame::decode(&line) {
+                        if *marked.lock().unwrap() == Some(response.id) {
+                            cuts.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    line.push(b'\n');
+                    if place.write_all(&line).is_err() {
+                        break;
+                    }
+                }
+                let _ = place.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (path.to_str().unwrap().to_owned(), cuts)
+}
+
+#[test]
+fn a_message_whose_answer_was_lost_arrives_once() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let (proxy, cuts) = cutting_proxy(&home, |op| matches!(op, Op::Say { .. }));
+    let _place = home.place("p", &proxy);
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    assert_eq!(ann.say("bob", "one"), Answer::Spooled);
+    assert_eq!(cuts.load(Ordering::SeqCst), 1);
+    until("the spool is sent", || matches!(ann.say("bob", "last"), Answer::Hub(_)));
+    let heard = bob.heard();
+    assert_eq!(heard.iter().filter(|body| *body == "one").count(), 1);
+    assert_eq!(heard[0], "one");
+}
+
+#[test]
+fn a_lock_whose_answer_was_lost_is_granted_once() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let (proxy, cuts) = cutting_proxy(&home, |op| matches!(op, Op::Lock { .. }));
+    let _place = home.place("p", &proxy);
+    let mut ann = home.joined("ann");
+    assert_eq!(ann.lock("gpu"), Some(1), "the agent sees only a slower answer");
+    assert_eq!(cuts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn what_was_spooled_survives_the_place_and_arrives_once_in_order() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    hub.kill();
+    let bodies: Vec<String> = (0..20).map(|n| format!("message {n}")).collect();
+    for body in &bodies {
+        assert_eq!(ann.say("bob", body), Answer::Spooled);
+    }
+    place.kill();
+
+    // Something was half written when the power went.
+    let spool = home.bus().join("spool.jsonl");
+    let mut file = File::options().append(true).open(&spool).unwrap();
+    file.write_all(br#"{"v":1,"id":9,"pla"#).unwrap();
+    let kept = fs::read(&spool).unwrap();
+
+    let _hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    until("all of it arrives", || bob.heard().len() >= bodies.len());
+    assert_eq!(bob.heard(), bodies);
+
+    // A place that died before it could empty the spool sends all of it again.
+    until("the spool is emptied", || fs::metadata(&spool).unwrap().len() == 0);
+    place.kill();
+    fs::write(&spool, kept).unwrap();
+    let _place = home.place("p", &home.hub_socket());
+    until("the spool is emptied again", || {
+        fs::metadata(&spool).unwrap().len() == 0
+    });
+    assert_eq!(bob.heard(), bodies);
+}
+
+#[test]
+fn a_spooled_message_that_is_refused_comes_back_to_its_sender() {
+    let home = Home::new();
+    let hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    hub.kill();
+    assert_eq!(ann.say("nobody", "are you there"), Answer::Spooled);
+    let _hub = home.hub();
+    until("ann is told", || !ann.mail().is_empty());
+    let mail = ann.mail();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(mail[0].kind, MessageKind::Bounce);
+    assert!(
+        mail[0].body.contains("nobody") && mail[0].body.contains("are you there"),
+        "{mail:?}"
+    );
+}
+
+#[test]
+fn without_a_hub_a_lock_fails_and_the_client_can_ask_again() {
+    let home = Home::new();
+    let hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    hub.kill();
+    let error = ann.try_lock("gpu").unwrap_err();
+    assert!(error.is::<NoAnswer>(), "{error:#}");
+    assert!(error.to_string().contains("cv bus hub"), "{error:#}");
+    let _hub = home.hub();
+    until("the lock is granted", || ann.try_lock("gpu").is_ok());
+}
+
+#[test]
+fn a_client_outlives_its_place() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    place.kill();
+    let _place = home.place("p", &home.hub_socket());
+    assert_eq!(ann.lock("gpu"), Some(1));
+}
+
+fn sleeper() -> (Child, Process) {
+    let child = Command::new("sleep").arg("600").spawn().unwrap();
+    let process = process_of(child.id().into()).unwrap();
+    (child, process)
+}
+
+#[test]
+fn a_killed_agent_gives_up_its_lease_at_once() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let mut bob = home.joined("bob");
+
+    let (mut child, process) = sleeper();
+    home.joined_in("ann", process).lock("gpu").unwrap();
+    assert_eq!(bob.lock("gpu"), None);
+    child.kill().unwrap(); // Not reaped: a zombie is dead too.
+    let took = until("the lease is free", || bob.lock("gpu").is_some());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    child.wait().unwrap();
+
+    // Killed while its place is down as well.
+    let (mut child, process) = sleeper();
+    home.joined_in("cat", process).lock("disk").unwrap();
+    place.kill();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _place = home.place("p", &home.hub_socket());
+    until("the lease is free", || bob.lock("disk").is_some());
+}
+
+#[test]
+fn a_reused_pid_is_not_the_agent() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let (mut child, now) = sleeper();
+    let mut before = now.clone();
+    before.started -= 1;
+    home.joined_in("ann", before).lock("gpu").unwrap();
+    home.joined_in("cat", now).lock("disk").unwrap();
+    let mut bob = home.joined("bob");
+    until("ann is found gone", || bob.lock("gpu").is_some());
+    thread::sleep(5 * QUICK.look);
+    assert_eq!(bob.lock("disk"), None, "the process that has the pid now is alive");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_second_hub_or_place_fails_and_a_dead_ones_socket_does_not_matter() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    for role in ["hub", "place"] {
+        let error = Seat::take(&home.bus(), role).err().unwrap().to_string();
+        assert!(error.contains("already running"), "{error}");
+        let mut second = Running::start(&home.bus(), role, &home.hub_socket());
+        let _open = second.0.stdin.take(); // Closed, it would end the child for another reason.
+        assert_eq!(second.0.wait().unwrap().code(), Some(1));
+    }
+    assert!(ann.reaches_hub(), "the first ones were not disturbed");
+
+    hub.kill();
+    place.kill();
+    assert!(home.bus().join("hub.sock").exists() && home.bus().join("place.sock").exists());
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    until("both serve again", || ann.reaches_hub());
+}
+
+#[test]
+fn a_client_that_stalls_holds_up_nobody() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    let mut stalled = Vec::new();
+    for socket in ["hub.sock", "place.sock"] {
+        let connect = || UnixStream::connect(home.bus().join(socket)).unwrap();
+        let mut half = connect();
+        half.write_all(br#"{"v":1,"id":1,"place":"#).unwrap();
+        let mut deaf = connect();
+        deaf.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+        let line = Frame::Request(Request {
+            v: PROTOCOL,
+            id: 1,
+            place: "q".into(),
+            op_id: "q".into(),
+            spooled: false,
+            op: Op::Overview { channel: None },
+        })
+        .encode()
+        .unwrap();
+        let began = Instant::now();
+        while deaf.write_all(&line).is_ok() {
+            assert!(began.elapsed() < SOON, "the server never stopped reading");
+        }
+        stalled.extend([half, deaf]);
+    }
+    let began = Instant::now();
+    assert!(ann.reaches_hub());
+    assert_eq!(home.joined("bob").lock("gpu"), Some(1));
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
+#[test]
+fn an_unfinished_line_does_nothing_and_an_endless_one_is_cut_off() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    let mut line = Frame::Request(Request {
+        v: PROTOCOL,
+        id: 1,
+        place: "p".into(),
+        op_id: "unfinished".into(),
+        spooled: false,
+        op: Op::Say {
+            actor: ann.actor(),
+            to: None,
+            body: "half".into(),
+        },
+    })
+    .encode()
+    .unwrap();
+    line.pop();
+    for socket in ["hub.sock", "place.sock"] {
+        let mut stream = UnixStream::connect(home.bus().join(socket)).unwrap();
+        stream.write_all(&line).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+
+        let mut stream = UnixStream::connect(home.bus().join(socket)).unwrap();
+        let _ = stream.write_all(&vec![b'x'; MAX_LINE + 2]);
+        let closed = stream.read_to_end(&mut Vec::new());
+        assert!(closed.is_ok() || closed.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset);
+    }
+    assert!(ann.reaches_hub());
+    assert_eq!(bob.heard(), Vec::<String>::new());
+}
+
+#[test]
+fn a_line_the_hub_would_not_read_is_refused_by_the_place() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    let request = |body: String| {
+        let op = Op::Say {
+            actor: ann.actor(),
+            to: None,
+            body,
+        };
+        Frame::Request(Request {
+            v: PROTOCOL,
+            id: 2,
+            place: "p".into(),
+            op_id: uuid::Uuid::new_v4().to_string(),
+            spooled: false,
+            op,
+        })
+    };
+    let room = MAX_LINE + 1 - request(String::new()).encode().unwrap().len();
+    let longest = Op::Say {
+        actor: ann.actor(),
+        to: None,
+        body: "x".repeat(room),
+    };
+    let answer = ann.client.call(longest).unwrap();
+    assert!(
+        matches!(answer, Answer::Hub(Outcome::Refused(Refusal::Invalid { .. }))),
+        "{answer:?}"
+    );
+    assert!(ann.reaches_hub());
+}
+
+#[test]
+fn a_hung_connection_is_replaced() {
+    let (a, b) = (Home::new(), Home::new());
+    let _hub = a.hub();
+    let pids = b.0.join("pids");
+    let _there = b.place("there", &a.bridge(&pids));
+    let mut bob = b.joined("bob");
+    let read = || -> Vec<i32> {
+        let text = fs::read_to_string(&pids).unwrap();
+        text.lines().map(|pid| pid.parse().unwrap()).collect()
+    };
+    let hung = read()[0];
+    // SAFETY: a signal to a process this test started, which its place has not reaped.
+    assert_eq!(unsafe { libc::kill(hung, libc::SIGSTOP) }, 0);
+    let took = until("the hub answers again", || bob.reaches_hub());
+    assert!(took >= QUICK.answer, "{took:?}: it was not hung");
+    assert!(read().len() > 1);
+    until("the hung one is gone", || process_of(hung.into()).is_none());
+}
+
+#[test]
+fn a_healthy_place_speaks_before_the_hub_calls_it_silent() {
+    let silent = Duration::from_millis(PLACE_SILENT_MS as u64);
+    assert!(2 * TIMING.beat < silent);
+    // A link that hangs just after an answer is given up before that, too.
+    assert!(TIMING.beat + TIMING.answer + TIMING.look < silent);
+    assert!(TIMING.answer + TIMING.look < TIMING.hold);
+}
+
+#[test]
+fn what_others_could_read_is_made_private() {
+    let home = Home::new();
+    let bus = home.bus();
+    fs::create_dir(&bus).unwrap();
+    for file in ["bus.db", "spool.jsonl", "hub.lock"] {
+        fs::write(bus.join(file), "").unwrap();
+        fs::set_permissions(bus.join(file), Permissions::from_mode(0o666)).unwrap();
+    }
+    fs::set_permissions(&bus, Permissions::from_mode(0o777)).unwrap();
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    home.joined("ann");
+    assert_eq!(mode(&bus), 0o700);
+    let files: Vec<PathBuf> = fs::read_dir(&bus).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(files.len() >= 6, "{files:?}");
+    for file in files {
+        assert_eq!(mode(&file) & 0o077, 0, "{}", file.display());
+    }
+}
+
+#[test]
+fn a_directory_or_socket_that_is_something_else_is_left_alone() {
+    let home = Home::new();
+    fs::create_dir(home.0.join("elsewhere")).unwrap();
+    symlink(home.0.join("elsewhere"), home.bus()).unwrap();
+    assert!(Seat::take(&home.bus(), "hub").is_err());
+    fs::remove_file(home.bus()).unwrap();
+
+    let seat = Seat::take(&home.bus(), "hub").unwrap();
+    fs::write(home.bus().join("hub.sock"), "notes").unwrap();
+    assert!(seat.listen().is_err());
+    assert_eq!(fs::read(home.bus().join("hub.sock")).unwrap(), b"notes");
+}

@@ -20,6 +20,7 @@ impl World {
             id: 0,
             place: place.into(),
             op_id: op_id.into(),
+            spooled: false,
             op,
         };
         self.bus.apply(&request, self.now).unwrap()

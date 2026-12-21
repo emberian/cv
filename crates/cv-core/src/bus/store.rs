@@ -135,7 +135,9 @@ impl Bus {
             params![request.place, now],
         )?;
         let digest = blake3::hash(&serde_json::to_vec(&request.op)?);
-        if !request.op.is_read() {
+        // Presence is not remembered: it may be repeated, and it comes every few seconds.
+        let remembered = !request.op.is_read() && !matches!(request.op, Op::Presence { .. });
+        if remembered {
             if let Some(earlier) = earlier_answer(&tx, request, digest.as_bytes())? {
                 tx.commit()?;
                 return Ok(earlier);
@@ -151,31 +153,69 @@ impl Bus {
         {
             Ok(reply) => {
                 // A queued lock is not remembered: asking again is how it keeps its turn.
-                if !request.op.is_read() && !matches!(reply, Reply::Queued { .. }) {
-                    savepoint.execute(
-                        "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            request.place,
-                            request.op_id,
-                            digest.as_bytes(),
-                            serde_json::to_string(&reply)?,
-                            now
-                        ],
-                    )?;
-                    savepoint.execute("DELETE FROM ops WHERE at < ?1", [now - OPS_KEEP_MS])?;
+                if remembered && !matches!(reply, Reply::Queued { .. }) {
+                    remember(&savepoint, request, digest.as_bytes(), &reply, now)?;
                 }
                 savepoint.commit()?;
                 Outcome::Ok(reply)
             }
             Err(Stop::Refused(refusal)) => {
                 drop(savepoint);
-                Outcome::Refused(refusal)
+                match last_words(&request.op).filter(|_| request.spooled) {
+                    Some((actor, text)) => {
+                        let seq = return_to_sender(&tx, request, actor, text, &refusal, now)?;
+                        let reply = Reply::Bounced { refusal, seq };
+                        remember(&tx, request, digest.as_bytes(), &reply, now)?;
+                        Outcome::Ok(reply)
+                    }
+                    None => Outcome::Refused(refusal),
+                }
             }
             Err(Stop::Fault(error)) => return Err(error),
         };
         tx.commit()?;
         Ok(outcome)
     }
+}
+
+fn remember(tx: &Connection, request: &Request, digest: &[u8], reply: &Reply, now: i64) -> Result<(), BusError> {
+    tx.execute(
+        "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![request.place, request.op_id, digest, serde_json::to_string(reply)?, now],
+    )?;
+    tx.execute("DELETE FROM ops WHERE at < ?1", [now - OPS_KEEP_MS])?;
+    Ok(())
+}
+
+/// Who said what, for the operations a place may spool.
+fn last_words(op: &Op) -> Option<(&Actor, &str)> {
+    match op {
+        Op::Status { actor, text } => Some((actor, text)),
+        Op::Done { actor, summary } => Some((actor, summary)),
+        Op::Say { actor, body, .. } | Op::Ask { actor, body, .. } | Op::Reply { actor, body, .. } => {
+            Some((actor, body))
+        }
+        _ => None,
+    }
+}
+
+/// Put a refused spooled operation in its sender's inbox, whichever process has the name now.
+fn return_to_sender(
+    tx: &Connection,
+    request: &Request,
+    actor: &Actor,
+    text: &str,
+    refusal: &Refusal,
+    now: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let mut body = format!("the hub refused what was spooled here: {refusal}. It was: {text}");
+    body.truncate(body.floor_char_boundary(MAX_BODY_BYTES));
+    let told = tx.execute(
+        "INSERT INTO messages (at, channel, kind, sender, recipient, body)
+         SELECT ?1, channel, 'bounce', ?2, name, ?3 FROM agents WHERE channel = ?4 AND name = ?5",
+        params![now, format!("place:{}", request.place), body, actor.channel, actor.name],
+    )?;
+    Ok((told == 1).then(|| tx.last_insert_rowid()))
 }
 
 fn earlier_answer(tx: &Transaction<'_>, request: &Request, digest: &[u8]) -> Result<Option<Outcome>, BusError> {
@@ -401,7 +441,21 @@ impl At<'_> {
                         self.depart(&channel, &name, AgentState::Gone)?;
                     }
                 }
-                Ok(Reply::Done)
+                let processes = self
+                    .tx
+                    .prepare_cached(
+                        "SELECT DISTINCT pid, started, boot FROM agents
+                         WHERE place = ?1 AND state = 'live' AND pid IS NOT NULL",
+                    )?
+                    .query_map([self.place], |r| {
+                        Ok(Process {
+                            pid: r.get(0)?,
+                            started: r.get(1)?,
+                            boot: r.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(Reply::Present { processes })
             }
             Op::Overview { channel } => Ok(Reply::Overview(self.overview(channel.as_deref())?)),
         }

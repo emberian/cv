@@ -25,16 +25,30 @@ pub(crate) struct FileLock {
 impl FileLock {
     /// Acquire the lock, blocking until the current holder (if any) releases it.
     pub(crate) fn acquire(path: &Path) -> Result<FileLock> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("creating lockfile {}", path.display()))?;
+        let file = Self::open(path)?;
         // wasm32 has no file locking (and no cross-process concurrency): the open alone suffices.
         #[cfg(not(target_family = "wasm"))]
         file.lock_exclusive()
             .with_context(|| format!("locking lockfile {}", path.display()))?;
         Ok(FileLock { _file: file })
+    }
+
+    /// Acquire the lock, or `None` at once when someone holds it.
+    #[cfg(all(unix, feature = "sqlite"))]
+    pub(crate) fn try_acquire(path: &Path) -> Result<Option<FileLock>> {
+        let file = Self::open(path)?;
+        let free = file
+            .try_lock_exclusive()
+            .with_context(|| format!("locking lockfile {}", path.display()))?;
+        Ok(free.then_some(FileLock { _file: file }))
+    }
+
+    fn open(path: &Path) -> Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("creating lockfile {}", path.display()))
     }
 }
