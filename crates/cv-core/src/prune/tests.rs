@@ -63,6 +63,14 @@ fn fixture_decisions(lines: &[Value]) -> Vec<Option<Decision>> {
     decisions
 }
 
+/// The pre-prune selection contract: no mutations means no adjustment to recorded usage.
+fn recorded_window_cutoff(parsed: &[Option<Decision>], budget: u64) -> Option<(usize, u64, bool)> {
+    super::usage_window_cutoff(parsed, budget).map(|w| {
+        assert_eq!(w.estimated, w.recorded, "unplanned content changed the recorded window");
+        (w.start, w.recorded, w.overshoot)
+    })
+}
+
 #[test]
 fn window_cutoff_sizes_by_real_recorded_usage() {
     // 5 assistant turns, cumulative usage 100k..500k (one compaction segment) — 100k per turn.
@@ -70,12 +78,12 @@ fn window_cutoff_sizes_by_real_recorded_usage() {
     let parsed = fixture_decisions(&lines);
     // budget 250k → the LARGEST tail whose real size stays ≤ 250k is turns 3,4 (200k real).
     // (Keeping turn 2 as well would be 300k — over budget; the contract is ≤, never ≥.)
-    assert_eq!(usage_window_cutoff(&parsed, 250_000), Some((3, 200_000, false)));
+    assert_eq!(recorded_window_cutoff(&parsed, 250_000), Some((3, 200_000, false)));
     // budget beyond the whole session → keep everything.
-    assert_eq!(usage_window_cutoff(&parsed, 9_000_000), Some((0, 500_000, false)));
+    assert_eq!(recorded_window_cutoff(&parsed, 9_000_000), Some((0, 500_000, false)));
     // no usage records → None (caller falls back to a byte estimate).
     assert_eq!(
-        usage_window_cutoff(&fixture_decisions(&[serde_json::json!({"type":"user"})]), 100),
+        recorded_window_cutoff(&fixture_decisions(&[serde_json::json!({"type":"user"})]), 100),
         None
     );
 }
@@ -86,7 +94,7 @@ fn window_cutoff_keeps_single_huge_turn_but_flags_overshoot() {
     // Even the newest turn alone (100k) busts a 50k budget: keep that one turn, flag it — the
     // caller must warn that the ≤-budget contract could not be honored.
     assert_eq!(
-        usage_window_cutoff(&fixture_decisions(&lines), 50_000),
+        recorded_window_cutoff(&fixture_decisions(&lines), 50_000),
         Some((4, 100_000, true))
     );
 }
@@ -100,7 +108,7 @@ fn window_cutoff_skips_sidechain_usage() {
     let lines = [assistant_usage(100_000), side, assistant_usage(200_000)];
     // Main turns: 0 (100k) and 1 (200k → delta 100k). Budget 150k → keep from main turn 1.
     assert_eq!(
-        usage_window_cutoff(&fixture_decisions(&lines), 150_000),
+        recorded_window_cutoff(&fixture_decisions(&lines), 150_000),
         Some((1, 100_000, false))
     );
 }
@@ -116,7 +124,7 @@ fn window_cutoff_reads_stashed_usage_after_revive() {
     // Sizing must use the stashed 100/200/300k (100k per turn), NOT the pinned 50k — else windowing
     // a chained (already-revived) session would size by garbage. Budget 150k fits one turn (100k).
     assert_eq!(
-        usage_window_cutoff(&fixture_decisions(&lines), 150_000),
+        recorded_window_cutoff(&fixture_decisions(&lines), 150_000),
         Some((2, 100_000, false))
     );
 }
@@ -130,7 +138,7 @@ fn prunes_old_payloads_into_new_session_keeping_recent() {
 
     let opts = PruneOptions {
         min_size: 2048,
-        keep_last: 2,
+        keep_last: Some(2),
         drop: false,
         thinking: false,
         new_id: None,
@@ -192,7 +200,7 @@ fn drop_mode_writes_no_sidecar_and_never_advertises_retrieve() {
     // keep_last 0 → every turn is "old", so the drop removes ALL big payloads.
     let opts = PruneOptions {
         min_size: 2048,
-        keep_last: 0,
+        keep_last: Some(0),
         drop: true,
         thinking: false,
         new_id: Some("aaaa".into()),
@@ -248,7 +256,7 @@ fn drop_thinking_omits_old_reasoning_and_relinks_emptied_records() {
 
     let opts = PruneOptions {
         min_size: 1024,
-        keep_last: 2,
+        keep_last: Some(2),
         thinking: true,
         ..Default::default()
     };
@@ -309,7 +317,7 @@ fn revive_rewrites_stale_usage_below_loaded_content() {
 
     let opts = PruneOptions {
         revive: true,
-        keep_last: 100, // don't snip anything — isolate the revive behavior
+        keep_last: Some(100), // don't snip anything — isolate the revive behavior
         ..Default::default()
     };
     let r = prune_session(crate::Harness::Claude, &path, &opts).unwrap();
@@ -542,7 +550,7 @@ fn revive_pins_usage_iterations_too() {
 
     let opts = PruneOptions {
         revive: true,
-        keep_last: 100,
+        keep_last: Some(100),
         ..Default::default()
     };
     let r = prune_session(crate::Harness::Claude, &path, &opts).unwrap();
@@ -738,7 +746,7 @@ fn thinking_flatten_snips_signature_only_blocks() {
     std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
     let opts = PruneOptions {
         thinking: true,
-        keep_last: 2,
+        keep_last: Some(2),
         ..Default::default()
     };
     let r = prune_session(crate::Harness::Claude, &path, &opts).unwrap();
@@ -815,7 +823,7 @@ fn revive_honors_recorded_delta_evidence_over_low_byte_estimate() {
     // untouched u1..a1 span keeps its recorded 30k delta as a floor.
     let opts = PruneOptions {
         revive: true,
-        keep_last: 0,
+        keep_last: Some(0),
         min_size: 2048,
         ..Default::default()
     };
@@ -883,6 +891,174 @@ fn window_prune_reroots_within_budget_and_keeps_bookend_records() {
     // the summary (title) record survives the head drop; the trailing snapshot survives the tail
     assert!(out.contains("my session title"), "leading summary record kept");
     assert!(out.contains("file-history-snapshot"), "trailing non-turn record kept");
+}
+
+/// An old exchange too large for the window, then a prompt followed by thirty tool calls whose
+/// results are each over `min_size`: more turns than [`KEEP_LAST`].
+fn long_tail_fixture(dir: &Path, big: &str) -> PathBuf {
+    let sid = "56565656-5656-4656-8656-565656565656";
+    let mut lines = vec![
+        serde_json::json!({"type":"user","sessionId":sid,"uuid":"u0","parentUuid":null,"timestamp":"2026-06-21T00:00:00Z",
+            "message":{"role":"user","content":"old prompt"}}),
+        serde_json::json!({"type":"assistant","sessionId":sid,"uuid":"a0","parentUuid":"u0","timestamp":"2026-06-21T00:00:01Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"old reply ".repeat(60_000)}]}}),
+        serde_json::json!({"type":"user","sessionId":sid,"uuid":"p","parentUuid":"a0","timestamp":"2026-06-21T00:00:02Z",
+            "message":{"role":"user","content":"new prompt"}}),
+    ];
+    let mut parent = "p".to_string();
+    for i in 0..30 {
+        let (call, result) = (format!("c{i}"), format!("r{i}"));
+        lines.push(serde_json::json!({"type":"assistant","sessionId":sid,"uuid":call,"parentUuid":parent,"timestamp":"2026-06-21T00:01:00Z",
+            "message":{"role":"assistant","content":[{"type":"tool_use","id":format!("toolu_{i}"),"name":"Read","input":{"file_path":format!("/f{i}")}}]}}));
+        lines.push(serde_json::json!({"type":"user","sessionId":sid,"uuid":result,"parentUuid":call,"timestamp":"2026-06-21T00:01:01Z",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("toolu_{i}"),"content":format!("{i}:{big}")}]}}));
+        parent = result;
+    }
+    let path = dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+    path
+}
+
+#[test]
+fn window_slides_and_leaves_the_kept_tail_verbatim() {
+    let world = crate::test_world("prune");
+    let big = "X".repeat(5000);
+    let src = long_tail_fixture(&world.proj, &big);
+    let opts = PruneOptions {
+        window: Some(100_000),
+        ..Default::default()
+    };
+    let r = prune_session(crate::Harness::Claude, &src, &opts).unwrap();
+
+    assert_eq!(r.dropped_turns, 2, "the old exchange is dropped");
+    assert_eq!(r.pruned_count, 0, "a slide snips nothing in the tail it keeps");
+    let out = std::fs::read_to_string(&r.new_path).unwrap();
+    assert!(!out.contains(MARKER_PREFIX));
+    assert!(!out.contains("old reply"));
+    for i in 0..30 {
+        assert!(out.contains(&format!("{i}:{big}")), "result {i} is verbatim");
+    }
+}
+
+#[test]
+fn window_with_an_explicit_keep_last_also_snips_the_older_tail() {
+    let world = crate::test_world("prune");
+    let big = "X".repeat(5000);
+    let src = long_tail_fixture(&world.proj, &big);
+    let opts = PruneOptions {
+        window: Some(100_000),
+        keep_last: Some(2),
+        ..Default::default()
+    };
+    let r = prune_session(crate::Harness::Claude, &src, &opts).unwrap();
+
+    assert_eq!(r.dropped_turns, 2);
+    assert_eq!(r.pruned_count, 29, "every result but the newest is a marker");
+    let out = std::fs::read_to_string(&r.new_path).unwrap();
+    assert!(out.contains("[PRUNED id=toolu_0") && out.contains(&format!("29:{big}")));
+}
+
+#[test]
+fn window_credits_payloads_removed_from_the_recorded_tail() {
+    let world = crate::test_world("prune");
+    let dir = world.proj.clone();
+    let sid = "12121212-1212-4212-8212-121212121212";
+    let big = "B".repeat(100_000);
+    let usage =
+        |n: u64| serde_json::json!({"input_tokens":n,"cache_read_input_tokens":0,"cache_creation_input_tokens":0});
+    let mut lines = Vec::new();
+    for i in 0..3 {
+        lines.push(serde_json::json!({"type":"user","sessionId":sid,"uuid":format!("u{i}"),
+        "parentUuid":if i == 0 { None } else { Some(format!("a{}", i - 1)) },
+        "timestamp":format!("2026-12-17T00:00:0{}Z", i * 2),
+        "message":{"role":"user","content":[
+            {"type":"text","text":format!("prompt {i}")},
+            {"type":"tool_result","tool_use_id":format!("t{i}"),"content":big}
+        ]}}));
+        lines.push(
+            serde_json::json!({"type":"assistant","sessionId":sid,"uuid":format!("a{i}"),
+            "parentUuid":format!("u{i}"),"timestamp":format!("2026-12-17T00:00:0{}Z", i * 2 + 1),
+            "message":{"role":"assistant","model":"claude-fable-5-2",
+                "content":[{"type":"text","text":format!("reply {i}")}],"usage":usage((i + 1) * 100_000)}}),
+        );
+    }
+    let path = dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+
+    let r = prune_session(
+        crate::Harness::Claude,
+        &path,
+        &PruneOptions {
+            window: Some(150_000),
+            revive: true,
+            keep_last: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.dropped_turns, 2,
+        "two pruned pairs fit; the raw 100k-per-pair cutoff kept only one"
+    );
+    assert_eq!(
+        r.window_real_tokens,
+        Some(200_000),
+        "the reported baseline remains the recorded tail"
+    );
+    let revived = r.revive_tokens.expect("the stale 300k usage is rewritten");
+    assert!(revived <= 150_000, "post-prune estimate respects the budget: {revived}");
+    assert!(
+        revived < 200_000,
+        "revive is not floored by the pre-prune tail: {revived}"
+    );
+    let out = std::fs::read_to_string(&r.new_path).unwrap();
+    assert!(!out.contains("prompt 0") && out.contains("prompt 1") && out.contains("prompt 2"));
+    assert_eq!(
+        out.matches(MARKER_PREFIX).count(),
+        2,
+        "both selected payloads were actually pruned"
+    );
+}
+
+#[test]
+fn window_does_not_credit_uncounted_reasoning_removal() {
+    let world = crate::test_world("prune");
+    let dir = world.proj.clone();
+    let sid = "13131313-1313-4313-8313-131313131313";
+    let signature = "S".repeat(100_000);
+    let usage =
+        |n: u64| serde_json::json!({"input_tokens":n,"cache_read_input_tokens":0,"cache_creation_input_tokens":0});
+    let mut lines = Vec::new();
+    for i in 0..3 {
+        lines.push(serde_json::json!({"type":"user","sessionId":sid,"uuid":format!("u{i}"),
+            "parentUuid":if i == 0 { None } else { Some(format!("a{}", i - 1)) },
+            "message":{"role":"user","content":format!("prompt {i}")}}));
+        lines.push(
+            serde_json::json!({"type":"assistant","sessionId":sid,"uuid":format!("a{i}"),
+            "parentUuid":format!("u{i}"),"message":{"role":"assistant","model":"claude-fable-5-2",
+                "content":[{"type":"thinking","thinking":"","signature":signature}],
+                "usage":usage((i + 1) * 100_000)}}),
+        );
+    }
+    let path = dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+
+    let r = prune_session(
+        crate::Harness::Claude,
+        &path,
+        &PruneOptions {
+            window: Some(150_000),
+            keep_last: Some(1),
+            thinking: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.dropped_turns, 4,
+        "uncounted old signatures cannot buy a larger window"
+    );
+    assert_eq!(r.window_real_tokens, Some(100_000));
 }
 
 #[test]
@@ -1011,7 +1187,7 @@ fn sidecar_ids_are_unique_and_round_trip_arrays_and_objects() {
     std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
 
     let opts = PruneOptions {
-        keep_last: 0,
+        keep_last: Some(0),
         min_size: 1024,
         ..Default::default()
     };
@@ -1078,7 +1254,7 @@ fn double_prune_is_idempotent() {
     let big = "D".repeat(5000);
     let src = fixture(&dir, &big);
     let opts = PruneOptions {
-        keep_last: 0,
+        keep_last: Some(0),
         ..Default::default()
     };
     let r1 = prune_session(crate::Harness::Claude, &src, &opts).unwrap();
@@ -1106,7 +1282,7 @@ fn pruned_session_reparses_via_claude_adapter_with_intact_turns() {
     let big = "P".repeat(5000);
     let src = fixture(&dir, &big);
     let opts = PruneOptions {
-        keep_last: 0,
+        keep_last: Some(0),
         revive: true,
         ..Default::default()
     };
@@ -1141,7 +1317,7 @@ fn dry_run_writes_nothing() {
     let src = fixture(&dir, &big);
     let opts = PruneOptions {
         dry_run: true,
-        keep_last: 2,
+        keep_last: Some(2),
         ..Default::default()
     };
     let r = prune_session(crate::Harness::Claude, &src, &opts).unwrap();
@@ -1156,7 +1332,7 @@ fn keep_last_large_spares_everything() {
     let big = "Q".repeat(5000);
     let src = fixture(&dir, &big);
     let opts = PruneOptions {
-        keep_last: 100,
+        keep_last: Some(100),
         ..Default::default()
     };
     let r = prune_session(crate::Harness::Claude, &src, &opts).unwrap();
@@ -1247,7 +1423,7 @@ fn declassify_spares_benign_sessions_entirely() {
     let path = dir.join(format!("{sid}.jsonl"));
     std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
     let opts = PruneOptions {
-        keep_last: 0,
+        keep_last: Some(0),
         declassify: true,
         declassify_tokens: ["security", "exploit", "vulnerability", "credential", "exfil"]
             .iter()
@@ -1283,12 +1459,12 @@ fn decision_roster_preserves_selection_and_revive_evidence() {
     // replaced by the typed facts.
     let facts = fixture_decisions(&rows);
     for (budget, kept) in [
-        (0, (2, 4, Some(120), true)),
-        (1, (2, 4, Some(120), true)),
-        (30, (2, 4, Some(120), true)),
-        (100, (2, 4, Some(120), true)),
-        (200, (0, 4, Some(155), false)),
-        (1000, (0, 4, Some(155), false)),
+        (0, (2, 4, Some(120), true, Some(120))),
+        (1, (2, 4, Some(120), true, Some(120))),
+        (30, (2, 4, Some(120), true, Some(120))),
+        (100, (2, 4, Some(120), true, Some(120))),
+        (200, (0, 4, Some(155), false, Some(155))),
+        (1000, (0, 4, Some(155), false, Some(155))),
     ] {
         let options = PruneOptions {
             window: Some(budget),
@@ -1315,7 +1491,7 @@ fn sidecar_preparation_failure_preserves_existing_transcript() {
     std::fs::create_dir(dir.join(format!("{new_id}.flat.jsonl"))).unwrap();
     let options = PruneOptions {
         new_id: Some(new_id.into()),
-        keep_last: 0,
+        keep_last: Some(0),
         force: true,
         ..Default::default()
     };
@@ -1342,7 +1518,7 @@ fn a_failed_transcript_claim_restores_the_replaced_sidecar() {
     std::fs::create_dir(dir.join(format!("{new_id}.jsonl"))).unwrap();
     let options = PruneOptions {
         new_id: Some(new_id.into()),
-        keep_last: 0,
+        keep_last: Some(0),
         force: true,
         ..Default::default()
     };
@@ -1368,7 +1544,7 @@ fn renamed_source_cannot_be_its_own_prune_destination() {
     let original = std::fs::read(&renamed).unwrap();
     let options = PruneOptions {
         new_id: Some(new_id.into()),
-        keep_last: 0,
+        keep_last: Some(0),
         ..Default::default()
     };
     assert!(prune_session(crate::Harness::Claude, &renamed, &options).is_err());
@@ -1388,7 +1564,7 @@ fn giant_ignored_row_preserves_raw_bytes_and_recorded_usage() {
     let options = PruneOptions {
         new_id: Some(new_id.into()),
         revive: true,
-        keep_last: 0,
+        keep_last: Some(0),
         ..Default::default()
     };
     let result = prune_session(crate::Harness::Claude, &src, &options).unwrap();
@@ -1439,7 +1615,7 @@ fn existing_output_is_refused_and_force_replaces_the_name_not_the_inode() {
         let inode = std::fs::metadata(&target).unwrap().ino();
         let mut options = PruneOptions {
             new_id: Some(new_id.into()),
-            keep_last: 0,
+            keep_last: Some(0),
             ..Default::default()
         };
         let error = prune_session(crate::Harness::Claude, &source, &options).unwrap_err();
@@ -1468,7 +1644,7 @@ fn hardlinked_source_is_rejected_before_truncation() {
     std::fs::hard_link(&source, dir.join(format!("{new_id}.jsonl"))).unwrap();
     let options = PruneOptions {
         new_id: Some(new_id.into()),
-        keep_last: 0,
+        keep_last: Some(0),
         ..Default::default()
     };
     assert!(prune_session(crate::Harness::Claude, &source, &options).is_err());
@@ -2156,7 +2332,7 @@ fn subagent_prune_counts_own_turns_and_emits_standalone_without_touching_parent(
         let (parent, child, parent_before) = native_child_fixture(&base, &"x".repeat(size))?;
         let child_before = std::fs::read(&child)?;
         let opts = PruneOptions {
-            keep_last: 2,
+            keep_last: Some(2),
             min_size: 100,
             new_id: Some("child-pruned".into()),
             ..Default::default()
@@ -2295,7 +2471,7 @@ fn parent_prune_keeps_embedded_sidechains_out_of_own_turns() -> Result<()> {
         crate::Harness::Claude,
         &parent,
         &PruneOptions {
-            keep_last: 2,
+            keep_last: Some(2),
             min_size: 100,
             new_id: Some("parent-pruned".into()),
             ..Default::default()
@@ -2360,7 +2536,7 @@ fn copied_resources_are_refused_or_replaced_whole_never_merged() {
     std::fs::write(destination.join("stale.txt"), b"another session's resource").unwrap();
     let mut options = PruneOptions {
         new_id: Some(new_id.into()),
-        keep_last: 0,
+        keep_last: Some(0),
         copy_resources: true,
         ..Default::default()
     };
@@ -2429,19 +2605,19 @@ fn byte_window_accounts_for_trailing_reminders_and_prompt_snap_overshoot() {
         message("assistant", "reply"),
         serde_json::json!({"type":"attachment","rendered":[{"content":"x".repeat(1000)}]}),
     ]);
-    assert_eq!(select_kept_turns(&rows, &options, 4), (2, 4, None, true));
+    assert_eq!(select_kept_turns(&rows, &options, 4), (2, 4, None, true, Some(441)));
     let rows = fixture_decisions(&[
         message("user", "first"),
         message("assistant", "answer"),
         message("user", &"x".repeat(1000)),
         message("assistant", "reply"),
     ]);
-    assert_eq!(select_kept_turns(&rows, &options, 4), (2, 4, None, true));
+    assert_eq!(select_kept_turns(&rows, &options, 4), (2, 4, None, true, Some(426)));
     let options = PruneOptions {
         window: Some(1000),
         ..options
     };
-    assert_eq!(select_kept_turns(&rows, &options, 4), (0, 4, None, false));
+    assert_eq!(select_kept_turns(&rows, &options, 4), (0, 4, None, false, Some(455)));
 }
 
 // Frozen from67ad8bf9 before deleting the owned transform twins. Keep output/sidecar bytes and
@@ -2594,7 +2770,7 @@ fn a_staged_prune_that_breaks_resume_is_refused_and_leaves_nothing() {
     let before = std::fs::read(&src).unwrap();
     let opts = PruneOptions {
         min_size: 2048,
-        keep_last: 0,
+        keep_last: Some(0),
         new_id: Some("aaaa".into()),
         ..Default::default()
     };
@@ -2620,7 +2796,7 @@ fn a_staged_prune_that_breaks_resume_is_refused_and_leaves_nothing() {
 fn a_live_source_grown_during_prune_publishes_its_prefix_and_a_rewrite_refuses() {
     let opts = |id: &str| PruneOptions {
         min_size: 2048,
-        keep_last: 0,
+        keep_last: Some(0),
         new_id: Some(id.into()),
         ..Default::default()
     };
@@ -2735,7 +2911,7 @@ fn prune_break_even_turns_price_the_invalidated_suffix() -> Result<()> {
         std::fs::write(&path, rows.iter().map(|v| format!("{v}\n")).collect::<String>())?;
         let options = PruneOptions {
             min_size: 1024,
-            keep_last: 1,
+            keep_last: Some(1),
             dry_run: true,
             ..Default::default()
         };
@@ -2769,7 +2945,7 @@ fn prune_break_even_turns_price_the_invalidated_suffix() -> Result<()> {
     std::fs::write(&path, rows.iter().map(|v| format!("{v}\n")).collect::<String>())?;
     let options = PruneOptions {
         min_size: 1024,
-        keep_last: 1,
+        keep_last: Some(1),
         dry_run: true,
         ..Default::default()
     };
@@ -2807,7 +2983,7 @@ fn prune_write_input_respects_size_and_keep_last() -> Result<()> {
     std::fs::write(&path, rows.iter().map(|v| format!("{v}\n")).collect::<String>())?;
     let options = PruneOptions {
         min_size: 512,
-        keep_last: 2,
+        keep_last: Some(2),
         new_id: Some("continued".into()),
         ..Default::default()
     };
@@ -2856,7 +3032,7 @@ fn prune_assistant_mutation_prefix_skills_latch_and_ephemeral_cache_ttl() -> Res
         &path,
         &PruneOptions {
             min_size: 512,
-            keep_last: 1,
+            keep_last: Some(1),
             dry_run: true,
             ..Default::default()
         },
@@ -2881,7 +3057,7 @@ fn prune_assistant_mutation_prefix_skills_latch_and_ephemeral_cache_ttl() -> Res
         &path,
         &PruneOptions {
             min_size: 512,
-            keep_last: 1,
+            keep_last: Some(1),
             dry_run: true,
             ..Default::default()
         },
@@ -2903,7 +3079,7 @@ fn prune_assistant_mutation_prefix_skills_latch_and_ephemeral_cache_ttl() -> Res
         &path,
         &PruneOptions {
             min_size: 512,
-            keep_last: 1,
+            keep_last: Some(1),
             dry_run: true,
             ..Default::default()
         },

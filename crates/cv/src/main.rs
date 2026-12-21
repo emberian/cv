@@ -576,8 +576,10 @@ enum Cmd {
         #[arg(long, default_value_t = 2048)]
         min_size: usize,
         /// Keep the last N conversational turns' payloads verbatim (recent context stays sharp).
-        #[arg(long, default_value_t = 25)]
-        keep_last: usize,
+        /// Default 25; with --window or --keep the default is every kept turn: those slide the
+        /// session and leave the tail as it was, unless this flag asks for snipping too.
+        #[arg(long, value_name = "N")]
+        keep_last: Option<usize>,
         /// New session id (default: a fresh UUID). An id whose transcript or sidecar already
         /// exists is refused (exit 2) unless --force.
         #[arg(long)]
@@ -628,11 +630,11 @@ enum Cmd {
         /// or spliced externally without a `compact_boundary`).
         #[arg(long, conflicts_with = "no_revive")]
         revive_estimate: bool,
-        /// Sliding window: keep only the NEWEST turns totalling ≤ this many REAL tokens, dropping
-        /// older turns (lossy — the source keeps the full history). Sized from Claude's OWN recorded
-        /// `usage` counts (no byte/tokenizer estimation), so the budget lands true; the resumed
-        /// session loads ≈ this budget + ~30k system overhead. Re-roots the kept tail into a
-        /// standalone resumable session.
+        /// Sliding window: keep only the NEWEST turns whose ESTIMATED POST-PRUNE content totals ≤
+        /// this many tokens, dropping older turns (lossy — the source keeps the full history).
+        /// Recorded prompt-usage deltas are the baseline; planned payload removals receive the same
+        /// conservative credit as revive. Byte estimates cover changed content and sessions without
+        /// usage. Re-roots the kept tail into a standalone resumable session.
         #[arg(long, value_name = "TOKENS")]
         window: Option<u64>,
         /// Keep only this turn-index window, `A..B` (0-based, end-exclusive; `A..` through the

@@ -687,7 +687,8 @@ cv prune 3b829648 --dry-run                        # report the savings without 
 cv prune 3b829648 --to my-tidy-session             # choose the new id
 cv prune 3b829648 --drop                           # hard-drop payloads (no sidecar, irreversible)
 cv prune 3b829648 --drop-thinking                 # the resurrection: flatten old reasoning + revive
-cv prune 3b829648 --window 120000                  # keep the newest turns fitting a real-token budget
+cv prune 3b829648 --window 120000                  # slide: keep the newest turns that fit, verbatim; drop the rest
+cv prune 3b829648 --window 120000 --keep-last 25   # …and also snip payloads older than 25 turns in the kept tail
 cv prune 3b829648 --keep 0..400                    # …or keep an explicit turn-index window
 cv prune 3b829648 --json                           # + the report as one JSON object on stdout
 cv prune 3b829648 --declassify --declassify-tokens-file terms.txt
@@ -700,7 +701,13 @@ cv cat <new-id> toolu_abc123                       # fetch a stashed original ba
 `--drop-thinking` moves old thinking to the sidecar (`<record uuid>#think<index>`) with no marker,
 removing emptied records: 981k → 817k tokens on a `claude-opus-5` session, nothing on
 claude-fable-5-1, claude-opus-5-5 and claude-sonnet-5, whose old signatures the API no longer
-counts. `--window` and `--keep` drop whole turns.
+counts. `--window` and `--keep` drop whole turns and leave the kept tail as it was: nothing in it is snipped unless
+`--keep-last N` is given too.
+
+A window starts with recorded prompt-usage deltas, then credits the payload removals planned inside
+each candidate tail at revive's conservative rate. Unchanged content keeps its recorded cost.
+`window_real_tokens` names the pre-prune baseline; `resume_reads_tokens_after` is the post-prune
+estimate written for the next resume. Neither is a provider measurement of the future request.
 
 By default prune **revives** a maxed session: Claude Code's resume gate reads the last recorded
 `usage`, so prune lowers recorded usage to its estimate of the new prompt (+5%; 1% under to 52% over

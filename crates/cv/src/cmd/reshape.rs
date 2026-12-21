@@ -138,7 +138,7 @@ pub(crate) struct PruneArgs<'a> {
     pub id: Option<&'a str>,
     pub harness: Option<String>,
     pub min_size: usize,
-    pub keep_last: usize,
+    pub keep_last: Option<usize>,
     pub to: Option<String>,
     pub force: bool,
     pub out: Option<PathBuf>,
@@ -585,7 +585,7 @@ pub(crate) fn ir_sidecar_path(written: &std::path::Path, new_id: &str) -> PathBu
 
 struct ColdAntigravityPruneArgs {
     min_size: usize,
-    keep_last: usize,
+    keep_last: Option<usize>,
     drop: bool,
     thinking: bool,
     copy_resources: bool,
@@ -670,6 +670,14 @@ fn prune_cold_antigravity(r: &cv_core::ir::SessionRef, args: ColdAntigravityPrun
         pct,
         res.tokens_freed,
     );
+    if let Some(budget) = res.window_budget_tokens {
+        let est = res.window_estimated_tokens.unwrap_or(0);
+        let rec = res
+            .window_recorded_tokens
+            .map(|r| format!(" (recorded baseline ~{r})"))
+            .unwrap_or_default();
+        let _ = writeln!(h, "  window:      ~{est} est. post-prune tokens / {budget} budget{rec}");
+    }
     if res.checkpoint_bytes_saved > 0 || res.replaced_summary {
         let summary_note = if res.replaced_summary {
             "replaced checkpoint summary + "
@@ -721,7 +729,7 @@ fn prune_cold_antigravity(r: &cv_core::ir::SessionRef, args: ColdAntigravityPrun
 
 struct IrPruneArgs {
     min_size: usize,
-    keep_last: usize,
+    keep_last: Option<usize>,
     drop: bool,
     to: Option<String>,
     out: Option<PathBuf>,

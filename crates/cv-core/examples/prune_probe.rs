@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     }
     let mut options = PruneOptions {
         new_id: Some("22222222-2222-4222-8222-222222222222".into()),
-        keep_last: 2,
+        keep_last: Some(2),
         ..Default::default()
     };
     for mode in args.iter().skip(2) {

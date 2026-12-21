@@ -39,7 +39,17 @@ pub(super) const SUMMARY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS conversation
  killed NUMERIC NOT NULL DEFAULT false,status TEXT NOT NULL DEFAULT '',group_id TEXT NOT NULL DEFAULT '',
  step_count INTEGER NOT NULL DEFAULT 0,last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
  last_user_input_time DATETIME NOT NULL,not_fully_idle NUMERIC NOT NULL DEFAULT false,
- nesting_depth INTEGER NOT NULL DEFAULT 0,raw_summary BLOB)";
+ nesting_depth INTEGER NOT NULL DEFAULT 0,battle_id TEXT NOT NULL DEFAULT '',
+ winning_conversation_id TEXT NOT NULL DEFAULT '',app_data_dir TEXT NOT NULL DEFAULT '',raw_summary BLOB);
+CREATE INDEX IF NOT EXISTS idx_conversation_summaries_last_modified_time ON conversation_summaries(last_modified_time);
+CREATE INDEX IF NOT EXISTS idx_conversation_summaries_last_user_input_time ON conversation_summaries(last_user_input_time);";
+
+pub(super) fn app_data_dir_label(root: &Path) -> &str {
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| matches!(*n, "antigravity-cli" | "antigravity" | "antigravity-ide"))
+        .unwrap_or_default()
+}
 
 /// Default byte ceiling (64 MiB) for brain artifacts copied into a cold successor.
 pub const DEFAULT_CLOSURE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -631,6 +641,7 @@ pub(super) struct SummarySpec<'a> {
     pub last_user_input_step_index: Option<u64>,
     pub cwd: Option<&'a Path>,
     pub project_id: &'a str,
+    pub app_data_dir: &'a str,
     pub modified: Option<chrono::DateTime<chrono::Utc>>,
     pub last_user_time: Option<chrono::DateTime<chrono::Utc>>,
     pub replace: bool,
@@ -660,24 +671,47 @@ fn write_summary(tx: &rusqlite::Transaction<'_>, spec: &SummarySpec<'_>) -> Resu
             .unwrap_or_else(|| "0001-01-01T00:00:00Z".into())
     };
     let verb = if spec.replace { "INSERT OR REPLACE" } else { "INSERT" };
-    tx.execute(
-        &format!(
-            "{verb} INTO conversation_summaries(conversation_id,title,status,step_count,last_user_input_step_index,
-             not_fully_idle,raw_summary,workspace_uris,project_id,last_modified_time,last_user_input_time)
-             VALUES(?,?,'CASCADE_RUN_STATUS_IDLE',?,?,0,?,?,?,?,?)"
-        ),
-        params![
-            spec.new_id,
-            spec.title,
-            spec.step_count,
-            last,
-            raw,
-            serde_json::to_string(&workspace)?,
-            spec.project_id,
-            stamp(spec.modified),
-            stamp(spec.last_user_time)
-        ],
-    )?;
+    let has_app_data_dir = sqlite::Select::of(tx, "conversation_summaries").has("app_data_dir");
+    if has_app_data_dir {
+        tx.execute(
+            &format!(
+                "{verb} INTO conversation_summaries(conversation_id,title,status,step_count,last_user_input_step_index,
+                 not_fully_idle,raw_summary,workspace_uris,project_id,app_data_dir,last_modified_time,last_user_input_time)
+                 VALUES(?,?,'CASCADE_RUN_STATUS_IDLE',?,?,0,?,?,?,?,?,?)"
+            ),
+            params![
+                spec.new_id,
+                spec.title,
+                spec.step_count,
+                last,
+                raw,
+                serde_json::to_string(&workspace)?,
+                spec.project_id,
+                spec.app_data_dir,
+                stamp(spec.modified),
+                stamp(spec.last_user_time)
+            ],
+        )?;
+    } else {
+        tx.execute(
+            &format!(
+                "{verb} INTO conversation_summaries(conversation_id,title,status,step_count,last_user_input_step_index,
+                 not_fully_idle,raw_summary,workspace_uris,project_id,last_modified_time,last_user_input_time)
+                 VALUES(?,?,'CASCADE_RUN_STATUS_IDLE',?,?,0,?,?,?,?,?)"
+            ),
+            params![
+                spec.new_id,
+                spec.title,
+                spec.step_count,
+                last,
+                raw,
+                serde_json::to_string(&workspace)?,
+                spec.project_id,
+                stamp(spec.modified),
+                stamp(spec.last_user_time)
+            ],
+        )?;
+    }
     let verified: bool = tx.query_row(
         "SELECT raw_summary=? AND step_count=? AND last_user_input_step_index=? AND status='CASCADE_RUN_STATUS_IDLE'
          AND not_fully_idle=0 FROM conversation_summaries WHERE conversation_id=?",
@@ -713,6 +747,7 @@ fn publish(stage: StagedDir, out: &Path, r: &Derived, session: &Session) -> Resu
         last_user_input_step_index: r.last_user_input_step_index,
         cwd: session.cwd.as_deref(),
         project_id: project,
+        app_data_dir: app_data_dir_label(out),
         modified,
         last_user_time,
         replace: false,
@@ -955,6 +990,7 @@ mod replace_tests {
             last_user_input_step_index: None,
             cwd: None,
             project_id: "",
+            app_data_dir: "",
             modified: None,
             last_user_time: None,
             replace: true,

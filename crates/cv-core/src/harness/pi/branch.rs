@@ -290,7 +290,7 @@ mod tests {
         let selected = super::super::parse_str("s1", &src)?;
         let opts = crate::prune::PruneOptions {
             min_size: 1024,
-            keep_last: 2,
+            keep_last: Some(2),
             ..Default::default()
         };
         let pruned = crate::prune::prune_ir(selected, &opts, "n2")?;
@@ -339,7 +339,7 @@ mod tests {
         let selected = super::super::parse_str("s1", &src)?;
         let opts = crate::prune::PruneOptions {
             min_size: 512,
-            keep_last: 2,
+            keep_last: Some(2),
             ..Default::default()
         };
         let pruned = crate::prune::prune_ir(selected, &opts, "n3")?;

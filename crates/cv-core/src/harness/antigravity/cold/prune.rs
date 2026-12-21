@@ -12,8 +12,9 @@
 //!   originals in `conversations/<new_id>.flat.jsonl` for `cv cat <new_id> <call_id>`.
 
 use super::{
-    excluded_closure_dir, live_ls_active, probe_summary_unlocked, proto, publish_staged_app_root, rel_posix,
-    verify_trajectory, ExpectedStep, SummarySpec, Uncaptured, DEFAULT_CLOSURE_MAX_BYTES, SCHEMA, STEP_COLUMNS,
+    app_data_dir_label, excluded_closure_dir, live_ls_active, probe_summary_unlocked, proto, publish_staged_app_root,
+    rel_posix, verify_trajectory, ExpectedStep, SummarySpec, Uncaptured, DEFAULT_CLOSURE_MAX_BYTES, SCHEMA,
+    STEP_COLUMNS,
 };
 use crate::coverage::ReadCoverage;
 use crate::harness::antigravity::{emit::pbtxt_escape, native, Antigravity, BrainLoc};
@@ -33,6 +34,10 @@ use std::path::{Path, PathBuf};
 /// stripped as compaction sludge when no higher `min_size` is requested.
 const DEFAULT_SLUDGE_MIN_BYTES: usize = 4096;
 
+/// Conservative credit applied to estimated token reductions when adjusting recorded prompt-usage
+/// deltas under `--window` (matches `crate::prune::REVIVE_REMOVAL_CREDIT`).
+const WINDOW_REMOVAL_CREDIT: f64 = 0.8;
+
 #[derive(Debug, Clone)]
 pub enum KeepSelector {
     /// Zero-based IR message index range `[start, end)` (`cv show` / `cv prune --keep`).
@@ -44,7 +49,10 @@ pub enum KeepSelector {
 #[derive(Debug, Clone)]
 pub struct ColdPruneOptions {
     pub min_size: usize,
-    pub keep_last: usize,
+    /// Keep the last N user turns' payloads verbatim. `None` uses the mode's own default:
+    /// [`crate::prune::KEEP_LAST`] for a whole-session prune, and every kept turn under
+    /// `--window` / `--keep` (leaving the slid tail verbatim unless `--keep-last N` is passed).
+    pub keep_last: Option<usize>,
     pub drop: bool,
     pub thinking: bool,
     pub copy_resources: bool,
@@ -58,11 +66,34 @@ pub struct ColdPruneOptions {
     pub dry_run: bool,
 }
 
+impl ColdPruneOptions {
+    fn slides(&self) -> bool {
+        self.window.is_some() || self.keep.is_some()
+    }
+
+    /// How many newest user turns keep their tool payloads verbatim. A slide with no explicit
+    /// `--keep-last` keeps them all.
+    pub fn payload_keep_last(&self) -> usize {
+        self.keep_last.unwrap_or(if self.slides() {
+            usize::MAX
+        } else {
+            crate::prune::KEEP_LAST
+        })
+    }
+
+    /// How many newest user turns keep their planner reasoning under `--drop-thinking`. That flag
+    /// explicitly requests stripping old reasoning, so a slide with no `--keep-last` still spares
+    /// only [`crate::prune::KEEP_LAST`] user turns.
+    pub fn thinking_keep_last(&self) -> usize {
+        self.keep_last.unwrap_or(crate::prune::KEEP_LAST)
+    }
+}
+
 impl Default for ColdPruneOptions {
     fn default() -> Self {
         Self {
             min_size: 2048,
-            keep_last: 25,
+            keep_last: None,
             drop: false,
             thinking: false,
             copy_resources: false,
@@ -101,6 +132,14 @@ pub struct ColdPruneResult {
     pub before_bytes: u64,
     pub after_bytes: u64,
     pub tokens_freed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_budget_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_estimated_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_recorded_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub window_overshoot: bool,
     pub generations_kept: usize,
     pub generations_omitted: usize,
     pub executor_rows_kept: usize,
@@ -129,13 +168,222 @@ struct StepScan {
     idx: u64,
     step_type: i64,
     status: i64,
-    wire_bytes: u64,
     planner_calls: Vec<String>,
     tool_result_id: Option<String>,
+    recorded_prompt_tokens: Option<u64>,
+    tokens: proto::StepTokenInfo,
+}
+
+struct WindowSelection {
+    lo_pos: usize,
+    estimated_tokens: u64,
+    recorded_tokens: Option<u64>,
+    overshoot: bool,
 }
 
 fn is_terminal_status(status: i64) -> bool {
     matches!(status, 3 | 6 | 7 | 12)
+}
+
+fn has_cleared_in_open(cleared: &[u64], a: u64, b: u64) -> bool {
+    let p = cleared.partition_point(|&c| c <= a);
+    cleared.get(p).is_some_and(|&c| c < b)
+}
+
+/// Positions of conversational/tool-round boundaries for `--keep-last`:
+/// - Every `USER_INPUT` (`14`) opens a round.
+/// - Every tool-calling `PLANNER_RESPONSE` (`15`) after a tool result or system message since the
+///   previous round start also opens a round, so long single-prompt autonomous runs and subagents
+///   (which have zero `USER_INPUT` steps) still snip older tool rounds while sparing the newest
+///   `keep_last` rounds verbatim.
+fn round_start_positions<'a>(steps: impl Iterator<Item = (usize, &'a StepScan)>) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut saw_activity_since_start = false;
+    for (pos, st) in steps {
+        let starts_round = st.step_type == 14
+            || (st.step_type == 15 && !st.planner_calls.is_empty() && (starts.is_empty() || saw_activity_since_start));
+        if starts_round {
+            starts.push(pos);
+            saw_activity_since_start = false;
+        } else if st.step_type == 132 || st.step_type == 101 || st.tool_result_id.is_some() {
+            saw_activity_since_start = true;
+        }
+    }
+    starts
+}
+
+fn select_window_start(
+    intact: &[StepScan],
+    floor_pos: usize,
+    opts: &ColdPruneOptions,
+    budget_tokens: u64,
+) -> WindowSelection {
+    let hi_pos = intact.len();
+    let len = hi_pos.saturating_sub(floor_pos);
+    let synth_tokens = opts
+        .replace_summary
+        .as_deref()
+        .map_or(0, |s| est_tokens_bytes(s.len(), TokenKind::Text));
+    let effective_budget = budget_tokens.saturating_sub(synth_tokens);
+    if len == 0 {
+        return WindowSelection {
+            lo_pos: floor_pos,
+            estimated_tokens: synth_tokens,
+            recorded_tokens: None,
+            overshoot: synth_tokens > budget_tokens,
+        };
+    }
+
+    let round_positions = round_start_positions((floor_pos..hi_pos).map(|i| (i, &intact[i])));
+    let cutoff_for = |keep_last: usize| -> usize {
+        if keep_last == 0 {
+            hi_pos
+        } else if round_positions.len() <= keep_last {
+            floor_pos
+        } else {
+            round_positions[round_positions.len() - keep_last]
+        }
+    };
+    let payload_verbatim_pos = cutoff_for(opts.payload_keep_last());
+    let thinking_verbatim_pos = cutoff_for(opts.thinking_keep_last());
+
+    let mut pre = vec![0u64; len];
+    let mut post = vec![0u64; len];
+    let mut has_open_call_before = vec![false; len];
+    let mut active_calls: BTreeSet<String> = BTreeSet::new();
+    for (rel, st) in intact[floor_pos..hi_pos].iter().enumerate() {
+        let abs = floor_pos + rel;
+        if matches!(st.step_type, 14 | 23) {
+            active_calls.clear();
+        }
+        has_open_call_before[rel] = !active_calls.is_empty();
+        if st.step_type == 15 {
+            for cid in &st.planner_calls {
+                active_calls.insert(cid.clone());
+            }
+        }
+        if let Some(done_id) = &st.tool_result_id {
+            active_calls.remove(done_id);
+        }
+        if st.step_type == 23 {
+            continue;
+        }
+        let pre_body = st.tokens.body_tokens;
+        let pre_think = st.tokens.thinking_tokens;
+        let post_body = if abs < payload_verbatim_pos {
+            st.tokens.snippable_post_tokens.unwrap_or(pre_body)
+        } else {
+            pre_body
+        };
+        let post_think = if opts.thinking && abs < thinking_verbatim_pos && st.tokens.thinking_strippable {
+            0
+        } else {
+            pre_think
+        };
+        pre[rel] = pre_body.saturating_add(pre_think);
+        post[rel] = post_body.saturating_add(post_think);
+    }
+
+    // Combine provider-recorded `metadata.9` prompt deltas (reset across checkpoint walls) with
+    // conservative credit for planned payload/thinking removals, floored at post-prune visible size.
+    let mut step_est: Vec<f64> = post.iter().map(|&t| t as f64).collect();
+    let mut step_raw: Vec<Option<f64>> = vec![None; len];
+    let mut any_recorded = false;
+    let mut prev_planner: Option<(usize, u64)> = None;
+    for (rel, st) in intact[floor_pos..hi_pos].iter().enumerate() {
+        if st.step_type == 23 {
+            prev_planner = None;
+            continue;
+        }
+        if st.step_type == 15 {
+            if let Some(prompt) = st.recorded_prompt_tokens {
+                if let Some((prev_rel, prev_prompt)) = prev_planner {
+                    if prompt >= prev_prompt {
+                        let raw_delta = (prompt - prev_prompt) as f64;
+                        let pre_sum: u64 = (prev_rel..rel)
+                            .filter(|&j| intact[floor_pos + j].step_type != 23)
+                            .map(|j| pre[j])
+                            .fold(0u64, u64::saturating_add);
+                        if pre_sum > 0 {
+                            any_recorded = true;
+                            for j in prev_rel..rel {
+                                if intact[floor_pos + j].step_type == 23 {
+                                    continue;
+                                }
+                                let share = raw_delta * (pre[j] as f64 / pre_sum as f64);
+                                step_raw[j] = Some(share);
+                                step_est[j] = if post[j] < pre[j] {
+                                    let credit = (pre[j] - post[j]) as f64 * WINDOW_REMOVAL_CREDIT;
+                                    (share - credit).max(post[j] as f64)
+                                } else {
+                                    share
+                                };
+                            }
+                        }
+                    }
+                }
+                prev_planner = Some((rel, prompt));
+            }
+        }
+    }
+
+    let mut suffix_est = 0.0f64;
+    let mut suffix_raw = 0.0f64;
+    let mut seen_non_cp = false;
+    let mut newest_opening: Option<(usize, u64, u64)> = None;
+    let mut best_opening: Option<(usize, u64, u64)> = None;
+    for rel in (0..len).rev() {
+        let abs = floor_pos + rel;
+        let st = &intact[abs];
+        if st.step_type != 23 {
+            seen_non_cp = true;
+            suffix_est += step_est[rel];
+            suffix_raw += step_raw[rel].unwrap_or(pre[rel] as f64);
+        }
+        let is_opening = match st.step_type {
+            14 => true,
+            101 => !has_open_call_before[rel],
+            // When `--replace-summary` supplies a fresh `CHECKPOINT` at step 0, opening the kept
+            // tail on a settled `PLANNER_RESPONSE` is valid even inside a 1-prompt autonomous run.
+            15 => opts.replace_summary.is_some() && !has_open_call_before[rel],
+            23 => opts.replace_summary.is_none() && (seen_non_cp || rel + 1 == len),
+            _ => false,
+        };
+        if is_opening {
+            let lead_cp = if st.step_type == 23 {
+                st.tokens.body_tokens as f64
+            } else {
+                0.0
+            };
+            let total_est = (suffix_est + lead_cp).ceil() as u64;
+            let total_raw = (suffix_raw + lead_cp).ceil() as u64;
+            newest_opening.get_or_insert((abs, total_est, total_raw));
+            if total_est <= effective_budget {
+                best_opening = Some((abs, total_est, total_raw));
+            }
+        }
+        if suffix_est.ceil() as u64 > effective_budget && newest_opening.is_some() {
+            break;
+        }
+    }
+
+    let (lo_pos, body_est, body_raw, overshoot) = if let Some((pos, est, raw)) = best_opening {
+        (pos, est, raw, false)
+    } else if let Some((pos, est, raw)) = newest_opening {
+        (pos, est, raw, est > effective_budget)
+    } else {
+        let est = suffix_est.ceil() as u64;
+        let raw = suffix_raw.ceil() as u64;
+        (floor_pos, est, raw, est > effective_budget)
+    };
+    let estimated_tokens = body_est.saturating_add(synth_tokens);
+    let recorded_tokens = any_recorded.then_some(body_raw.saturating_add(synth_tokens));
+    WindowSelection {
+        lo_pos,
+        estimated_tokens,
+        recorded_tokens,
+        overshoot: overshoot || estimated_tokens > budget_tokens,
+    }
 }
 
 fn resolve_message_step_bounds(reference: &SessionRef, start: usize, end: Option<usize>) -> Result<(u64, Option<u64>)> {
@@ -182,6 +430,7 @@ fn read_source_summary_meta(
     Option<String>,
     Option<PathBuf>,
     String,
+    String,
     Option<chrono::DateTime<chrono::Utc>>,
 ) {
     let mut title =
@@ -194,23 +443,41 @@ fn read_source_summary_meta(
         created_at = meta.created_at;
     }
     let mut project_id = String::new();
+    let mut app_dir_label = String::new();
     let sum_db = app_data_dir.join("conversation_summaries.db");
     if sum_db.is_file() {
-        if let Ok(map) = super::super::read_summaries_map(&sum_db) {
-            if let Some(sum) = map.get(source_id) {
-                if title.is_none() {
-                    title = sum.title.clone().filter(|t| !t.trim().is_empty());
-                }
-                if cwd.is_none() {
-                    cwd.clone_from(&sum.cwd);
-                }
-                if let Some(pid) = &sum.project_id {
-                    project_id.clone_from(pid);
-                }
+        if let Ok(Some(sum)) = super::super::read_summary_one(&sum_db, source_id) {
+            if title.is_none() {
+                title = sum.title.filter(|t| !t.trim().is_empty());
+            }
+            if cwd.is_none() {
+                cwd = sum.cwd;
+            }
+            if let Some(pid) = sum.project_id {
+                project_id = pid;
             }
         }
+        if let Ok(ro) = sqlite::open_ro(&sum_db) {
+            let _ = ro.read_snapshot(|conn, _| {
+                if sqlite::Select::of(conn, "conversation_summaries").has("app_data_dir") {
+                    if let Ok(Some(val)) = conn
+                        .query_row(
+                            "SELECT app_data_dir FROM conversation_summaries WHERE conversation_id = ?1",
+                            [source_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                    {
+                        if !val.trim().is_empty() {
+                            app_dir_label = val;
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
     }
-    (title, cwd, project_id, created_at)
+    (title, cwd, project_id, app_dir_label, created_at)
 }
 
 fn walk_prune_brain_dir(
@@ -340,6 +607,14 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
     let target_root: Option<&Path> = if opts.dry_run {
         explicit_out
     } else if let Some(out) = explicit_out {
+        if matches!(claim, Claim::Replace) && live_ls_active() {
+            if let Some(configured) = super::super::active_cli_app_dir() {
+                ensure!(
+                    !super::super::same_app_dir(out, &configured),
+                    "refusing --force replacement in active Antigravity language server store; omit --force for a fresh UUID or pass an isolated --out <dir>"
+                );
+            }
+        }
         Some(out)
     } else {
         if matches!(claim, Claim::Replace) && live_ls_active() {
@@ -372,7 +647,8 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
         Some(StagedDir::beside(out, "antigravity-prune")?)
     };
 
-    let (src_title, src_cwd, project_id, src_created_at) = read_source_summary_meta(&loc.app_data_dir, &loc.id, &db);
+    let (src_title, src_cwd, project_id, src_app_dir_label, src_created_at) =
+        read_source_summary_meta(&loc.app_data_dir, &loc.id, &db);
     let final_title = opts.title.clone().or(src_title).unwrap_or_default();
 
     let rel_db = PathBuf::from("conversations").join(format!("{new_id}.db"));
@@ -407,6 +683,10 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
         before_bytes: 0,
         after_bytes: 0,
         tokens_freed: 0,
+        window_budget_tokens: opts.window,
+        window_estimated_tokens: None,
+        window_recorded_tokens: None,
+        window_overshoot: false,
         generations_kept: 0,
         generations_omitted: 0,
         executor_rows_kept: 0,
@@ -460,8 +740,16 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             )?;
         }
 
-        // Scan intact (`status != 5`) native steps once to plan windowing, checkpoint splicing, and
-        // tool-call/result pairing.
+        // Record all cleared (`status = 5`) step indices so sliding windows never cross cleared
+        // gaps and explicit `--keep` ranges never drop a checkpoint covering cleared steps.
+        let mut cleared_indices: Vec<u64> = {
+            let mut stmt = src.prepare("SELECT idx FROM steps WHERE status = 5 ORDER BY idx")?;
+            let rows = stmt.query_map([], |r| r.get::<_, u64>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        // Scan intact (`status != 5`) native steps once to plan windowing, post-prune token
+        // budgeting, checkpoint splicing, and tool-call/result pairing.
         let mut scan_stmt = src.prepare(
             "SELECT idx, step_type, status, step_format, metadata, COALESCE(length(render_info), 0), step_payload
              FROM steps WHERE status != 5 ORDER BY idx",
@@ -482,9 +770,11 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             let (idx, step_type, status, format, md_opt, render_len, body_opt) = row?;
             ensure!(format == 0, "unsupported Antigravity step_format {format} at step {idx}");
             let (Some(md), Some(body)) = (md_opt, body_opt) else {
+                cleared_indices.push(idx);
                 continue;
             };
             if proto::integer(&body, 4)? == 5 {
+                cleared_indices.push(idx);
                 continue;
             }
             let wire_bytes = md.len() as u64 + body.len() as u64 + render_len.max(0) as u64;
@@ -502,15 +792,25 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             } else {
                 None
             };
+            let recorded_prompt_tokens = if step_type == 15 {
+                proto::metadata_prompt_tokens(&md)?
+            } else {
+                None
+            };
+            let tokens =
+                proto::inspect_step_tokens(&md, &body, step_type, idx, opts.min_size, &report.new_id, opts.drop)?;
             intact.push(StepScan {
                 idx,
                 step_type,
                 status,
-                wire_bytes,
                 planner_calls,
                 tool_result_id,
+                recorded_prompt_tokens,
+                tokens,
             });
         }
+        cleared_indices.sort_unstable();
+        cleared_indices.dedup();
         ensure!(
             !intact.is_empty(),
             "no intact (non-cleared) native steps in {}",
@@ -532,6 +832,17 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
         }
         ensure!(!intact.is_empty(), "all native steps are unsettled");
 
+        // Earliest intact step in the contiguous non-cleared tail ending at `intact.last()`.
+        // Any stray intact step preceding a `status = 5` cleared gap lies below this floor.
+        let last_intact_idx = intact.last().unwrap().idx;
+        let contiguous_floor_pos = cleared_indices
+            .partition_point(|&c| c < last_intact_idx)
+            .checked_sub(1)
+            .map_or(0, |i| {
+                let last_cleared = cleared_indices[i];
+                intact.partition_point(|st| st.idx <= last_cleared)
+            });
+
         // Determine `[lo_pos, hi_pos)` inside `intact`.
         let (mut lo_pos, mut hi_pos) = if let Some((lo_step, hi_step_excl)) = step_bounds {
             let min_intact = intact.first().unwrap().idx;
@@ -548,57 +859,45 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             ensure!(s < e, "--keep selected zero intact native steps");
             (s, e)
         } else if let Some(budget_tokens) = opts.window {
-            let mut acc_tokens = 0u64;
-            let mut s = intact.len();
-            let mut overshoot = false;
-            for i in (0..intact.len()).rev() {
-                if intact[i].step_type == 23 {
-                    continue;
-                }
-                let est = est_tokens_bytes(intact[i].wire_bytes as usize, TokenKind::Text);
-                if acc_tokens.saturating_add(est) > budget_tokens {
-                    if acc_tokens == 0 {
-                        s = i;
-                        overshoot = true;
-                    }
-                    break;
-                }
-                acc_tokens += est;
-                s = i;
-            }
-            if s == intact.len() {
-                s = 0;
-            }
-            // Snap backward to a user/system turn so a windowed tail never opens mid-tool-call.
-            while s > 0 && !matches!(intact[s].step_type, 14 | 23) {
-                s -= 1;
-            }
-            if overshoot {
+            let sel = select_window_start(&intact, contiguous_floor_pos, opts, budget_tokens);
+            report.window_estimated_tokens = Some(sel.estimated_tokens);
+            report.window_recorded_tokens = sel.recorded_tokens;
+            report.window_overshoot = sel.overshoot;
+            if sel.overshoot {
                 report.warnings.push(format!(
-                    "newest turn alone exceeds --window {budget_tokens}; kept newest turn"
+                    "--window {budget_tokens}: newest coherent tail (~{} est. tokens) exceeds budget; kept newest coherent tail",
+                    sel.estimated_tokens
                 ));
             }
-            (s, intact.len())
+            (sel.lo_pos, intact.len())
         } else {
-            // Default without --keep/--window: if step 0 was cleared, start at the first intact
-            // checkpoint (if any) so we don't open on an orphaned pre-checkpoint fragment.
-            let s = if intact[0].idx > 0 {
-                intact.iter().position(|st| st.step_type == 23).unwrap_or(0)
-            } else {
-                0
-            };
+            // Default without --keep/--window: stay within the active post-compaction epoch
+            // starting at the LAST intact checkpoint in the contiguous tail (never uncompacting
+            // dead earlier compaction epochs into an oversized prompt).
+            let s = (contiguous_floor_pos..intact.len())
+                .rev()
+                .find(|&i| intact[i].step_type == 23)
+                .unwrap_or(contiguous_floor_pos);
             (s, intact.len())
         };
 
         // Ensure the selected window never opens on an orphaned tool result (`step_type = 132` etc.)
         // or assistant reply without its prompt/checkpoint anchor.
+        let snap_floor = if step_bounds.is_some() {
+            0
+        } else {
+            contiguous_floor_pos
+        };
         if opts.replace_summary.is_some() {
             while lo_pos < hi_pos && intact[lo_pos].step_type == 23 {
                 lo_pos += 1;
             }
         }
-        if lo_pos < hi_pos && !matches!(intact[lo_pos].step_type, 14 | 23 | 101) {
-            if let Some(back) = (0..lo_pos)
+        if lo_pos < hi_pos
+            && !matches!(intact[lo_pos].step_type, 14 | 23 | 101)
+            && !(opts.replace_summary.is_some() && intact[lo_pos].step_type == 15)
+        {
+            if let Some(back) = (snap_floor..lo_pos)
                 .rev()
                 .find(|&i| matches!(intact[i].step_type, 14 | 23 | 101))
             {
@@ -611,14 +910,15 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
 
         // Ensure every `PLANNER_RESPONSE` tool_call inside `[lo_pos..hi_pos)` has its closing result:
         // pull in immediate closing tool results past `hi_pos` when available, else trim an
-        // unfinished trailing planner batch at EOF.
-        let mut open_calls: BTreeSet<String> = BTreeSet::new();
+        // unfinished trailing planner batch at EOF (without blaming unrelated earlier calls).
+        let mut open_calls: BTreeMap<String, usize> = BTreeMap::new();
         let mut last_planner_pos: Option<usize> = None;
         for (offset, st) in intact[lo_pos..hi_pos].iter().enumerate() {
+            let abs = lo_pos + offset;
             if st.step_type == 15 && !st.planner_calls.is_empty() {
-                last_planner_pos = Some(lo_pos + offset);
+                last_planner_pos = Some(abs);
                 for cid in &st.planner_calls {
-                    open_calls.insert(cid.clone());
+                    open_calls.insert(cid.clone(), abs);
                 }
             }
             if let Some(done_id) = &st.tool_result_id {
@@ -635,24 +935,34 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             }
             hi_pos += 1;
         }
-        if !open_calls.is_empty() {
-            if let Some(p_pos) = last_planner_pos.filter(|&p| p > lo_pos) {
+        if let Some(p_pos) = last_planner_pos.filter(|&p| p > lo_pos) {
+            let trailing_open = open_calls.values().filter(|&&owner| owner == p_pos).count();
+            if trailing_open > 0 {
                 report.warnings.push(format!(
-                    "trimmed trailing incomplete tool-call batch at native step {} ({} unsettled call(s))",
+                    "trimmed trailing incomplete tool-call batch at native step {} ({trailing_open} unsettled call(s))",
                     intact[p_pos].idx,
-                    open_calls.len()
                 ));
                 hi_pos = p_pos;
             }
         }
 
-        // Build final kept native step list, omitting intermediate `step_type = 23` compaction walls!
-        // Only retain a source `step_type = 23` if `replace_summary` is `None` AND it sits at the
-        // very start of `[lo_pos..hi_pos)`.
+        // Build final kept native step list, omitting intermediate `step_type = 23` compaction walls
+        // ONLY when the preceding steps are intact (never dropping a checkpoint that summarizes a
+        // `status = 5` cleared gap unless `--replace-summary` supplies a new anchor).
         let mut kept_positions: Vec<usize> = Vec::with_capacity(hi_pos - lo_pos);
         for (pos, st) in intact.iter().enumerate().take(hi_pos).skip(lo_pos) {
             if st.step_type == 23 {
                 if opts.replace_summary.is_none() && kept_positions.is_empty() {
+                    kept_positions.push(pos);
+                } else if opts.replace_summary.is_none()
+                    && kept_positions
+                        .last()
+                        .is_some_and(|&prev| has_cleared_in_open(&cleared_indices, intact[prev].idx, st.idx))
+                {
+                    report.warnings.push(format!(
+                        "retained intermediate checkpoint at native step {} because earlier steps before it were cleared by Antigravity",
+                        st.idx
+                    ));
                     kept_positions.push(pos);
                 } else {
                     report.checkpoints_dropped += 1;
@@ -667,21 +977,25 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
         );
         report.dropped_steps = intact.len().saturating_sub(kept_positions.len());
 
-        // Identify the `keep_last` user-turn cutoff (`step_type = 14`): steps at or after the Nth
-        // newest `USER_INPUT` keep all tool payloads and thinking verbatim.
-        let user_positions_in_kept: Vec<usize> = kept_positions
-            .iter()
-            .enumerate()
-            .filter(|(_, &pos)| intact[pos].step_type == 14)
-            .map(|(k_idx, _)| k_idx)
-            .collect();
-        let verbatim_from_kept_idx = if opts.keep_last == 0 {
-            kept_positions.len()
-        } else if user_positions_in_kept.len() <= opts.keep_last {
-            0
-        } else {
-            user_positions_in_kept[user_positions_in_kept.len() - opts.keep_last]
+        // Identify the `keep_last` round cutoffs: payload snipping and thinking stripping each
+        // spare their own configured number of newest conversational / tool-call rounds.
+        let round_positions_in_kept = round_start_positions(
+            kept_positions
+                .iter()
+                .enumerate()
+                .map(|(k_idx, &pos)| (k_idx, &intact[pos])),
+        );
+        let kept_cutoff = |keep_last: usize| -> usize {
+            if keep_last == 0 {
+                kept_positions.len()
+            } else if round_positions_in_kept.len() <= keep_last {
+                0
+            } else {
+                round_positions_in_kept[round_positions_in_kept.len() - keep_last]
+            }
         };
+        let payload_verbatim_from = kept_cutoff(opts.payload_keep_last());
+        let thinking_verbatim_from = kept_cutoff(opts.thinking_keep_last());
 
         let sludge_threshold = opts.min_size.max(DEFAULT_SLUDGE_MIN_BYTES);
         let mut expected: Vec<ExpectedStep> = Vec::with_capacity(kept_positions.len() + 1);
@@ -774,31 +1088,29 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
                 Value::Integer(n) => n,
                 _ => 0,
             };
-            let in_prunable_prefix = k_idx < verbatim_from_kept_idx;
+            let in_payload_prefix = k_idx < payload_verbatim_from;
+            let in_thinking_prefix = k_idx < thinking_verbatim_from;
 
             if step_type == 23 {
                 let (rewritten, cp_saved, cp_stripped) =
-                    proto::prune_existing_checkpoint_body(&payload, None, sludge_threshold)?;
+                    proto::prune_existing_checkpoint_body(&payload, None, sludge_threshold, Some(new))?;
                 payload = rewritten;
                 report.checkpoint_bytes_saved += cp_saved;
                 report.checkpoint_sections_stripped += cp_stripped;
-            } else if step_type == 132 && in_prunable_prefix {
-                let (rewritten, snipped_opt, extra_saved, clear_render) = proto::snip_generic_step(
-                    &metadata,
-                    &payload,
-                    old,
-                    opts.min_size,
-                    &report.new_id,
-                    opts.drop,
-                )?;
+            } else if step_type == 132 && in_payload_prefix {
+                let outcome =
+                    proto::snip_generic_step(&metadata, &payload, old, opts.min_size, &report.new_id, opts.drop)?;
+                let clear_render_col = outcome.clear_render
+                    || (outcome.has_nonempty_output
+                        && matches!(&render_col, Value::Blob(b) if b.len() > opts.min_size));
                 let render_col_len = match &render_col {
-                    Value::Blob(b) if clear_render => b.len() as u64,
+                    Value::Blob(b) if clear_render_col => b.len() as u64,
                     _ => 0,
                 };
-                if clear_render {
+                if clear_render_col {
                     render_col = Value::Null;
                 }
-                if let Some(snipped) = snipped_opt {
+                if let Some(snipped) = outcome.snipped {
                     report.pruned_count += 1;
                     report.payload_bytes_saved += snipped.bytes_saved + render_col_len;
                     if !opts.drop {
@@ -809,11 +1121,11 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
                             &snipped.original,
                         ));
                     }
-                } else if extra_saved > 0 || render_col_len > 0 {
-                    report.payload_bytes_saved += extra_saved + render_col_len;
+                } else if outcome.extra_saved > 0 || render_col_len > 0 {
+                    report.payload_bytes_saved += outcome.extra_saved + render_col_len;
                 }
-                payload = rewritten;
-            } else if step_type == 15 && in_prunable_prefix && opts.thinking {
+                payload = outcome.body;
+            } else if step_type == 15 && in_thinking_prefix && opts.thinking {
                 let (rewritten, saved) = proto::drop_planner_thinking(&payload)?;
                 if saved > 0 {
                     report.thinking_steps_stripped += 1;
@@ -961,6 +1273,11 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             }
         }
 
+        let app_dir_for_out = if !src_app_dir_label.is_empty() {
+            src_app_dir_label.as_str()
+        } else {
+            app_data_dir_label(out)
+        };
         let spec = SummarySpec {
             new_id: &report.new_id,
             trajectory_id: &report.trajectory_id,
@@ -969,6 +1286,7 @@ pub fn prune(reference: &SessionRef, opts: &ColdPruneOptions) -> Result<ColdPrun
             last_user_input_step_index: report.last_user_input_step_index,
             cwd: src_cwd.as_deref(),
             project_id: &project_id,
+            app_data_dir: app_dir_for_out,
             modified: last_step_ts.or(src_created_at),
             last_user_time: last_user_ts.or(last_step_ts).or(src_created_at),
             replace: matches!(claim, Claim::Replace),

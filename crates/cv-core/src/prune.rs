@@ -60,7 +60,10 @@ pub struct PruneOptions {
     /// Snip a tool payload only if it is larger than this many bytes.
     pub min_size: usize,
     /// Keep the last N conversational turns' payloads verbatim (recent context stays sharp).
-    pub keep_last: usize,
+    /// `None` is the mode's own default: [`KEEP_LAST`] turns for a whole-session prune, and every
+    /// kept turn under `window` / `keep_range`: a slide drops the turns before the tail and leaves
+    /// the tail as it was. `Some(n)` snips payloads older than `n` turns in either mode.
+    pub keep_last: Option<usize>,
     /// Hard-drop payloads (no sidecar, irreversible) instead of stashing them for retrieval.
     pub drop: bool,
     /// Also omit old assistant **thinking** blocks (extended reasoning): on resume you rarely need
@@ -89,12 +92,14 @@ pub struct PruneOptions {
     /// fixed overhead instead of anchoring on recorded prompt usage (for transcripts folded or
     /// spliced externally without a `compact_boundary`). Implies `revive`.
     pub revive_estimate: bool,
-    /// Sliding window: keep only the NEWEST conversational turns whose content sums to **≤ this many
-    /// tokens**, dropping older turns entirely (lossy — but the source session is never touched, so it
-    /// stays the full backup). The kept tail is re-rooted into a standalone resumable session. If even
-    /// the single newest turn exceeds the budget, that one turn is kept anyway and a warning is
-    /// reported (see [`PruneResult::warnings`]) — resume may still hit the context wall. Snapping the
-    /// tail back to its opening user prompt can also add back a fraction of one turn.
+    /// Sliding window: keep only the NEWEST conversational turns whose estimated post-prune content
+    /// sums to **≤ this many tokens**, dropping older turns entirely (lossy — but the source session
+    /// is never touched, so it stays the full backup). Recorded prompt-usage deltas are the baseline;
+    /// planned mutations adjust them by the same conservative credit revive uses. The kept tail is
+    /// re-rooted into a standalone resumable session. If even the single newest turn exceeds the
+    /// budget, that one turn is kept anyway and a warning is reported (see
+    /// [`PruneResult::warnings`]) — resume may still hit the context wall. Snapping the tail back to
+    /// its opening user prompt can also add back a fraction of one turn.
     pub window: Option<u64>,
     /// Explicit message subrange `[start, end)` (turn indices) to keep, dropping everything outside
     /// it. `end = None` ⇒ through the last turn. Like `window` but selected by index, not budget.
@@ -127,11 +132,34 @@ pub struct PruneOptions {
     pub force: bool,
 }
 
+/// Turns whose payloads a whole-session prune leaves verbatim when the caller names no count.
+pub const KEEP_LAST: usize = 25;
+
+impl PruneOptions {
+    /// Whether this prune keeps a tail of the session (`window` or `keep_range`) and drops the rest.
+    fn slides(&self) -> bool {
+        self.window.is_some() || self.keep_range.is_some()
+    }
+
+    /// How many of the newest turns keep their tool payloads and tool inputs verbatim. A slide with
+    /// no explicit count keeps them all.
+    pub fn payload_keep_last(&self) -> usize {
+        self.keep_last
+            .unwrap_or(if self.slides() { usize::MAX } else { KEEP_LAST })
+    }
+
+    /// How many of the newest turns keep their reasoning under `thinking`. That flag asks for old
+    /// reasoning to go, so a slide with no explicit count still spares only [`KEEP_LAST`] turns.
+    fn thinking_keep_last(&self) -> usize {
+        self.keep_last.unwrap_or(KEEP_LAST)
+    }
+}
+
 impl Default for PruneOptions {
     fn default() -> Self {
         PruneOptions {
             min_size: 2048,
-            keep_last: 25,
+            keep_last: None,
             drop: false,
             thinking: false,
             new_id: None,
@@ -351,7 +379,7 @@ pub fn prune_ir(mut session: crate::ir::Session, opts: &PruneOptions, new_id: &s
             ))
         })
         .collect::<Result<_>>()?;
-    let keep_from = session.messages.len().saturating_sub(opts.keep_last);
+    let keep_from = session.messages.len().saturating_sub(opts.payload_keep_last());
     let (mut stashed, mut pruned_count, mut bytes_saved, mut tokens_saved) = (Vec::new(), 0, 0u64, 0u64);
     for message in &mut session.messages[..keep_from] {
         for block in &mut message.content {
@@ -455,8 +483,10 @@ pub fn sidecar_line(id: &str, name: &str, input: &Value, content: &str) -> Strin
 #[derive(Debug, Clone, Default)]
 struct Decision {
     facts: Facts,
-    /// The record's estimated prompt contribution (only under `--window`/`--revive`); after a
-    /// snip, the estimate of what is left.
+    /// The record's estimated prompt contribution before prune planning. Recorded-usage deltas
+    /// are credited with changes from this baseline to `est`.
+    unpruned: Est,
+    /// The record's estimated prompt contribution after prune planning.
     est: Est,
     /// A tool payload (`toolUseResult` or a `tool_result` body) larger than `--min-size`.
     payload: bool,
@@ -520,16 +550,46 @@ const SINGLETON_RECORDS: &[&str] = &[
     "continued-in",
 ];
 
-/// Size a `--window` tail using recorded Claude prompt-usage deltas. Returns
-/// `(turn to keep from, inferred tail size, overshoot)`, or `None` if usage is absent (then the
-/// caller uses byte estimates). If the newest turn alone exceeds the budget, keep it and warn.
+/// A signed change to recorded prompt usage from one record's before/after estimates. Removals use
+/// the calibrated partial credit; additions carry the same margin as the anchored revive estimate.
+fn estimated_usage_delta(before: Est, after: Est, scale: f64, signature_credit: f64) -> f64 {
+    let mut delta = 0.0;
+    let images = (after.images as f64 - before.images as f64) * IMAGE_TOKENS as f64;
+    let signature = after.signature as f64 - before.signature as f64;
+    for (change, credit) in [
+        (after.tokens as f64 - before.tokens as f64, 1.0),
+        (signature, signature_credit),
+        (images, 0.5),
+    ] {
+        delta += if change < 0.0 {
+            change * credit * REVIVE_REMOVAL_CREDIT / scale
+        } else {
+            change * (1.0 + REVIVE_ADDED_MARGIN)
+        };
+    }
+    delta
+}
+
+#[derive(Debug)]
+struct UsageWindow {
+    start: usize,
+    recorded: u64,
+    estimated: u64,
+    overshoot: bool,
+    recorded_from: Vec<u64>,
+    estimated_from: Vec<u64>,
+}
+
+/// Size a `--window` tail using recorded Claude prompt-usage deltas, adjusted by the actual prune
+/// plans. Returns the cutoff, its recorded pre-prune size, its estimated post-prune size and whether
+/// the budget was overshot. `None` if usage is absent (then the caller uses byte estimates).
 ///
 /// Within one compaction segment, subtract the preceding prompt count from the end count to
 /// estimate the tail contribution. This assumes comparable, growing prompts with a shared prefix;
 /// it does not measure the standalone request after rewriting or guarantee its size on resume.
 /// Older compaction segments cannot be treated as a clean shared prefix. Sidechain usage belongs
 /// to a different prompt and is excluded from this main-thread calculation.
-fn usage_window_cutoff(parsed: &[Option<Decision>], budget: u64) -> Option<(usize, u64, bool)> {
+fn usage_window_cutoff(parsed: &[Option<Decision>], budget: u64) -> Option<UsageWindow> {
     // Per main-thread turn that carries a usage record: (turn index, cumulative usage, starts a new
     // compaction segment). Cumulative usage is monotonic WITHIN a segment but resets across a
     // compaction boundary, so we can't subtract across the whole session — we work in per-turn deltas.
@@ -554,59 +614,135 @@ fn usage_window_cutoff(parsed: &[Option<Decision>], budget: u64) -> Option<(usiz
     if recs.is_empty() {
         return None;
     }
+    let total_turns = ti;
     // Real token cost contributed by each recorded turn: within a segment it's the usage delta from
     // the previous record; at a segment start it's the whole post-compaction context (summary + that
     // turn) — real content that a resumed tail must re-send.
-    let mut costs: Vec<(usize, u64)> = Vec::with_capacity(recs.len());
+    let mut raw_by_turn = vec![0u64; total_turns];
     let mut prev = 0u64;
     for (t, u, seg_start) in &recs {
-        let cost = if *seg_start { *u } else { u.saturating_sub(prev) };
-        costs.push((*t, cost));
+        raw_by_turn[*t] = if *seg_start { *u } else { u.saturating_sub(prev) };
         prev = *u;
     }
-    // Accumulate real cost from the newest turn backward, stopping BEFORE the budget would be
-    // exceeded (the ≤-budget contract) — this spans compaction boundaries correctly (each segment's
-    // content counted once, via its deltas). If even the newest turn alone busts the budget, keep it
-    // and flag the overshoot.
-    let mut acc = 0u64;
-    let mut start = recs.last().unwrap().0 + 1;
-    let mut overshoot = false;
-    let mut fits_whole = true;
-    for (t, c) in costs.iter().rev() {
-        if acc.saturating_add(*c) > budget {
-            if acc == 0 {
-                acc = *c;
-                start = *t;
-                overshoot = true;
+
+    let model = parsed
+        .iter()
+        .rev()
+        .flatten()
+        .filter(|v| !v.sidechain())
+        .find_map(|v| v.facts.model.as_deref().filter(|m| *m != "<synthetic>"))
+        .unwrap_or("");
+    let scale = crate::ir::tokenizer_scale(model);
+    let signature_credit = if SIGNATURES_COUNTED.contains(&model) {
+        SIGNATURE_CREDIT
+    } else {
+        0.0
+    };
+    let last_usage = parsed.iter().rposition(|v| {
+        v.as_ref()
+            .is_some_and(|v| !v.sidechain() && v.is_main_turn() && v.recorded() > 0)
+    });
+    // The last recorded prompt predates its own assistant response. Keep the old behavior for that
+    // trailing response and anything after it: no removal credit where no recorded delta covered the
+    // original content in the first place.
+    let trailing_start = last_usage.map(|last| {
+        parsed[last]
+            .as_ref()
+            .and_then(|v| v.facts.message_id.as_deref())
+            .and_then(|id| {
+                parsed.iter().position(|v| {
+                    v.as_ref().is_some_and(|v| {
+                        !v.sidechain() && v.facts.ty == "assistant" && v.facts.message_id.as_deref() == Some(id)
+                    })
+                })
+            })
+            .unwrap_or(last)
+    });
+    let mut changes = vec![0.0; total_turns];
+    let mut remaining = vec![0u64; total_turns];
+    let mut turn = 0usize;
+    for (idx, v) in parsed.iter().enumerate() {
+        let Some(v) = v.as_ref().filter(|v| !v.sidechain()) else {
+            continue;
+        };
+        let at = turn.min(total_turns.saturating_sub(1));
+        if total_turns > 0 {
+            remaining[at] = remaining[at].saturating_add(v.est.total());
+            if trailing_start.is_none_or(|start| idx < start) {
+                changes[at] += estimated_usage_delta(v.unpruned, v.est, scale, signature_credit);
             }
-            fits_whole = false;
-            break;
         }
-        acc += c;
-        start = *t;
+        if v.is_main_turn() {
+            turn += 1;
+        }
     }
-    if fits_whole {
-        start = 0; // the whole session fits — keep everything, incl. turns before the first record
+    // Price complete suffixes, not independent turns: a response's pruning changes the NEXT
+    // recorded prompt delta. Summing the whole tail makes that offset cancel, while the remaining
+    // content floor keeps a changed tail from reading below its calibrated visible size.
+    let is_user: Vec<bool> = parsed.iter().flatten().filter_map(Decision::turn_kind).collect();
+    let has_user = is_user.iter().any(|v| *v);
+    let mut recorded_from = vec![0u64; total_turns + 1];
+    let mut estimated_from = vec![0u64; total_turns + 1];
+    let mut changes_from = vec![0.0; total_turns + 1];
+    let mut remaining_from = vec![0u64; total_turns + 1];
+    for t in (0..total_turns).rev() {
+        recorded_from[t] = recorded_from[t + 1].saturating_add(raw_by_turn[t]);
+        changes_from[t] += changes_from[t + 1] + changes[t];
+        remaining_from[t] = remaining_from[t + 1].saturating_add(remaining[t]);
+        let adjusted = recorded_from[t] as f64 + changes_from[t];
+        estimated_from[t] = (if changes_from[t] < 0.0 {
+            adjusted.max(remaining_from[t] as f64)
+        } else {
+            adjusted
+        })
+        .max(0.0)
+        .ceil() as u64;
     }
-    Some((start, acc, overshoot))
+
+    // Only user openings are coherent when the session has users. Evaluate every such suffix rather
+    // than stopping at an assistant-only intermediate: its raw delta can name a just-pruned payload
+    // in the user turn that snapping will include. With no users, retain the old per-record behavior.
+    let mut newest = None;
+    let mut best = None;
+    for t in (0..total_turns).rev() {
+        if has_user && !is_user.get(t).copied().unwrap_or(false) {
+            continue;
+        }
+        newest.get_or_insert(t);
+        if estimated_from[t] <= budget {
+            best = Some(t);
+        }
+    }
+    let (start, overshoot) = match best {
+        Some(start) => (start, false),
+        None => (newest.unwrap_or(0), true),
+    };
+    Some(UsageWindow {
+        start,
+        recorded: recorded_from[start],
+        estimated: estimated_from[start],
+        overshoot,
+        recorded_from,
+        estimated_from,
+    })
 }
 
-/// Resolve which conversational turns (`[start, end)`) a `--window`/`--range` prune keeps, plus the
-/// real token size of the kept tail when known (from `usage`) and whether the ≤-budget contract had
-/// to be overshot (a single turn bigger than the budget). `--range` is explicit; `--window` sizes by
-/// Claude's recorded usage (falling back to a byte estimate only when usage is absent), snapped back
-/// to a user turn so the tail opens on a prompt. Neither set ⇒ the whole session.
+/// Resolve which conversational turns (`[start, end)`) a `--window`/`--range` prune keeps. The two
+/// token figures are the recorded pre-prune tail and the estimated post-prune tail. `--range` is
+/// explicit; `--window` uses recorded usage adjusted by the prune plans (falling back to byte
+/// estimates only when usage is absent), snapped back to a user turn so the tail opens on a prompt.
+/// Neither set ⇒ the whole session.
 fn select_kept_turns(
     parsed: &[Option<Decision>],
     opts: &PruneOptions,
     total_turns: usize,
-) -> (usize, usize, Option<u64>, bool) {
+) -> (usize, usize, Option<u64>, bool, Option<u64>) {
     if let Some((s, e)) = opts.keep_range {
         let end = e.unwrap_or(total_turns).min(total_turns);
-        return (s.min(end), end, None, false);
+        return (s.min(end), end, None, false, None);
     }
     let Some(budget) = opts.window else {
-        return (0, total_turns, None, false);
+        return (0, total_turns, None, false, None);
     };
 
     let is_user: Vec<bool> = parsed.iter().flatten().filter_map(Decision::turn_kind).collect();
@@ -618,9 +754,20 @@ fn select_kept_turns(
         start
     };
 
-    // PRINCIPLED path: size by Claude's own recorded token counts.
-    if let Some((start, real, overshoot)) = usage_window_cutoff(parsed, budget) {
-        return (snap(start), total_turns, Some(real), overshoot);
+    // Recorded prompt deltas remain the baseline; only the content this prune actually changes is
+    // credited. Snapping to a coherent opening can enlarge the selection, so recompute both totals.
+    if let Some(mut selected) = usage_window_cutoff(parsed, budget) {
+        selected.start = snap(selected.start);
+        selected.recorded = selected.recorded_from[selected.start];
+        selected.estimated = selected.estimated_from[selected.start];
+        selected.overshoot |= selected.estimated > budget;
+        return (
+            selected.start,
+            total_turns,
+            Some(selected.recorded),
+            selected.overshoot,
+            Some(selected.estimated),
+        );
     }
 
     // Fallback (no usage records): byte estimate of message.content, newest-backward, keeping the
@@ -663,7 +810,7 @@ fn select_kept_turns(
     // Reopening on the preceding user prompt can enlarge a byte-sized selection; report that
     // unavoidable coherent-tail overshoot rather than silently promising the original budget.
     let retained = per_turn[start..].iter().copied().fold(0u64, u64::saturating_add);
-    (start, total_turns, None, overshoot || retained > budget)
+    (start, total_turns, None, overshoot || retained > budget, Some(retained))
 }
 
 /// Prune `src_path`, a `harness` transcript whose adapter declares derived copies
@@ -827,11 +974,87 @@ fn prune_session_after_stage(
     // "old" (eligible to snip) iff its turn index is before the keep-last window. Sidechain lines
     // are positioned by the surrounding main-thread turn but never counted.
     let total_turns = parsed.iter().flatten().filter(|v| v.is_main_turn()).count();
-    let keep_from = total_turns.saturating_sub(opts.keep_last);
+    let keep_from = total_turns.saturating_sub(opts.payload_keep_last());
+    let think_from = total_turns.saturating_sub(opts.thinking_keep_last());
+
+    // Plan every eligible mutation before choosing the window. The plans hold source ranges and
+    // replacements, not the original large payloads, so the selection can account for what will
+    // actually remain and the publication pass can consume exactly the plans it priced.
+    let mut prune_plans = Vec::with_capacity(parsed.len());
+    let mut planning_turn = 0usize;
+    for (idx, decision) in parsed.iter_mut().enumerate() {
+        let Some(facts) = decision else {
+            prune_plans.push(None);
+            continue;
+        };
+        let (user, assistant) = (facts.facts.ty == "user", facts.facts.ty == "assistant");
+        let is_turn_line = user || assistant;
+        let is_turn = facts.is_main_turn();
+        let this_turn = planning_turn;
+        if is_turn {
+            planning_turn += 1;
+        }
+        let is_old = is_turn_line && this_turn < keep_from;
+        let old_thinking = is_turn_line && this_turn < think_from && assistant && opts.thinking;
+        let record_dropped = facts.drop_record.is_some();
+        if record_dropped {
+            facts.est = Est::default();
+            prune_plans.push(None);
+            continue;
+        }
+        let drops_here = !drop_tools.is_empty()
+            && facts
+                .facts
+                .blocks
+                .iter()
+                .any(|b| b.id.iter().chain(&b.tool_use_id).any(|id| drop_tools.contains(id)));
+        let results = match &opts.plan {
+            Some(_) => user && facts.planned,
+            None => is_old && user && facts.payload,
+        };
+        let planned_text = facts.planned_text;
+        let may_prune = is_turn_line
+            && (opts.declassify
+                || results
+                || (is_old
+                    && assistant
+                    && opts.plan.is_none()
+                    && facts
+                        .facts
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b.name.as_deref(), Some("Edit" | "Write"))))
+                || drops_here
+                || planned_text
+                || (old_thinking && facts.thinking));
+        let plan = if may_prune {
+            source_turn_prune(
+                &source,
+                lines[idx],
+                opts,
+                &new_id,
+                idx,
+                &tool_names,
+                if opts.plan.is_some() { results } else { is_old && user },
+                is_old && assistant && opts.plan.is_none(),
+                old_thinking,
+                &drop_tools,
+            )?
+        } else if planned_text && facts.facts.ty == "attachment" {
+            source_attachment_prune(&source, lines[idx], opts, &new_id)?
+        } else {
+            None
+        };
+        if let Some(plan) = &plan {
+            facts.est = plan.estimate;
+        }
+        prune_plans.push(plan);
+    }
 
     // `--window`/`--range`: select which conversational turns survive; the rest are dropped and the
     // first survivor is re-rooted after the loop. Defaults to the whole session (no-op).
-    let (keep_start, keep_end, window_real, overshoot) = select_kept_turns(&parsed, opts, total_turns);
+    let (keep_start, keep_end, window_real, overshoot, window_estimated) =
+        select_kept_turns(&parsed, opts, total_turns);
     let windowing = keep_start > 0 || keep_end < total_turns;
     // Session-level singleton records the kept tail must not lose (see [`SINGLETON_RECORDS`]): the
     // line index of the LAST occurrence of each type, kept wherever the window falls.
@@ -860,7 +1083,7 @@ fn prune_session_after_stage(
     // Revive weighs each record's estimate before and after pruning against recorded usage. Records
     // map one-to-one onto output records unless turns are dropped.
     let before: Option<Vec<Option<Est>>> =
-        (opts.revive && !windowing).then(|| parsed.iter().map(|f| f.as_ref().map(|f| f.est)).collect());
+        (opts.revive && !windowing).then(|| parsed.iter().map(|f| f.as_ref().map(|f| f.unpruned)).collect());
     let mut output = std::io::BufWriter::with_capacity(64 * 1024, ByteStage::new());
     let mut output_facts = Vec::new();
     let mut output_pruned = Vec::new();
@@ -950,8 +1173,7 @@ fn prune_session_after_stage(
             continue;
         };
         let mut facts = facts;
-        let (user, assistant) = (facts.facts.ty == "user", facts.facts.ty == "assistant");
-        let is_turn_line = user || assistant;
+        let assistant = facts.facts.ty == "assistant";
         let is_turn = facts.is_main_turn();
         let this_turn = turn;
         if is_turn {
@@ -981,7 +1203,6 @@ fn prune_session_after_stage(
         let saving_before = active_saving;
         let pruned_before = pruned_count;
         let dropped_before = dropped_records.len();
-        let is_old = is_turn_line && this_turn < keep_from;
 
         // `--window`/`--range`: drop turns outside the kept range. Non-turn records (system lines,
         // attachments, file-history snapshots, sidechain lines, synthetic notices) travel with the
@@ -1002,7 +1223,7 @@ fn prune_session_after_stage(
             };
             if drop_line {
                 if !facts.sidechain() {
-                    active_saving += i128::from(facts.est.total());
+                    active_saving += i128::from(facts.unpruned.total());
                     if first_mutation_prefix.is_none() {
                         first_mutation_prefix = Some(active_prompt.unwrap_or(0));
                     }
@@ -1016,7 +1237,6 @@ fn prune_session_after_stage(
 
         let needs_root = (subagent || (windowing && keep_start > 0)) && !rooted && facts.is_main_turn();
         rooted |= needs_root;
-        let record_dropped = facts.drop_record.is_some();
         if let (Some(report), Some((name, by))) = (plan_report.as_mut(), facts.drop_record.take()) {
             // Stashed whole by uuid and staged as is; the removal pass takes it out and relinks.
             let uuid = facts.facts.uuid.clone().unwrap_or_default();
@@ -1044,60 +1264,14 @@ fn prune_session_after_stage(
             }
             report.bytes_saved += range.len + 1;
             if !facts.sidechain() {
-                active_saving += i128::from(facts.est.total());
+                active_saving += i128::from(facts.unpruned.total());
             }
             facts.est = Est::default();
         }
-        // A call or result the plan drops is in this record (its own drop took the record whole).
-        let drops_here = !record_dropped
-            && !drop_tools.is_empty()
-            && facts
-                .facts
-                .blocks
-                .iter()
-                .any(|b| b.id.iter().chain(&b.tool_use_id).any(|id| drop_tools.contains(id)));
-        // Under `--plan`, the plan alone picks results: every user line's, whatever its age.
-        let results = match &opts.plan {
-            Some(_) => user && facts.planned,
-            None => is_old && user && facts.payload,
-        };
         if let Some(report) = plan_report.as_mut() {
             report.keep += facts.plan_keep;
         }
-        let planned_text = !record_dropped && facts.planned_text;
-        let may_prune = is_turn_line
-            && !record_dropped
-            && (opts.declassify
-                || results
-                || (is_old
-                    && assistant
-                    && opts.plan.is_none()
-                    && facts
-                        .facts
-                        .blocks
-                        .iter()
-                        .any(|b| matches!(b.name.as_deref(), Some("Edit" | "Write"))))
-                || drops_here
-                || planned_text
-                || (is_old && assistant && opts.thinking && facts.thinking));
-        let plan = if may_prune {
-            source_turn_prune(
-                &source,
-                *range,
-                opts,
-                &new_id,
-                idx,
-                &tool_names,
-                if opts.plan.is_some() { results } else { is_old && user },
-                is_old && assistant && opts.plan.is_none(),
-                is_old && assistant && opts.thinking,
-                &drop_tools,
-            )?
-        } else if planned_text && facts.facts.ty == "attachment" {
-            source_attachment_prune(&source, *range, opts, &new_id)?
-        } else {
-            None
-        };
+        let plan = prune_plans[idx].take();
         let mut selection = crate::derive::Select {
             range: *range,
             newline: true,
@@ -1117,7 +1291,7 @@ fn prune_session_after_stage(
             pruned_count += plan.payloads.len();
             est_tokens_saved += plan.saved;
             if !facts.sidechain() {
-                active_saving += i128::from(facts.est.total()) - i128::from(plan.estimate.total());
+                active_saving += i128::from(facts.unpruned.total()) - i128::from(plan.estimate.total());
             }
             image_blocks += plan.images;
             emptied_by_thinking = plan.emptied_by_thinking;
@@ -1144,9 +1318,6 @@ fn prune_session_after_stage(
                     write_source_payload(payload, &mut sidecar_stage)?;
                     sidecar_count += 1;
                 }
-            }
-            if opts.revive {
-                facts.est = plan.estimate;
             }
         }
         let mut scan = MarkerWriter::new(&mut output);
@@ -1211,7 +1382,7 @@ fn prune_session_after_stage(
             &output_pruned,
             before.as_deref(),
             windowing,
-            window_real,
+            window_estimated,
             opts.revive_estimate,
         )?
     } else {
@@ -1507,6 +1678,7 @@ fn decide(
     }
     Ok(Decision {
         facts,
+        unpruned: est,
         est,
         payload,
         thinking,
@@ -2705,7 +2877,7 @@ fn revive_staged(
     pruned: &[bool],
     before: Option<&[Option<Est>]>,
     windowed: bool,
-    real_override: Option<u64>,
+    estimated_override: Option<u64>,
     revive_estimate: bool,
 ) -> Result<ReviveOutcome> {
     let window = if windowed {
@@ -2722,14 +2894,19 @@ fn revive_staged(
                 .unwrap_or_else(|| honest_window_tokens(parsed, pruned, window, false)),
             None,
         )
+    } else if let Some(estimated) = estimated_override.filter(|_| windowed) {
+        // Window selection already combined recorded deltas with every planned mutation. Do not
+        // re-estimate the same output by a second path and then floor one guess with the other.
+        (estimated, None)
     } else {
         match before
             .filter(|before| before.len() == parsed.len())
             .and_then(|before| anchored_window_tokens(parsed, before, window))
         {
-            Some((est, overhead)) => (est.max(real_override.unwrap_or(0)), overhead),
+            Some((est, overhead)) => (est.max(estimated_override.unwrap_or(0)), overhead),
             None => (
-                honest_window_tokens(parsed, pruned, window, window == 0 && !windowed).max(real_override.unwrap_or(0)),
+                honest_window_tokens(parsed, pruned, window, window == 0 && !windowed)
+                    .max(estimated_override.unwrap_or(0)),
                 None,
             ),
         }
@@ -3022,19 +3199,7 @@ fn anchored_window_tokens(
         let mut anchored = recorded as f64;
         for i in lines(window, anchor) {
             let (a, b) = (pre(i), post(i));
-            let images = (b.images as f64 - a.images as f64) * IMAGE_TOKENS as f64;
-            let signature = b.signature as f64 - a.signature as f64;
-            for (delta, credit) in [
-                (b.tokens as f64 - a.tokens as f64, 1.0),
-                (signature, signature_credit),
-                (images, 0.5),
-            ] {
-                anchored += if delta < 0.0 {
-                    delta * credit * REVIVE_REMOVAL_CREDIT / scale
-                } else {
-                    delta * (1.0 + REVIVE_ADDED_MARGIN)
-                };
-            }
+            anchored += estimated_usage_delta(a, b, scale, signature_credit);
         }
         for i in lines(anchor, parsed.len()) {
             anchored += size(post(i)) as f64 * (1.0 + REVIVE_ADDED_MARGIN);

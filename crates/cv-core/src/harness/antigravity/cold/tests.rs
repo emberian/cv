@@ -545,7 +545,7 @@ fn cold_prune_splices_checkpoints_strips_sludge_replaces_summary_and_stashes_sid
         &db,
         &ColdPruneOptions {
             min_size: 1024,
-            keep_last: 1,
+            keep_last: Some(1),
             keep: Some(KeepSelector::Steps(85, None)),
             out_dir: Some(out1.clone()),
             ..Default::default()
@@ -563,7 +563,7 @@ fn cold_prune_splices_checkpoints_strips_sludge_replaces_summary_and_stashes_sid
         &db,
         &ColdPruneOptions {
             min_size: 1024,
-            keep_last: 1,
+            keep_last: Some(1),
             keep: Some(KeepSelector::Steps(88, None)),
             replace_summary: Some("# Fresh Curated Anchor\nClean summary.".into()),
             title: Some("Curated Successor".into()),
@@ -620,7 +620,7 @@ fn cold_prune_splices_checkpoints_strips_sludge_replaces_summary_and_stashes_sid
         &db,
         &ColdPruneOptions {
             min_size: 1024,
-            keep_last: 1,
+            keep_last: Some(1),
             copy_resources: true,
             keep: Some(KeepSelector::Steps(88, None)),
             out_dir: Some(out3.clone()),
@@ -630,5 +630,832 @@ fn cold_prune_splices_checkpoints_strips_sludge_replaces_summary_and_stashes_sid
     let dst_brain3 = out3.join("brain").join(&res3.new_id);
     assert_eq!(fs::read(dst_brain3.join("scratch/notes.txt"))?, b"source artifact");
     assert!(!dst_brain3.join("scratch/wt-a").exists());
+    Ok(())
+}
+
+fn make_usage_md(idx: u64, turn: u64, input: u64, cache_read: u64) -> Vec<u8> {
+    let mut r = field(1, TID.as_bytes());
+    if idx != 0 {
+        r.extend(int(2, idx));
+    }
+    if turn != 0 {
+        r.extend(int(3, turn));
+    }
+    r.extend(field(4, OLD.as_bytes()));
+    let mut md = field(20, &r);
+    if input > 0 || cache_read > 0 {
+        let mut usage = Vec::new();
+        if input > 0 {
+            usage.extend(int(2, input));
+        }
+        if cache_read > 0 {
+            usage.extend(int(5, cache_read));
+        }
+        md.extend(field(9, &usage));
+    }
+    md
+}
+
+fn make_step_row(
+    conn: &Connection,
+    idx: u64,
+    step_type: i64,
+    status: i64,
+    md: &[u8],
+    member: u32,
+    contents: &[u8],
+) -> Result<()> {
+    let payload = [
+        int(1, step_type as u64),
+        int(4, status as u64),
+        field(5, md),
+        field(member, contents),
+    ]
+    .concat();
+    conn.execute(
+        "INSERT INTO steps(idx,step_type,status,metadata,step_payload) VALUES(?,?,?,?,?)",
+        params![idx, step_type, status, md, payload],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn cold_prune_window_credits_post_prune_snips_and_recorded_usage() -> Result<()> {
+    // #tooth: `--window` on Antigravity credits planned `step_type = 132` snips and `--drop-thinking`
+    // removals against recorded `metadata.9` prompt deltas (and model-visible bytes), leaves the tail
+    // verbatim when `--keep-last` is omitted, and never empties thinking-only planner steps.
+    use super::prune::{prune, ColdPruneOptions};
+    use crate::harness::Parse as _;
+
+    let env_guard = crate::env::Env::enter_isolated(Vec::new(), Vec::new());
+    env_guard.remove("ANTIGRAVITY_LS_ADDRESS");
+    env_guard.remove("ANTIGRAVITY_CSRF_TOKEN");
+
+    let world = crate::test_world("antigravity-window-budget");
+    let src_root = world.base.join("antigravity-cli");
+    let db_path = src_root.join("conversations").join(format!("{OLD}.db"));
+    fs::create_dir_all(db_path.parent().unwrap())?;
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute("INSERT INTO trajectory_meta VALUES(?,?,1,1)", [TID, OLD])?;
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [field(6, OLD.as_bytes())],
+    )?;
+
+    // 6 turns: each turn has USER_INPUT (14), PLANNER_RESPONSE (15) with thinking + tool call + usage,
+    // and a 16 KiB GENERIC (132) tool output + UI render_info + FileEdit Any blob.
+    // Turn 2 also includes a thinking-only PLANNER_RESPONSE (no response text, no tool calls).
+    let mut idx = 0u64;
+    let mut cum_prompt = 5_000u64;
+    for t in 0u64..6 {
+        let prompt_text = format!("turn {t} user request");
+        let md_u = make_usage_md(idx, t, 0, 0);
+        make_step_row(
+            &conn,
+            idx,
+            14,
+            3,
+            &md_u,
+            19,
+            &[
+                field(2, prompt_text.as_bytes()),
+                field(3, &field(1, prompt_text.as_bytes())),
+            ]
+            .concat(),
+        )?;
+        idx += 1;
+
+        if t == 2 {
+            // Thinking-only planner step (no 20.1/20.7/20.8/20.20): must survive `--drop-thinking` intact.
+            let md_to = make_usage_md(idx, t, 0, 0);
+            let think_only = [field(3, b"solo silent thought"), field(14, &[0xAB; 32])].concat();
+            make_step_row(&conn, idx, 15, 3, &md_to, 20, &think_only)?;
+            idx += 1;
+        }
+
+        let call_id = format!("call_turn_{t}");
+        let call_proto = [
+            field(1, call_id.as_bytes()),
+            field(2, b"run_command"),
+            field(3, br#"{"CommandLine":"cargo check"}"#),
+            field(7, b"tool-sig"),
+        ]
+        .concat();
+        let planner_body = [
+            field(1, format!("checking turn {t}").as_bytes()),
+            field(3, &"T".repeat(6_000).into_bytes()),
+            field(14, &vec![0xCD; 2_048]),
+            field(7, &call_proto),
+        ]
+        .concat();
+        let md_p = make_usage_md(idx, t, 1_000, cum_prompt.saturating_sub(1_000));
+        make_step_row(&conn, idx, 15, 3, &md_p, 20, &planner_body)?;
+        idx += 1;
+
+        let mut md_r = make_usage_md(idx, t, 0, 0);
+        md_r.extend(field(4, &call_proto));
+        let big_out = format!("turn {t} output:\n{}", "X".repeat(16_000));
+        let gen_res = [
+            field(1, big_out.as_bytes()),
+            field(3, &field(1, &vec![b'R'; 8_000])),
+            field(
+                6,
+                &[
+                    field(1, b"type.googleapis.com/exa.cortex.core.tools.FileEdit"),
+                    field(2, &field(3, &vec![b'D'; 12_000])),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat();
+        let generic = [
+            field(1, &[field(1, b"CommandLine"), field(2, b"cargo check")].concat()),
+            field(2, &gen_res),
+        ]
+        .concat();
+        make_step_row(&conn, idx, 132, 3, &md_r, 140, &generic)?;
+        idx += 1;
+
+        // Each turn adds ~10k real prompt tokens (mainly the 16KB output + 6KB thinking).
+        cum_prompt += 10_000;
+    }
+    // Closing settled planner reply with final usage record covering turn 5.
+    let md_end = make_usage_md(idx, 5, 1_000, cum_prompt.saturating_sub(1_000));
+    make_step_row(&conn, idx, 15, 3, &md_end, 20, &field(1, b"all done"))?;
+    drop(conn);
+
+    let sref = SessionRef::new(OLD, Harness::Antigravity, &db_path);
+
+    // A) `--window 22000` WITHOUT `--keep-last`: tail stays verbatim (`pruned_count == 0`).
+    let out_verbatim = world.base.join("out_verbatim");
+    let res_verbatim = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            window: Some(22_000),
+            out_dir: Some(out_verbatim),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        res_verbatim.pruned_count, 0,
+        "slide without --keep-last must keep payloads verbatim"
+    );
+    assert_eq!(res_verbatim.window_budget_tokens, Some(22_000));
+    assert!(res_verbatim.window_recorded_tokens.is_some());
+    assert!(!res_verbatim.window_overshoot);
+    assert!(res_verbatim.window_estimated_tokens.unwrap() <= 22_000);
+
+    // B) `--window 22000 --keep-last 1`: credits planned snips in turns 0..5, keeping strictly MORE turns!
+    let out_snipped = world.base.join("out_snipped");
+    let res_snipped = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            keep_last: Some(1),
+            window: Some(22_000),
+            out_dir: Some(out_snipped.clone()),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        res_snipped.steps_written > res_verbatim.steps_written,
+        "post-prune window budgeting must keep more turns when snipping is enabled: snipped={} vs verbatim={}",
+        res_snipped.steps_written,
+        res_verbatim.steps_written
+    );
+    assert!(
+        res_snipped.pruned_count >= 2,
+        "expected old tool outputs snipped: {}",
+        res_snipped.pruned_count
+    );
+    assert!(!res_snipped.window_overshoot);
+    assert!(res_snipped.window_estimated_tokens.unwrap() <= 22_000);
+    // Sidecar retrieves the exact original 16KB payload for an older snipped call.
+    let sc = res_snipped.sidecar_path.as_ref().expect("sidecar written");
+    let rec = crate::prune::retrieve(sc, "call_turn_4")?;
+    assert!(rec.as_str().unwrap().starts_with("turn 4 output:\nXXXX"));
+    // Turn 5 (inside keep_last=1) stayed verbatim (not in sidecar).
+    assert!(crate::prune::retrieve(sc, "call_turn_5").is_err());
+
+    // C) `--window 45000 --drop-thinking` WITHOUT `--keep-last` (using small keep_last=None on 6 turns?
+    // Wait: KEEP_LAST=25 spares 25 turns, so pass `--keep-last 1` vs test thinking_only preservation!).
+    let out_think = world.base.join("out_think");
+    let res_think = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            keep_last: Some(1),
+            thinking: true,
+            window: Some(45_000),
+            out_dir: Some(out_think.clone()),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        res_think.thinking_steps_stripped >= 4,
+        "stripped={}",
+        res_think.thinking_steps_stripped
+    );
+    // Verify the thinking-only step from turn 2 survived with its thinking intact when turn 2 was kept.
+    let parsed_think = crate::harness::antigravity::Antigravity::with_home(&out_think).parse(&SessionRef::new(
+        &res_think.new_id,
+        Harness::Antigravity,
+        res_think.new_path.as_ref().unwrap(),
+    ))?;
+    let resolver = parsed_think.resolver();
+    assert!(
+        parsed_think.messages.iter().any(|m| {
+            m.content.iter().any(|b| {
+                matches!(
+                    b,
+                    crate::ir::Block::Thinking { text, .. }
+                        if text.try_resolve(&resolver).ok().as_deref() == Some("solo silent thought")
+                )
+            })
+        }),
+        "thinking-only planner step must not be emptied by --drop-thinking"
+    );
+
+    // D) Tiny `--window 50` overshoots cleanly on the newest coherent turn with a warning.
+    let res_over = prune(
+        &sref,
+        &ColdPruneOptions {
+            window: Some(50),
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert!(res_over.window_overshoot);
+    assert!(res_over.warnings.iter().any(|w| w.contains("exceeds budget")));
+    Ok(())
+}
+
+#[test]
+fn cold_prune_multi_compaction_default_window_and_cleared_gap_safety() -> Result<()> {
+    // #tooth:
+    // 1. Default `cv prune` (no `--window`/`--keep`) on a multi-compacted session anchors on the LAST
+    //    intact checkpoint instead of uncompacting earlier epochs, strips `30.26` sludge, and resets `30.12 = 0`.
+    // 2. `--window` splices across intact intermediate checkpoints, NEVER crosses a `status = 5` cleared gap
+    //    (skipping stray pre-clear steps like `idx = 11`), and retains a leading checkpoint at the floor.
+    // 3. Explicit `--keep` spanning a `status = 5` cleared gap between two checkpoints retains the covering
+    //    checkpoint (with a warning) rather than amputating its summary of cleared steps.
+    use super::prune::{prune, ColdPruneOptions, KeepSelector};
+
+    let env_guard = crate::env::Env::enter_isolated(Vec::new(), Vec::new());
+    env_guard.remove("ANTIGRAVITY_LS_ADDRESS");
+    env_guard.remove("ANTIGRAVITY_CSRF_TOKEN");
+
+    let world = crate::test_world("antigravity-multi-compact");
+    let src_root = world.base.join("antigravity-cli");
+    let db_path = src_root.join("conversations").join(format!("{OLD}.db"));
+    fs::create_dir_all(db_path.parent().unwrap())?;
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute("INSERT INTO trajectory_meta VALUES(?,?,1,1)", [TID, OLD])?;
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [field(6, OLD.as_bytes())],
+    )?;
+
+    // Cleared 0..=10, stray intact 11, cleared 12..=20.
+    for i in 0u64..=20 {
+        if i == 11 {
+            let md = make_usage_md(i, 0, 0, 0);
+            make_step_row(
+                &conn,
+                i,
+                14,
+                3,
+                &md,
+                19,
+                &[field(2, b"stray pre-clear prompt")].concat(),
+            )?;
+        } else {
+            conn.execute("INSERT INTO steps(idx,step_type,status) VALUES(?,15,5)", [i])?;
+        }
+    }
+
+    let make_cp = |summary: &[u8], start: u64, end: u64| -> Vec<u8> {
+        let sludge = [field(1, b"all_goals"), field(4, &field(1, &vec![b'S'; 12_000]))].concat();
+        [
+            int(1, 1),
+            field(5, summary),
+            int(11, start),
+            int(12, end),
+            int(24, 1),
+            field(26, &sludge),
+        ]
+        .concat()
+    };
+
+    // CP #1 at idx 21, Epoch 1 turns at 22..=25, CP #2 at idx 26, Epoch 2 turns at 27..=30.
+    let md21 = make_usage_md(21, 1, 0, 0);
+    make_step_row(&conn, 21, 23, 3, &md21, 30, &make_cp(b"summary epoch 1", 0, 20))?;
+    let md22 = make_usage_md(22, 2, 0, 0);
+    make_step_row(&conn, 22, 14, 3, &md22, 19, &[field(2, b"epoch 1 user")].concat())?;
+    let md23 = make_usage_md(23, 2, 0, 0);
+    make_step_row(&conn, 23, 15, 3, &md23, 20, &field(1, b"epoch 1 reply"))?;
+
+    let md26 = make_usage_md(26, 3, 0, 0);
+    make_step_row(&conn, 26, 23, 3, &md26, 30, &make_cp(b"summary epoch 2", 21, 25))?;
+    let md27 = make_usage_md(27, 4, 0, 0);
+    make_step_row(&conn, 27, 14, 3, &md27, 19, &[field(2, b"epoch 2 user")].concat())?;
+    let md28 = make_usage_md(28, 4, 0, 0);
+    make_step_row(&conn, 28, 15, 3, &md28, 20, &field(1, b"epoch 2 reply"))?;
+
+    let sref = SessionRef::new(OLD, Harness::Antigravity, &db_path);
+
+    // 1. Default prune (no --window, no --keep): anchors on LAST checkpoint (26), never inflates across 21..23.
+    let out_def = world.base.join("out_default");
+    let res_def = prune(
+        &sref,
+        &ColdPruneOptions {
+            out_dir: Some(out_def),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res_def.selected_steps, vec![26, 27, 28]);
+    assert_eq!(res_def.checkpoint_sections_stripped, 1);
+    assert!(res_def.checkpoint_bytes_saved > 11_000);
+    // Verify step 0's retained checkpoint reset 30.12 to 0 and omitted 30.11.
+    let dst_def = Connection::open(res_def.new_path.as_ref().unwrap())?;
+    let body0: Vec<u8> = dst_def.query_row("SELECT step_payload FROM steps WHERE idx=0", [], |r| r.get(0))?;
+    let cp0 = proto::nested(&body0, 30)?;
+    assert!(proto::unique(&cp0, 11, 0)?.is_none(), "30.11 must be omitted at step 0");
+    assert_eq!(proto::integer(&cp0, 12)?, 0, "30.12 must be reset to 0 at step 0");
+
+    // 2. Large `--window 100000`: splices across intact CP #2 (26) back to CP #1 (21),
+    //    and NEVER crosses cleared gap 12..=20 to pull in stray step 11!
+    let res_win = prune(
+        &sref,
+        &ColdPruneOptions {
+            window: Some(100_000),
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res_win.selected_steps, vec![21, 22, 23, 27, 28]);
+    assert_eq!(res_win.checkpoints_dropped, 1);
+    assert!(
+        !res_win.selected_steps.contains(&11),
+        "stray pre-clear step 11 must not be pulled in"
+    );
+
+    // 3. Now clear steps 22..=23 (`status = 5`) between CP #1 (21) and CP #2 (26).
+    conn.execute("UPDATE steps SET status=5, step_payload=NULL WHERE idx IN (22, 23)", [])?;
+    drop(conn);
+
+    // 3a. `--window 100000` stops at CP #2 (26) because 22..23 are cleared!
+    let res_win_gap = prune(
+        &sref,
+        &ColdPruneOptions {
+            window: Some(100_000),
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res_win_gap.selected_steps, vec![26, 27, 28]);
+
+    // 3b. Explicit `--keep steps:21..` across the cleared gap RETAINS CP #2 (26) with a warning!
+    let res_keep_gap = prune(
+        &sref,
+        &ColdPruneOptions {
+            keep: Some(KeepSelector::Steps(21, None)),
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(res_keep_gap.selected_steps, vec![21, 26, 27, 28]);
+    assert_eq!(res_keep_gap.checkpoints_dropped, 0);
+    assert!(
+        res_keep_gap
+            .warnings
+            .iter()
+            .any(|w| w.contains("retained intermediate checkpoint at native step 26")),
+        "{:?}",
+        res_keep_gap.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn cold_prune_structured_generic_lifecycle_subagent_remap_and_161_summary_schema() -> Result<()> {
+    // #tooth:
+    // 1. Structured-only `step_type = 132` (`140.2.10` Struct without `140.2.1`) snips cleanly and
+    //    stashes exact JSON retrievable via `prune::retrieve`.
+    // 2. Lifecycle tools (`invoke_subagent`, `schedule`) preserve `140.2.6` Any payloads while
+    //    `FileEdit` sheds oversized `140.2.6` diffs and SQLite `steps.render_info` columns.
+    // 3. `.system_generated/subagents/*.json` remaps kept `spawnStepIndex` and omits dropped ones.
+    // 4. Unrelated earlier unclosed call does NOT trim a settled trailing planner turn.
+    // 5. Publishes atomically into both an `agy 1.6.1` catalog (with `app_data_dir`, FTS5,
+    //    `conversation_parents`) and a legacy `1.5.x` catalog lacking `app_data_dir`.
+    use super::prune::{prune, ColdPruneOptions, KeepSelector};
+
+    let env_guard = crate::env::Env::enter_isolated(Vec::new(), Vec::new());
+    env_guard.remove("ANTIGRAVITY_LS_ADDRESS");
+    env_guard.remove("ANTIGRAVITY_CSRF_TOKEN");
+
+    let world = crate::test_world("antigravity-161-integrity");
+    let src_root = world.base.join("antigravity-cli");
+    let db_path = src_root.join("conversations").join(format!("{OLD}.db"));
+    fs::create_dir_all(db_path.parent().unwrap())?;
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute("INSERT INTO trajectory_meta VALUES(?,?,1,1)", [TID, OLD])?;
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [field(6, OLD.as_bytes())],
+    )?;
+
+    // Build steps:
+    // 0: USER_INPUT (dropped in keep 2.. test -> subagent spawned at 1 gets omitted!)
+    // 1: GENERIC invoke_subagent (dropped in keep 2..)
+    // 2: USER_INPUT (kept -> new idx 0)
+    // 3: PLANNER_RESPONSE with an unrelated unclosed call `orphan_early`
+    // 4: GENERIC structured-only `140.2.10` Struct (> min_size)
+    // 5: GENERIC FileEdit (small 140.2.1, huge 140.2.6 diff + huge SQLite render_info)
+    // 6: GENERIC schedule (small 140.2.1, >min_size 140.2.6 -> MUST BE PRESERVED)
+    // 7: GENERIC invoke_subagent (kept -> new idx 5; subagent descriptor remaps 7 -> 5!)
+    // 8: USER_INPUT (newest turn, kept verbatim by keep_last = 1)
+    // 9: PLANNER_RESPONSE calling `final_call`
+    // 10: GENERIC result for `final_call` (settled! must NOT be trimmed due to step 3's orphan!)
+    make_step_row(
+        &conn,
+        0,
+        14,
+        3,
+        &make_usage_md(0, 0, 0, 0),
+        19,
+        &field(2, b"dropped turn"),
+    )?;
+    make_step_row(
+        &conn,
+        1,
+        15,
+        3,
+        &make_usage_md(1, 0, 0, 0),
+        20,
+        &field(1, b"dropped reply"),
+    )?;
+    make_step_row(
+        &conn,
+        2,
+        14,
+        3,
+        &make_usage_md(2, 1, 0, 0),
+        19,
+        &field(2, b"kept turn 1"),
+    )?;
+
+    let orphan_call = [field(1, b"orphan_early"), field(2, b"read_file"), field(3, b"{}")].concat();
+    make_step_row(
+        &conn,
+        3,
+        15,
+        3,
+        &make_usage_md(3, 1, 0, 0),
+        20,
+        &[field(1, b"early call"), field(7, &orphan_call)].concat(),
+    )?;
+
+    // Step 4: structured-only `140.2.10` google.protobuf.Struct {"blob": "AAAA..."}
+    let struct_call = [field(1, b"call_struct_4"), field(2, b"mcp_tool"), field(3, b"{}")].concat();
+    let mut md4 = make_usage_md(4, 1, 0, 0);
+    md4.extend(field(4, &struct_call));
+    let val_str = field(3, &"A".repeat(3_000).into_bytes());
+    let struct_entry = [field(1, b"blob"), field(2, &val_str)].concat();
+    let pb_struct = field(1, &struct_entry);
+    let gen4 = field(2, &field(10, &pb_struct));
+    make_step_row(&conn, 4, 132, 3, &md4, 140, &gen4)?;
+
+    // Step 5: FileEdit with small 140.2.1, huge 140.2.6 diff, and huge SQLite render_info column
+    let edit_call = [
+        field(1, b"call_edit_5"),
+        field(2, b"edit_file"),
+        field(3, br#"{"Path":"a.rs"}"#),
+    ]
+    .concat();
+    let mut md5 = make_usage_md(5, 1, 0, 0);
+    md5.extend(field(4, &edit_call));
+    let edit_any = [
+        field(1, b"type.googleapis.com/exa.cortex.core.tools.FileEdit"),
+        field(2, &field(3, &vec![b'E'; 4_000])),
+    ]
+    .concat();
+    let gen5 = field(2, &[field(1, b"Edited a.rs"), field(6, &edit_any)].concat());
+    let pl5 = [int(1, 132), int(4, 3), field(5, &md5), field(140, &gen5)].concat();
+    conn.execute(
+        "INSERT INTO steps(idx,step_type,status,metadata,render_info,step_payload) VALUES(5,132,3,?,?,?)",
+        params![md5, vec![b'U'; 4_000], pl5],
+    )?;
+
+    // Step 6: schedule tool with >min_size 140.2.6 Any (must be preserved!)
+    let sched_call = [field(1, b"call_sched_6"), field(2, b"schedule"), field(3, b"{}")].concat();
+    let mut md6 = make_usage_md(6, 1, 0, 0);
+    md6.extend(field(4, &sched_call));
+    let sched_any = [
+        field(1, b"type.googleapis.com/exa.cortex.core.tools.Schedule"),
+        field(2, &[field(1, b"timer"), field(2, &vec![b'S'; 2_500])].concat()),
+    ]
+    .concat();
+    let gen6 = field(2, &[field(1, b"scheduled"), field(6, &sched_any)].concat());
+    make_step_row(&conn, 6, 132, 3, &md6, 140, &gen6)?;
+
+    // Step 7: invoke_subagent (spawnStepIndex = 7 -> remapped to 5)
+    let inv_call = [field(1, b"call_inv_7"), field(2, b"invoke_subagent"), field(3, b"{}")].concat();
+    let mut md7 = make_usage_md(7, 1, 0, 0);
+    md7.extend(field(4, &inv_call));
+    let inv_any = [
+        field(1, b"type.googleapis.com/exa.cortex.core.tools.InvokeSubagent"),
+        field(2, &field(2, &field(1, &vec![b'I'; 2_500]))),
+    ]
+    .concat();
+    let gen7 = field(2, &[field(1, b"launched child"), field(6, &inv_any)].concat());
+    make_step_row(&conn, 7, 132, 3, &md7, 140, &gen7)?;
+
+    // Steps 8..=10: final settled turn
+    make_step_row(
+        &conn,
+        8,
+        14,
+        3,
+        &make_usage_md(8, 2, 0, 0),
+        19,
+        &field(2, b"final prompt"),
+    )?;
+    let fin_call = [field(1, b"final_call"), field(2, b"run_command"), field(3, b"{}")].concat();
+    make_step_row(
+        &conn,
+        9,
+        15,
+        3,
+        &make_usage_md(9, 2, 0, 0),
+        20,
+        &[field(1, b"final"), field(7, &fin_call)].concat(),
+    )?;
+    let mut md10 = make_usage_md(10, 2, 0, 0);
+    md10.extend(field(4, &fin_call));
+    make_step_row(&conn, 10, 132, 3, &md10, 140, &field(2, &field(1, b"final ok")))?;
+    drop(conn);
+
+    // Subagent descriptors in brain/<OLD>/.system_generated/subagents/
+    let sa_dir = src_root.join("brain").join(OLD).join(".system_generated/subagents");
+    fs::create_dir_all(&sa_dir)?;
+    fs::write(
+        sa_dir.join(format!("{}.json", CHILDREN[0])),
+        json!({"conversationId": CHILDREN[0], "spawnStepIndex": 1, "state": "SUBAGENT_STATE_IDLE"}).to_string(),
+    )?;
+    fs::write(
+        sa_dir.join(format!("{}.json", CHILDREN[1])),
+        json!({"conversationId": CHILDREN[1], "spawnStepIndex": 7, "state": "SUBAGENT_STATE_IDLE"}).to_string(),
+    )?;
+
+    // Pre-populate an authentic agy 1.6.1 conversation_summaries.db with FTS5 + conversation_parents + app_data_dir!
+    let out_161 = world.base.join("out_161").join("antigravity-cli");
+    fs::create_dir_all(&out_161)?;
+    {
+        let sconn = Connection::open(out_161.join("conversation_summaries.db"))?;
+        sconn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
+                step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+                project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+                battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+                last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
+                app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
+            );
+            CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;",
+        )?;
+    }
+
+    let sref = SessionRef::new(OLD, Harness::Antigravity, &db_path);
+    let res = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            keep_last: Some(1),
+            keep: Some(KeepSelector::Steps(2, None)),
+            out_dir: Some(out_161.clone()),
+            ..Default::default()
+        },
+    )?;
+
+    // Final turn 9..10 was NOT trimmed despite step 3's unrelated orphan call!
+    assert_eq!(res.selected_steps, vec![2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(res.pruned_count, 1, "structured-only step 4 snipped");
+    let sc = res.sidecar_path.as_ref().expect("sidecar path");
+    let retrieved = crate::prune::retrieve(sc, "call_struct_4")?;
+    let parsed_json: serde_json::Value = serde_json::from_str(retrieved.as_str().unwrap())?;
+    assert_eq!(parsed_json["blob"].as_str().unwrap().len(), 3_000);
+
+    // Verify FileEdit (new idx 3) lost 140.2.6 & render_info, while schedule (new idx 4) & invoke_subagent (new idx 5) kept 140.2.6!
+    let dst = Connection::open(res.new_path.as_ref().unwrap())?;
+    let (ri3, pl3): (Option<Vec<u8>>, Vec<u8>) =
+        dst.query_row("SELECT render_info, step_payload FROM steps WHERE idx=3", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    assert!(
+        ri3.is_none(),
+        "oversized SQLite render_info column must be cleared on FileEdit"
+    );
+    let g3 = proto::nested(&proto::nested(&pl3, 140)?, 2)?;
+    assert!(
+        proto::unique(&g3, 6, 2)?.is_none(),
+        "oversized FileEdit 140.2.6 diff must be stripped"
+    );
+
+    for new_idx in [4u64, 5u64] {
+        let pl: Vec<u8> = dst.query_row("SELECT step_payload FROM steps WHERE idx=?", [new_idx], |r| r.get(0))?;
+        let g = proto::nested(&proto::nested(&pl, 140)?, 2)?;
+        assert!(
+            proto::unique(&g, 6, 2)?.is_some(),
+            "lifecycle tool at new idx {new_idx} must preserve 140.2.6"
+        );
+    }
+
+    // Verify subagent JSON descriptors: dropped child omitted, kept child remapped 7 -> 5!
+    let dst_sa = out_161
+        .join("brain")
+        .join(&res.new_id)
+        .join(".system_generated/subagents");
+    assert!(!dst_sa.join(format!("{}.json", CHILDREN[0])).exists());
+    let kept_desc: serde_json::Value =
+        serde_json::from_slice(&fs::read(dst_sa.join(format!("{}.json", CHILDREN[1])))?)?;
+    assert_eq!(kept_desc["spawnStepIndex"], 5);
+
+    // Verify agy 1.6.1 conversation_summaries.db recorded app_data_dir = "antigravity-cli"!
+    let sum_161 = Connection::open(out_161.join("conversation_summaries.db"))?;
+    let app_dir: String = sum_161.query_row(
+        "SELECT app_data_dir FROM conversation_summaries WHERE conversation_id=?",
+        [&res.new_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(app_dir, "antigravity-cli");
+
+    // Verify backward compatibility with legacy 1.5.x conversation_summaries.db lacking `app_data_dir`!
+    let out_159 = world.base.join("out_159");
+    fs::create_dir_all(&out_159)?;
+    {
+        let sconn = Connection::open(out_159.join("conversation_summaries.db"))?;
+        sconn.execute_batch(
+            "CREATE TABLE conversation_summaries(
+                conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL, parent_conversation_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', project_id TEXT NOT NULL DEFAULT '',
+                last_modified_time DATETIME NOT NULL, killed NUMERIC NOT NULL DEFAULT false,
+                status TEXT NOT NULL DEFAULT '', group_id TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0, last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+                last_user_input_time DATETIME NOT NULL, not_fully_idle NUMERIC NOT NULL DEFAULT false,
+                nesting_depth INTEGER NOT NULL DEFAULT 0, raw_summary BLOB)",
+        )?;
+    }
+    let res_159 = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            keep_last: Some(1),
+            keep: Some(KeepSelector::Steps(2, None)),
+            out_dir: Some(out_159.clone()),
+            ..Default::default()
+        },
+    )?;
+    let sum_159 = Connection::open(out_159.join("conversation_summaries.db"))?;
+    assert!(summary_key_taken(&sum_159, &res_159.new_id)?);
+    Ok(())
+}
+
+#[test]
+fn cold_prune_subagent_zero_user_input_tool_rounds_and_thinking_slide() -> Result<()> {
+    // #tooth: an autonomous subagent trajectory with zero `USER_INPUT` (`14`) steps still counts
+    // tool-call rounds for `--keep-last`, so default prune snips old rounds, `--window --drop-thinking`
+    // (without `--keep-last`) strips old thinking while keeping payloads verbatim, and
+    // `--replace-summary --window` slices cleanly on settled planner boundaries.
+    use super::prune::{prune, ColdPruneOptions};
+
+    let env_guard = crate::env::Env::enter_isolated(Vec::new(), Vec::new());
+    env_guard.remove("ANTIGRAVITY_LS_ADDRESS");
+    env_guard.remove("ANTIGRAVITY_CSRF_TOKEN");
+
+    let world = crate::test_world("antigravity-subagent-rounds");
+    let src_root = world.base.join("antigravity-cli");
+    let db_path = src_root.join("conversations").join(format!("{OLD}.db"));
+    fs::create_dir_all(db_path.parent().unwrap())?;
+    let conn = Connection::open(&db_path)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute("INSERT INTO trajectory_meta VALUES(?,?,1,1)", [TID, OLD])?;
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob VALUES('main',?)",
+        [field(6, OLD.as_bytes())],
+    )?;
+
+    // Step 0: SYSTEM_MESSAGE brief (no USER_INPUT steps anywhere in the session!)
+    make_step_row(
+        &conn,
+        0,
+        101,
+        3,
+        &make_usage_md(0, 0, 0, 0),
+        114,
+        &field(1, b"[Message] sender=parent content=Investigate module"),
+    )?;
+    let mut idx = 1u64;
+    for r in 0u64..30 {
+        let call_id = format!("sub_call_{r}");
+        let call_proto = [
+            field(1, call_id.as_bytes()),
+            field(2, b"read_file"),
+            field(3, br#"{"Path":"lib.rs"}"#),
+        ]
+        .concat();
+        let planner = [
+            field(1, format!("round {r}").as_bytes()),
+            field(3, &"R".repeat(1_000).into_bytes()),
+            field(7, &call_proto),
+        ]
+        .concat();
+        make_step_row(&conn, idx, 15, 3, &make_usage_md(idx, 1, 0, 0), 20, &planner)?;
+        idx += 1;
+
+        let mut md_r = make_usage_md(idx, 1, 0, 0);
+        md_r.extend(field(4, &call_proto));
+        let out_txt = format!("round {r} body:\n{}", "Z".repeat(3_000));
+        let gen = field(2, &field(1, out_txt.as_bytes()));
+        make_step_row(&conn, idx, 132, 3, &md_r, 140, &gen)?;
+        idx += 1;
+    }
+    make_step_row(
+        &conn,
+        idx,
+        15,
+        3,
+        &make_usage_md(idx, 1, 0, 0),
+        20,
+        &field(1, b"finished"),
+    )?;
+    drop(conn);
+
+    let sref = SessionRef::new(OLD, Harness::Antigravity, &db_path);
+
+    // 1. Default prune (keep_last = None -> 25 rounds): snips rounds 0..5, spares rounds 5..30!
+    let res_def = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        res_def.pruned_count, 5,
+        "default prune must snip 5 old rounds on 0-user-input subagent"
+    );
+    assert_eq!(res_def.last_user_input_step_index, None);
+
+    // 2. `--window 200000 --drop-thinking` WITHOUT `--keep-last`: payloads stay verbatim (0 snipped),
+    //    while thinking_keep_last() defaults to 25 and strips rounds 0..5!
+    let res_slide_think = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            thinking: true,
+            window: Some(200_000),
+            dry_run: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        res_slide_think.pruned_count, 0,
+        "slide without --keep-last keeps payloads verbatim"
+    );
+    assert_eq!(
+        res_slide_think.thinking_steps_stripped, 5,
+        "slide with --drop-thinking strips old reasoning outside default KEEP_LAST=25"
+    );
+
+    // 3. `--replace-summary` + `--window 10000`: slices cleanly mid-loop on a settled PLANNER_RESPONSE!
+    let out_slice = world.base.join("out_subagent_slice");
+    let res_slice = prune(
+        &sref,
+        &ColdPruneOptions {
+            min_size: 1024,
+            window: Some(10_000),
+            replace_summary: Some("Compact subagent anchor.".into()),
+            out_dir: Some(out_slice),
+            ..Default::default()
+        },
+    )?;
+    assert!(res_slice.synthesized_checkpoint);
+    assert!(!res_slice.window_overshoot);
+    assert!(
+        res_slice.steps_written < 25,
+        "expected trimmed tail, got {}",
+        res_slice.steps_written
+    );
+    assert!(res_slice.steps_written >= 5);
     Ok(())
 }

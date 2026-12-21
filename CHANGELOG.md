@@ -30,6 +30,9 @@
 - OpenCode strips leading UTF-8 BOMs and trailing NUL padding in tree-layout files, skipping empty or NUL-only crash stubs cleanly.
 - Prune drops multi-record pre-compaction carry after boundaries, warns on high uncompacted overhead, and adds `--revive-estimate` for spliced or folded sessions.
 - `cv splice` takes `note:<path>` and `file:<path>[#A-B]` specs: a brief and files already read, composed with session spans into a successor.
+- `cv prune --window` / `--keep` slide the session and leave the kept tail verbatim; payloads in it are snipped only with an explicit `--keep-last`.
+- `cv prune --window` selects and revives against the post-prune tail, crediting planned payload removals instead of charging them until the next resume.
+- Antigravity `cv prune` gets the same window rules, never crosses steps Antigravity cleared, and refuses to replace a conversation in its live store.
 - `cv hooks install` enables the zero-read SessionStart verb-map `hint` hook by default (`--no-hint` omits it), adds `--nudge` and `schema --hint`, and sharpens `SKILL.md`.
 - Claude requires outer `<system-reminder>` delivery framing before marking prompts queued, and `CV_BAGGAGE` accepts four full 128-byte identifiers.
 - Devin CLI supports session emission into `sessions.db` across `port`, `pack --format session`, and `resume` (`devin -r`), with transactional `--strict` verification.
