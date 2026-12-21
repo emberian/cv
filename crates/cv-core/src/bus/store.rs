@@ -108,8 +108,6 @@ impl Bus {
     fn init(mut conn: Connection) -> Result<Self, BusError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // An answered operation survives a power cut.
-        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |r| r.get(0))? {
@@ -126,7 +124,8 @@ impl Bus {
 
     /// Apply one request. An error means it was not applied. A refusal undoes all that was asked, and
     /// keeps only what any request brings: the time, what has lapsed by then, and that the place was
-    /// heard. A turn the agent already had stays. A place that may not speak brings nothing.
+    /// heard. A turn the agent already had stays. A place that may not speak brings nothing. Once
+    /// answered, whatever changed something survives a power cut.
     pub fn apply(&mut self, request: &Request, wall_ms: i64) -> Result<Outcome, BusError> {
         if request.v != PROTOCOL {
             return Ok(Outcome::Refused(invalid(format!(
@@ -139,6 +138,9 @@ impl Bus {
                 "the request does not say which home it is from",
             )));
         }
+        // Asking changes only the time and that the place was heard, which a power cut may take back.
+        let durable = if request.op.is_read() { "NORMAL" } else { "FULL" };
+        self.conn.pragma_update(None, "synchronous", durable)?;
         let mut tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !may_use_name(&tx, request)? {
             return Ok(Outcome::Refused(Refusal::PlaceTaken {
