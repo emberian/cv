@@ -18,8 +18,147 @@
 //! only its own harness's: [`Composition::finish_for_emit`] drops the ones the target could not
 //! replay while preserving each span's source harness provenance (`loom`).
 
-use crate::ir::{GitInfo, Harness, Message, Principal, Session};
-use std::path::PathBuf;
+use crate::ir::{Block, GitInfo, Harness, Message, MessageKind, Origin, Principal, Role, Session};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+/// Material a composition takes from disk instead of from a session (`cv splice` specs
+/// `file:<path>[#A-B]` and `note:<path>`), so a successor can be composed with the files it
+/// needs already read and a brief written for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    /// A file as a `Read` call and its result. `lines` is 1-based and inclusive; an open end reads
+    /// through the last line.
+    File {
+        path: PathBuf,
+        lines: Option<(usize, Option<usize>)>,
+    },
+    /// A file's text as one message in the user's seat, marked [`Origin::Import`]: nobody typed it.
+    Note { path: PathBuf },
+}
+
+impl Loaded {
+    /// Parse `file:<path>`, `file:<path>#A-B`, `file:<path>#A-` or `note:<path>`; `None` for any
+    /// other spec. A leading `~/` is the home directory (a shell does not expand it after `file:`).
+    pub fn parse(spec: &str) -> Result<Option<Loaded>> {
+        let home = |raw: &str| match raw.strip_prefix("~/") {
+            Some(rest) => crate::env::home_dir().map_or_else(|| PathBuf::from(raw), |h| h.join(rest)),
+            None => PathBuf::from(raw),
+        };
+        if let Some(raw) = spec.strip_prefix("note:") {
+            return Ok(Some(Loaded::Note { path: home(raw) }));
+        }
+        let Some(raw) = spec.strip_prefix("file:") else {
+            return Ok(None);
+        };
+        let Some((path, range)) = raw.rsplit_once('#') else {
+            return Ok(Some(Loaded::File {
+                path: home(raw),
+                lines: None,
+            }));
+        };
+        let bad = || format!("bad spec {spec:?}: lines are `#A-B` or `#A-`, 1-based and inclusive");
+        let (a, b) = range.split_once('-').with_context(bad)?;
+        let start: usize = a.parse().ok().filter(|n| *n >= 1).with_context(bad)?;
+        let end = match b {
+            "" => None,
+            b => Some(b.parse::<usize>().ok().filter(|n| *n >= start).with_context(bad)?),
+        };
+        Ok(Some(Loaded::File {
+            path: home(path),
+            lines: Some((start, end)),
+        }))
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Loaded::File { path, .. } | Loaded::Note { path } => path,
+        }
+    }
+
+    /// The session this material is, ready for [`Composition::push`]: its id names the spec, its
+    /// working directory is `cwd`, and each message says in cv's own extras what it was loaded
+    /// from. `serial` (the spec's position) keeps the call ids of two loads of one file apart.
+    pub fn session(&self, cwd: Option<PathBuf>, serial: usize) -> Result<Session> {
+        let path = self.path();
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mark = |message: &mut Message, lines: Option<(usize, usize)>| {
+            message.cv_extra_mut().insert(
+                "loaded".into(),
+                serde_json::json!({ "path": absolute, "lines": lines, "bytes": text.len() }),
+            );
+        };
+        let (id, messages) = match self {
+            Loaded::Note { .. } => {
+                let mut note = Message::of_kind(Role::User, MessageKind::Prompt, Origin::Import);
+                note.content.push(Block::from_text(text.clone().into()));
+                mark(&mut note, None);
+                (format!("note:{}", absolute.display()), vec![note])
+            }
+            Loaded::File { lines, .. } => {
+                let total = text.lines().count();
+                let (first, last) = match *lines {
+                    Some((start, end)) => (start, end.unwrap_or(total).min(total)),
+                    None => (1, total),
+                };
+                if first > last {
+                    bail!("{}: no lines {first}-{last} (the file has {total})", path.display());
+                }
+                // What the harness's own Read tool returns: each line behind its number and a tab.
+                let body = text
+                    .lines()
+                    .enumerate()
+                    .skip(first - 1)
+                    .take(last + 1 - first)
+                    .map(|(i, line)| format!("{}\t{line}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut input = serde_json::json!({ "file_path": absolute });
+                if lines.is_some() {
+                    input["offset"] = first.into();
+                    input["limit"] = (last + 1 - first).into();
+                }
+                // FNV-1a over the spec: a stable call id in the alphabet providers accept.
+                let digest = format!("{}#{first}-{last}", absolute.display())
+                    .bytes()
+                    .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                    });
+                let call_id = format!("toolu_cvload{digest:016x}{serial:04x}");
+                let mut call = Message::new(Role::Assistant);
+                call.content.push(Block::ToolUse {
+                    id: call_id.clone(),
+                    name: "Read".into(),
+                    input: input.into(),
+                    namespace: None,
+                    extensions: Default::default(),
+                });
+                let mut result = Message::new(Role::Tool);
+                result.content.push(Block::ToolResult {
+                    tool_use_id: call_id,
+                    content: body.into(),
+                    is_error: false,
+                    tool_name: Some("Read".into()),
+                    status: None,
+                    details: None,
+                    extensions: Default::default(),
+                });
+                mark(&mut call, Some((first, last)));
+                mark(&mut result, Some((first, last)));
+                (
+                    format!("file:{}#{first}-{last}", absolute.display()),
+                    vec![call, result],
+                )
+            }
+        };
+        Ok(Session {
+            cwd,
+            messages,
+            ..Session::new(id, crate::harness::derived_host())
+        })
+    }
+}
 
 /// The first window's source facts: its harness (which may differ from its discovery reference —
 /// OpenSession documents preserve their named underlying harness) and the session metadata that
@@ -203,6 +342,87 @@ pub(crate) mod tests {
             composition.push(selected, total, start, end);
         }
         composition.finish(id, harness)
+    }
+
+    #[test]
+    fn loaded_specs_parse_and_refuse_bad_line_ranges() {
+        assert_eq!(Loaded::parse("da9174f4:0..20").unwrap(), None);
+        assert_eq!(
+            Loaded::parse("file:src/a.rs#10-").unwrap(),
+            Some(Loaded::File {
+                path: "src/a.rs".into(),
+                lines: Some((10, None))
+            })
+        );
+        assert_eq!(
+            Loaded::parse("note:brief.md").unwrap(),
+            Some(Loaded::Note {
+                path: "brief.md".into()
+            })
+        );
+        for bad in ["file:a#0-3", "file:a#5-2", "file:a#x-", "file:a#7"] {
+            assert!(Loaded::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_file_is_a_read_call_and_its_numbered_lines() {
+        let world = crate::test_world("splice-loaded");
+        let path = world.base.join("f.txt");
+        std::fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let whole = Loaded::File {
+            path: path.clone(),
+            lines: None,
+        };
+        let part = Loaded::File {
+            path: path.clone(),
+            lines: Some((2, Some(3))),
+        };
+        let session = part.session(None, 4).unwrap();
+        let [call, result] = &session.messages[..] else {
+            panic!("a call and its result");
+        };
+        let Block::ToolUse { id, name, input, .. } = &call.content[0] else {
+            panic!("a call");
+        };
+        let input = input.resolve().unwrap();
+        assert_eq!(
+            (name.as_str(), &input["offset"], &input["limit"]),
+            ("Read", &2.into(), &2.into())
+        );
+        let Block::ToolResult {
+            tool_use_id, content, ..
+        } = &result.content[0]
+        else {
+            panic!("a result");
+        };
+        assert_eq!(tool_use_id, id);
+        assert_eq!(content.inline_str(), Some("2\ttwo\n3\tthree"));
+        // Two loads of one file in one composition have different call ids.
+        let Block::ToolUse { id: other, .. } = &whole.session(None, 5).unwrap().messages[0].content[0] else {
+            panic!("a call");
+        };
+        assert_ne!(other, id);
+        assert!(Loaded::File {
+            path,
+            lines: Some((9, None))
+        }
+        .session(None, 0)
+        .is_err());
+    }
+
+    #[test]
+    fn a_note_sits_in_the_users_seat_and_is_nobodys_typed_prompt() {
+        let world = crate::test_world("splice-note");
+        let path = world.base.join("note.md");
+        std::fs::write(&path, "what the successor needs to know\n").unwrap();
+        let session = Loaded::Note { path }.session(Some("/work".into()), 0).unwrap();
+        let [note] = &session.messages[..] else {
+            panic!("one message");
+        };
+        assert_eq!((note.role, note.origin), (Role::User, Origin::Import));
+        assert_eq!(note.text().as_deref(), Some("what the successor needs to know\n"));
+        assert_eq!(session.cwd.as_deref(), Some(Path::new("/work")));
     }
 
     /// Build a session with `n` messages, each tagged with a deterministic id, parent chain, text,

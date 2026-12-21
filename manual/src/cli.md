@@ -797,7 +797,15 @@ cv splice da9174f4:0..20 4f2a0c11:50.. --export md
 
 # materialize it into a real Codex session
 cv splice da9174f4:0..20 4f2a0c11:50.. --harness codex
+
+# a successor built by hand: a brief, the files it needs already read, then the turns worth keeping
+cv splice --session note:brief.md file:src/slab.rs file:src/layout.rs#1-1254 da9174f4:900..
 ```
+
+A spec may also load from disk. `note:<path>` is the file's text as one message in the user's seat
+(recorded as imported, not as a typed prompt). `file:<path>` is a `Read` call and its result as the
+file stands now; `#A-B` or `#A-` selects lines, 1-based and inclusive. Specs compose in the order
+given.
 
 ```text
 ✦ composed 7b3e0a91 (claude) · 71 msg

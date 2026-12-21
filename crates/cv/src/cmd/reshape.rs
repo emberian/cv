@@ -1287,7 +1287,15 @@ pub(crate) fn cmd_splice(args: SpliceArgs<'_>) -> Result<()> {
         return usage("--pre-compaction needs --uncompact on splice");
     }
     let mut plans = Vec::new();
-    let parsed: Vec<SpliceSpec> = specs.iter().map(|s| parse_splice_spec(s)).collect::<Result<_>>()?;
+    // A spec is a span of a session, or material loaded from disk (`file:`, `note:`).
+    let parsed: Vec<std::result::Result<SpliceSpec, cv_core::splice::Loaded>> = specs
+        .iter()
+        .map(|s| match cv_core::splice::Loaded::parse(s) {
+            Ok(Some(loaded)) => Ok(Err(loaded)),
+            Ok(None) => parse_splice_spec(s).map(Ok),
+            Err(error) => usage(format!("{error:#}")),
+        })
+        .collect::<Result<_>>()?;
     let explicit_h = match &harness {
         Some(s) => {
             Some(Harness::parse(s).ok_or_else(|| crate::util::UsageError(format!("unknown target harness: {s}")))?)
@@ -1300,7 +1308,21 @@ pub(crate) fn cmd_splice(args: SpliceArgs<'_>) -> Result<()> {
     let mut first_path = None;
     let mut agent_sources: Vec<PathBuf> = Vec::new();
     let mut stale_reads = Vec::new();
-    for sp in &parsed {
+    for (serial, spec) in parsed.iter().enumerate() {
+        let sp = match spec {
+            Ok(span) => span,
+            Err(loaded) => {
+                if recovery.uncompact {
+                    return usage("--uncompact recovers a session's turns; file: and note: specs load from disk");
+                }
+                let here = cwd.clone().or_else(|| std::env::current_dir().ok());
+                let session = loaded.session(here, serial)?;
+                first_path.get_or_insert_with(|| loaded.path().to_path_buf());
+                let total = session.messages.len();
+                composition.push(session, total, 0, None);
+                continue;
+            }
+        };
         let (reference, adapter) = crate::cmd::distill::resolve_source(&sp.id, None)?;
         first_path.get_or_insert_with(|| reference.path.clone());
         if cv_core::harness::has_derived_copies(reference.harness)
