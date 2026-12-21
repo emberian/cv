@@ -2611,7 +2611,14 @@ mod tests {
             ),
         );
         assert!(watch.has_stopped().unwrap(), "a slash command is no turn");
-        add(&own, &said(5, "user", r#""isMeta":true,"message":{"role":"user","content":"go on"}"#));
+        add(
+            &own,
+            &said(
+                5,
+                "user",
+                r#""isMeta":true,"message":{"role":"user","content":"go on"}"#,
+            ),
+        );
         assert!(!watch.has_stopped().unwrap(), "resumed");
         add(
             &own,
