@@ -463,3 +463,174 @@ fn a_restarted_hub_remembers_everything_it_answered() {
     drop(w);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn only_an_agent_that_holds_something_goes_ahead_of_an_earlier_one() {
+    let mut w = World::new();
+    let first = w.join("mac", "first", 1);
+    let mut holder = w.join("mac", "holder-0", 2);
+    w.lock(&holder, &["p"]);
+    let mut free = "q";
+    w.lock(&first, &["p", "q"]);
+    // Each round a newcomer that holds nothing asks for the half of it that is free, and for something
+    // the holder is about to ask for. It must not get that half: with a newcomer each round `first`
+    // would never be served, though everyone lets go of everything.
+    for round in 0..4 {
+        let extra = format!("extra-{round}");
+        let other = w.join("mac", &format!("other-{round}"), 100 + round);
+        let newcomer = w.join("mac", &format!("holder-{}", round + 1), 200 + round);
+        w.lock(&other, &[&extra]);
+        assert_eq!(blockers(&w.lock(&newcomer, &[free, &extra])).len(), 2);
+        w.lock(&holder, &[&extra]);
+        w.ok(release(&other, &[]));
+        if let Reply::Granted { .. } = w.lock(&newcomer, &[free, &extra]) {
+            w.ok(release(&newcomer, &[&extra]));
+        }
+        // The holder goes ahead of both, since `first` waits for it.
+        fence(&w.lock(&holder, &[&extra]));
+        w.ok(release(&holder, &[]));
+        if let Reply::Granted { .. } = w.lock(&first, &["p", "q"]) {
+            return;
+        }
+        holder = newcomer;
+        free = if free == "q" { "p" } else { "q" };
+    }
+    panic!("never served");
+}
+
+#[test]
+fn a_clock_set_far_ahead_and_back_leaves_no_lease_that_never_ends() {
+    const YEAR: i64 = 365 * 86_400_000;
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("hbox", "b", 2));
+    let sent = w.send("mac", "sent", say(&a, Some("b"), "hello"));
+    w.now += YEAR;
+    // The answer was lost and the operation is sent again: the jump has not made it a new one.
+    assert_eq!(w.send("mac", "sent", say(&a, Some("b"), "hello")), sent);
+    let ahead = fence(&w.lock(&a, &["x"]));
+    w.now += 4_000;
+    w.ok(Op::Overview { channel: None });
+    w.now -= YEAR;
+    // It has the 6 s it had left, no more and no less.
+    assert_eq!(blockers(&w.lock(&b, &["x"])), [("a", true)]);
+    w.now += 5_999;
+    assert_eq!(blockers(&w.lock(&b, &["x"])), [("a", true)]);
+    w.now += 1;
+    assert!(fence(&w.lock(&b, &["x"])) > ahead);
+    // Silence is noticed again too.
+    w.now += PLACE_SILENT_MS + 1;
+    assert_eq!(w.state("b"), AgentState::Unknown);
+    assert_eq!(w.send("mac", "sent", say(&a, Some("b"), "hello")), sent);
+    assert_eq!(w.inbox(&b).len(), 1);
+}
+
+#[test]
+fn a_message_to_oneself_is_delivered() {
+    let mut w = World::new();
+    let a = w.join("mac", "a", 1);
+    w.ok(say(&a, Some("a"), "after the compaction, look at x"));
+    w.ok(say(&a, None, "to everyone else"));
+    let bodies: Vec<String> = w.inbox(&a).into_iter().map(|m| m.body).collect();
+    assert_eq!(bodies, ["after the compaction, look at x"]);
+}
+
+#[test]
+fn a_successor_does_not_speak_for_its_predecessor() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    w.ok(Op::Done {
+        actor: a,
+        summary: "landed".into(),
+    });
+    let unnamed = |session: Option<&str>, pid| Op::Join {
+        channel: "c".into(),
+        name: "a".into(),
+        session: session.map(Into::into),
+        process: Some(process(pid)),
+        goal: None,
+    };
+    let Reply::Joined { actor, resumed, .. } = w.ok(unnamed(None, 8)) else {
+        panic!()
+    };
+    assert!(!resumed);
+    w.ok(say(&actor, Some("b"), "hello"));
+    assert_eq!(w.inbox(&b)[0].session, None);
+    let Reply::Overview(o) = w.ok(Op::Overview { channel: None }) else {
+        panic!()
+    };
+    assert_eq!((&o.agents[0].session, &o.agents[0].status), (&None, &None));
+    // Nor can the predecessor's session take the name back from under it.
+    assert!(matches!(w.refused(unnamed(Some("a"), 9)), Refusal::NameTaken { .. }));
+}
+
+#[test]
+fn a_full_inbox_is_read_in_pages_that_fit_a_line() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    // Six bytes of JSON for each of these.
+    let worst = "\u{1}".repeat(MAX_BODY_BYTES);
+    for _ in 0..5 {
+        w.ok(say(&a, Some("b"), &worst));
+    }
+    let mut read = 0;
+    loop {
+        let reply = w.ok(Op::Inbox {
+            actor: b.clone(),
+            direct_only: false,
+            limit: 500,
+        });
+        assert!(serde_json::to_string(&reply).unwrap().len() < 1 << 20);
+        let Reply::Inbox { messages, more } = reply else {
+            panic!()
+        };
+        read += messages.len();
+        w.ok(Op::Ack {
+            actor: b.clone(),
+            through: messages.last().unwrap().seq,
+            direct_only: false,
+        });
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(read, 5);
+}
+
+#[test]
+fn a_refused_request_leaves_the_turn_it_would_have_replaced() {
+    let mut w = World::new();
+    let (a, b, c) = (w.join("mac", "a", 1), w.join("mac", "b", 2), w.join("mac", "c", 3));
+    w.lock(&a, &["x"]);
+    w.lock(&b, &["y"]);
+    w.lock(&c, &["z"]);
+    assert_eq!(blockers(&w.lock(&a, &["y"])), [("b", true)]);
+    assert_eq!(blockers(&w.lock(&b, &["z"])), [("c", true)]);
+    assert_eq!(
+        w.refused(lock(&b, &["x"])),
+        Refusal::Deadlock { with: vec!["a".into()] }
+    );
+    let d = w.join("mac", "d", 4);
+    assert_eq!(blockers(&w.lock(&d, &["z"])), [("c", true), ("b", false)]);
+}
+
+#[test]
+fn an_overview_of_long_texts_is_cut_to_fit_a_line() {
+    let mut w = World::new();
+    let text = "é".repeat(MAX_BODY_BYTES / 2);
+    let shown = |w: &mut World, agents: std::ops::Range<i64>| {
+        for pid in agents {
+            let actor = w.join("mac", &format!("a{pid}"), pid);
+            w.ok(Op::Status {
+                actor,
+                text: text.clone(),
+            });
+        }
+        let Reply::Overview(o) = w.ok(Op::Overview { channel: None }) else {
+            panic!()
+        };
+        assert!(serde_json::to_string(&o).unwrap().len() < 1 << 20);
+        o.agents[0].status.clone().unwrap()
+    };
+    assert_eq!(shown(&mut w, 1..3).len(), MAX_BODY_BYTES);
+    assert_eq!(shown(&mut w, 3..20), format!("{}…", "é".repeat(500)));
+}

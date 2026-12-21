@@ -292,6 +292,7 @@ pub struct Blocker {
     pub intent: Option<String>,
 }
 
+/// Long texts are cut when the whole would not fit one line of the wire.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overview {
     pub now: i64,

@@ -10,7 +10,12 @@ use super::model::*;
 
 const SCHEMA_VERSION: i64 = 1;
 /// How long an answered operation can still be resent and recognised.
-const OPS_KEEP_MS: i64 = 14 * 86_400_000;
+const OPS_KEEP_MS: i64 = 14 * DAY_MS;
+const DAY_MS: i64 = 86_400_000;
+/// An inbox answer stops growing here, as JSON, so that it fits one line of the wire.
+const PAGE_BYTES: usize = 512 * 1024;
+/// An overview over this many bytes of JSON has its long texts cut, for the same reason.
+const OVERVIEW_BYTES: usize = 900 * 1024;
 
 const SCHEMA: &str = r#"
 CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
@@ -115,7 +120,9 @@ impl Bus {
         Ok(Self { conn })
     }
 
-    /// Apply one request. A refusal changes nothing; an error means it was not applied.
+    /// Apply one request. An error means it was not applied. A refusal undoes all that was asked, and
+    /// keeps only what any request brings: the time, what has lapsed by then, and that the place was
+    /// heard. A turn the agent already had stays.
     pub fn apply(&mut self, request: &Request, wall_ms: i64) -> Result<Outcome, BusError> {
         if request.v != PROTOCOL {
             return Ok(Outcome::Refused(invalid(format!(
@@ -124,10 +131,8 @@ impl Bus {
             ))));
         }
         let mut tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The hub's clock never runs backwards, across restarts included.
-        let now: i64 = tx.query_row("UPDATE clock SET now = max(now, ?1) RETURNING now", [wall_ms], |r| {
-            r.get(0)
-        })?;
+        let now = wall_ms;
+        set_clock(&tx, now)?;
         tx.execute("DELETE FROM leases WHERE expires_at <= ?1", [now])?;
         tx.execute("DELETE FROM turns WHERE keep_until <= ?1", [now])?;
         tx.execute(
@@ -176,6 +181,29 @@ impl Bus {
         tx.commit()?;
         Ok(outcome)
     }
+}
+
+/// Bring stored times to the wall clock. A clock set back takes every deadline back with it, so a
+/// lease keeps the time it had left, and what has ended stays ended. A clock set forward cannot be
+/// told from a hub that was down: leases and turns end.
+fn set_clock(tx: &Connection, now: i64) -> rusqlite::Result<()> {
+    let before: i64 = tx.query_row("SELECT now FROM clock", [], |r| r.get(0))?;
+    let step = now - before;
+    if step == 0 {
+        return Ok(());
+    }
+    tx.execute("UPDATE clock SET now = ?1", [now])?;
+    if step < 0 {
+        tx.execute("UPDATE leases SET expires_at = expires_at + ?1", [step])?;
+        tx.execute("UPDATE turns SET keep_until = keep_until + ?1", [step])?;
+        tx.execute("UPDATE places SET seen_at = seen_at + ?1", [step])?;
+        tx.execute("UPDATE agents SET status_at = ?1 WHERE status_at > ?1", [now])?;
+        tx.execute("UPDATE ops SET at = ?1 WHERE at > ?1", [now])?;
+    } else if step > DAY_MS {
+        // Nobody could resend anything meanwhile, so that time does not age an answer.
+        tx.execute("UPDATE ops SET at = at + ?1", [step])?;
+    }
+    Ok(())
 }
 
 fn remember(tx: &Connection, request: &Request, digest: &[u8], reply: &Reply, now: i64) -> Result<(), BusError> {
@@ -507,14 +535,18 @@ impl At<'_> {
             return Err(invalid("join with a session or a process, so the name has an owner").into());
         }
         let before = self.agent(channel, name)?;
+        let mut session = session;
         let last: i64 = self
             .tx
             .query_row("SELECT ifnull(max(seq), 0) FROM messages", [], |r| r.get(0))?;
         let (incarnation, resumed, direct, broadcast) = match &before {
             None => (1, false, last, last),
             Some(old) => {
-                let same_process = process.is_some() && old.process.as_ref() == process && old.place == self.place;
                 let same_session = session.is_some() && old.session.as_deref() == session;
+                let same_process = process.is_some() && old.process.as_ref() == process && old.place == self.place;
+                if same_process {
+                    session = session.or(old.session.as_deref());
+                }
                 let present = matches!(old.state, AgentState::Live | AgentState::Unknown);
                 if present && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
@@ -543,8 +575,11 @@ impl At<'_> {
                                  direct_cursor, broadcast_cursor)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'live', ?9, ?10, ?11)
              ON CONFLICT DO UPDATE SET incarnation = excluded.incarnation, place = excluded.place,
-                session = ifnull(excluded.session, session), pid = excluded.pid, started = excluded.started,
-                boot = excluded.boot, state = 'live', goal = ifnull(excluded.goal, goal)",
+                session = excluded.session, pid = excluded.pid, started = excluded.started,
+                boot = excluded.boot, state = 'live',
+                -- A successor takes over the name and its mail, not what its predecessor was doing.
+                goal = CASE WHEN ?12 THEN ifnull(excluded.goal, goal) ELSE excluded.goal END,
+                status = CASE WHEN ?12 THEN status END, status_at = CASE WHEN ?12 THEN status_at END",
             params![
                 channel,
                 name,
@@ -556,12 +591,14 @@ impl At<'_> {
                 process.map(|p| p.boot.as_str()),
                 goal,
                 direct,
-                broadcast
+                broadcast,
+                resumed
             ],
         )?;
         let unread = self.tx.query_row(
-            "SELECT count(*) FROM messages WHERE channel = ?1 AND sender <> ?2
-               AND ((recipient = ?2 AND seq > ?3) OR (recipient IS NULL AND seq > ?4))",
+            "SELECT (SELECT count(*) FROM messages WHERE channel = ?1 AND recipient = ?2 AND seq > ?3)
+                  + (SELECT count(*) FROM messages
+                     WHERE channel = ?1 AND recipient IS NULL AND seq > ?4 AND sender <> ?2)",
             params![channel, name, direct, broadcast],
             |r| r.get(0),
         )?;
@@ -712,38 +749,45 @@ impl At<'_> {
     fn inbox(&self, actor: &Actor, direct_only: bool, limit: u32) -> Step<Reply> {
         let me = self.speaker(actor)?;
         let limit = limit.clamp(1, 500) as usize;
+        // A broadcast is not news to its sender; a direct message to oneself is mail.
         let mut find = self.tx.prepare_cached(
-            "SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
-             WHERE channel = ?1 AND sender <> ?2
-               AND ((recipient = ?2 AND seq > ?3) OR (recipient IS NULL AND seq > ?4 AND NOT ?5))
-             ORDER BY seq LIMIT ?6",
+            "SELECT * FROM (
+                SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
+                WHERE channel = ?1 AND recipient = ?2 AND seq > ?3 ORDER BY seq LIMIT ?6)
+             UNION ALL
+             SELECT * FROM (
+                SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
+                WHERE channel = ?1 AND recipient IS NULL AND seq > ?4 AND sender <> ?2 AND NOT ?5
+                ORDER BY seq LIMIT ?6)
+             ORDER BY seq",
         )?;
-        let mut messages: Vec<Message> = find
-            .query_map(
-                params![
-                    actor.channel,
-                    actor.name,
-                    me.direct_cursor,
-                    me.broadcast_cursor,
-                    direct_only,
-                    limit as i64 + 1
-                ],
-                |r| {
-                    Ok(Message {
-                        seq: r.get(0)?,
-                        at: r.get(1)?,
-                        kind: kind_from(&r.get::<_, String>(2)?),
-                        from: r.get(3)?,
-                        to: r.get(4)?,
-                        re: r.get(5)?,
-                        body: r.get(6)?,
-                        session: r.get(7)?,
-                    })
-                },
-            )?
-            .collect::<Result<_, _>>()?;
-        let more = messages.len() > limit;
-        messages.truncate(limit);
+        let mut rows = find.query(params![
+            actor.channel,
+            actor.name,
+            me.direct_cursor,
+            me.broadcast_cursor,
+            direct_only,
+            limit as i64 + 1
+        ])?;
+        let (mut messages, mut bytes, mut more) = (Vec::new(), 0, false);
+        while let Some(r) = rows.next()? {
+            let message = Message {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                kind: kind_from(&r.get::<_, String>(2)?),
+                from: r.get(3)?,
+                to: r.get(4)?,
+                re: r.get(5)?,
+                body: r.get(6)?,
+                session: r.get(7)?,
+            };
+            bytes += serde_json::to_string(&message)?.len();
+            if messages.len() == limit || (bytes > PAGE_BYTES && !messages.is_empty()) {
+                more = true;
+                break;
+            }
+            messages.push(message);
+        }
         Ok(Reply::Inbox { messages, more })
     }
 
@@ -784,8 +828,8 @@ impl At<'_> {
             );
         } else {
             self.tx.execute(
-                "UPDATE turns SET keep_until = ?3 WHERE channel = ?1 AND name = ?2",
-                params![channel, me, self.now + QUEUE_KEEP_MS],
+                "UPDATE turns SET keep_until = ?3, intent = ?4 WHERE channel = ?1 AND name = ?2",
+                params![channel, me, self.now + QUEUE_KEEP_MS, intent],
             )?;
         }
 
@@ -969,11 +1013,12 @@ impl At<'_> {
                 waiting,
             });
         }
+        // `+seq` keeps SQLite to the index of open questions; in `seq` order it would read every message.
         let open_asks = self
             .tx
             .prepare(
                 "SELECT channel, seq, sender, recipient, at, body FROM messages
-                 WHERE ask_state = 'open' AND (?1 IS NULL OR channel = ?1) ORDER BY seq",
+                 WHERE ask_state = 'open' AND (?1 IS NULL OR channel = ?1) ORDER BY +seq",
             )?
             .query_map([channel], |r| {
                 Ok(OpenAsk {
@@ -986,13 +1031,20 @@ impl At<'_> {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        Ok(Overview {
+        let mut overview = Overview {
             now: self.now,
             places,
             agents,
             leases,
             open_asks,
-        })
+        };
+        for longest in [1_000, 200, 60] {
+            if serde_json::to_vec(&overview)?.len() <= OVERVIEW_BYTES {
+                break;
+            }
+            shorten(&mut overview, longest);
+        }
+        Ok(overview)
     }
 }
 
@@ -1042,62 +1094,49 @@ impl Queue {
             .collect()
     }
 
-    /// Agents that asked before `name` did for something it also waits for.
-    fn ahead(&self, name: &str) -> BTreeSet<(&str, &str)> {
-        let Some(mine) = self.turns.get(name) else {
-            return BTreeSet::new();
-        };
-        let needs: BTreeSet<&String> = self.needs(name).collect();
-        self.turns
-            .iter()
-            .filter(|(other, turn)| other.as_str() != name && turn.id < mine.id)
-            .flat_map(|(other, _)| {
-                self.needs(other)
-                    .filter(|r| needs.contains(r))
-                    .map(|r| (r.as_str(), other.as_str()))
-            })
-            .collect()
-    }
-
-    /// Whether `from` waits on `to`, through any chain of holders and earlier turns.
-    fn waits_on(&self, from: &str, to: &str) -> bool {
-        let mut seen = BTreeSet::from([from]);
-        let mut stack = vec![from];
-        while let Some(name) = stack.pop() {
-            for next in self
-                .holders(name)
-                .into_iter()
-                .chain(self.ahead(name).into_iter().map(|(_, other)| other))
-            {
-                if next == to {
-                    return true;
-                }
-                if seen.insert(next) {
-                    stack.push(next);
-                }
+    /// Everyone waiting, in the order they are served: the order they asked, except that an agent
+    /// holding what an earlier one waits for comes just before it. So everyone waits only for agents
+    /// earlier in this one order, or for a holder that waits for nobody, and never in a circle.
+    fn serving_order(&self) -> Vec<&str> {
+        fn place<'q>(queue: &'q Queue, name: &'q str, placed: &mut BTreeSet<&'q str>, order: &mut Vec<&'q str>) {
+            if !queue.turns.contains_key(name) || !placed.insert(name) {
+                return;
             }
+            let mut first: Vec<&str> = queue.holders(name).into_iter().collect();
+            first.sort_by_key(|holder| queue.turns.get(*holder).map(|turn| turn.id));
+            for holder in first {
+                place(queue, holder, placed, order);
+            }
+            order.push(name);
         }
-        false
+        let mut asked: Vec<(i64, &str)> = self.turns.iter().map(|(name, turn)| (turn.id, name.as_str())).collect();
+        asked.sort_unstable();
+        let (mut placed, mut order) = (BTreeSet::new(), Vec::with_capacity(asked.len()));
+        for (_, name) in asked {
+            place(self, name, &mut placed, &mut order);
+        }
+        order
     }
 
-    /// `(resource, agent, holds)` for each thing between `name` and its grant. An earlier turn that
-    /// itself waits on `name` is passed over: making `name` wait for it would stop both.
+    /// `(resource, agent, holds)` for each thing between `name` and its grant.
     fn blockers(&self, name: &str) -> Vec<(String, String, bool)> {
-        let mut found: Vec<_> = self
-            .needs(name)
-            .filter_map(|r| self.holder.get(r).map(|holder| (r.clone(), holder.clone(), true)))
+        let needs: BTreeSet<&String> = self.needs(name).collect();
+        let mut found: Vec<_> = needs
+            .iter()
+            .filter_map(|r| self.holder.get(*r).map(|holder| ((*r).clone(), holder.clone(), true)))
             .collect();
-        found.extend(
-            self.ahead(name)
-                .into_iter()
-                .filter(|(_, other)| !self.waits_on(other, name))
-                .map(|(resource, other)| (resource.to_owned(), other.to_owned(), false)),
-        );
+        let held = found.len();
+        for other in self.serving_order().into_iter().take_while(|other| *other != name) {
+            let shared = self.needs(other).filter(|r| needs.contains(r));
+            found.extend(shared.map(|r| (r.clone(), other.to_owned(), false)));
+        }
+        found[held..].sort_unstable();
         found
     }
 
     /// The other agents in a circle of holders through `name`, each waiting for what the next holds.
-    /// Earlier turns cannot close such a circle, since [`Self::blockers`] passes over them.
+    /// Only the one asking can close such a circle, since whoever is granted something waits for
+    /// nothing; and [`Self::serving_order`] rules out every other kind.
     fn held_in_a_circle(&self, name: &str) -> Vec<String> {
         fn walk<'q>(
             queue: &'q Queue,
@@ -1151,6 +1190,19 @@ fn distinct(resources: &[String]) -> Result<Vec<String>, Refusal> {
     Ok(resources.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect())
 }
 
+/// Cut every free text to `longest` bytes, marked with an ellipsis.
+fn shorten(overview: &mut Overview, longest: usize) {
+    let agents = overview.agents.iter_mut().flat_map(|a| [&mut a.goal, &mut a.status]);
+    let leases = overview.leases.iter_mut().map(|l| &mut l.lease.intent);
+    let asks = overview.open_asks.iter_mut().map(|q| &mut q.body);
+    for text in agents.chain(leases).flatten().chain(asks) {
+        if text.len() > longest {
+            text.truncate(text.floor_char_boundary(longest));
+            text.push('…');
+        }
+    }
+}
+
 fn check_ttl(ttl_ms: i64) -> Result<i64, Refusal> {
     if (1..=MAX_TTL_MS).contains(&ttl_ms) {
         Ok(ttl_ms)
@@ -1197,5 +1249,7 @@ fn kind_from(name: &str) -> MessageKind {
     }
 }
 
+#[cfg(test)]
+mod against_model;
 #[cfg(test)]
 mod tests;
