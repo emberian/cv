@@ -18,6 +18,7 @@ use super::place::{process_of, Reach, Timing, TIMING};
 use super::serve::Seat;
 use super::wire::{Frame, Lines, MAX_LINE};
 use super::*;
+use crate::lanes::TurnWatch;
 
 /// Patience for things that should take milliseconds, on a machine that is busy with builds.
 const SOON: Duration = Duration::from_secs(20);
@@ -181,6 +182,7 @@ impl Agent {
             session: None,
             process: Some(process),
             goal: None,
+            conversation: Conversation::Main,
         };
         match self.client.call(op).unwrap() {
             Answer::Hub(Outcome::Ok(Reply::Joined { actor, .. })) => self.actor = Some(actor),
@@ -227,7 +229,12 @@ impl Agent {
         self.mail().into_iter().map(|m| m.body).collect()
     }
     fn reaches_hub(&mut self) -> bool {
-        self.client.call(Op::Overview { channel: None }).is_ok()
+        self.client
+            .call(Op::Overview {
+                channel: None,
+                ended: false,
+            })
+            .is_ok()
     }
 }
 
@@ -621,7 +628,10 @@ fn a_client_that_stalls_holds_up_nobody() {
         half.write_all(br#"{"v":1,"id":1,"place":"#).unwrap();
         let mut deaf = connect();
         deaf.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
-        let line = line(Op::Overview { channel: None });
+        let line = line(Op::Overview {
+            channel: None,
+            ended: false,
+        });
         let began = Instant::now();
         while deaf.write_all(&line).is_ok() {
             assert!(began.elapsed() < SOON, "the server never stopped reading");
@@ -743,4 +753,120 @@ fn a_directory_or_socket_that_is_something_else_is_left_alone() {
     fs::write(home.bus().join("hub.sock"), "notes").unwrap();
     assert!(seat.listen().is_err());
     assert_eq!(fs::read(home.bus().join("hub.sock")).unwrap(), b"notes");
+}
+
+/// What a Claude Code transcript gains when a turn begins and ends.
+fn add(transcript: &Path, line: &str) {
+    let mut file = File::options().append(true).create(true).open(transcript).unwrap();
+    let at = chrono::Utc::now().to_rfc3339();
+    writeln!(file, "{}", line.replace("NOW", &at)).unwrap();
+}
+const GO_ON: &str = r#"{"type":"user","timestamp":"NOW","isMeta":true,"message":{"role":"user","content":"go on"}}"#;
+const OVER: &str = r#"{"type":"assistant","timestamp":"NOW","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}"#;
+
+#[test]
+fn a_place_tells_how_the_turns_stand_and_an_outage_repeats_nothing() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let process = process_of(std::process::id().into()).unwrap();
+    let mut asker = home.joined("asker");
+    let (parent, own) = (home.0.join("parent.jsonl"), home.0.join("own.jsonl"));
+    add(&parent, GO_ON);
+    add(&own, GO_ON);
+    let file = joined::file(&home.bus(), process.pid, process.started);
+    let mut client = home.client().client;
+    let mut join = |name: &str, conversation: Conversation, watch: TurnWatch| {
+        joined::change(&home.bus(), &file, |all| {
+            let op = Op::Join {
+                channel: "c".into(),
+                name: name.into(),
+                session: Some("s".into()),
+                process: Some(process.clone()),
+                goal: None,
+                conversation,
+            };
+            let Answer::Hub(Outcome::Ok(Reply::Joined { actor, .. })) = client.call(op)? else {
+                panic!()
+            };
+            all.push(joined::Joined {
+                actor,
+                session: None,
+                agent: None,
+                joined_at: hub::now_ms(),
+                queued: None,
+                watch: Some(watch),
+            });
+            Ok(())
+        })
+        .unwrap();
+    };
+    let claude = crate::ir::Harness::Claude;
+    join(
+        "main",
+        Conversation::Main,
+        TurnWatch::from_now(claude, parent.clone(), None),
+    );
+    let watch = TurnWatch::from_now(claude, own.clone(), Some(("id".into(), parent.clone())));
+    join("child", Conversation::Sub("id".into()), watch);
+
+    let state = |name: &str| {
+        let op = Op::Agents {
+            channel: "c".into(),
+            names: vec![name.into()],
+        };
+        match home.client().client.call(op) {
+            Ok(Answer::Hub(Outcome::Ok(Reply::Agents { agents }))) => Some(agents[0].state),
+            _ => None,
+        }
+    };
+    let becomes = |name: &str, what: AgentState| until(&format!("{name} is {what:?}"), || state(name) == Some(what));
+    // The one that no transcript shows. The two that are watched never look like that.
+    becomes("asker", AgentState::Unseen);
+    assert_eq!(
+        (state("main"), state("child")),
+        (Some(AgentState::Live), Some(AgentState::Live))
+    );
+
+    let ask = Op::Ask {
+        actor: asker.actor(),
+        to: "child".into(),
+        body: "which one?".into(),
+    };
+    asker.client.call(ask).unwrap();
+    while asker.client.changed(Duration::from_millis(300)).unwrap() {}
+    add(&own, OVER);
+    assert!(asker.client.changed(SOON).unwrap(), "a stop wakes a waiter");
+    becomes("child", AgentState::Stopped);
+    assert_eq!(asker.mail().len(), 1);
+
+    // Both go away. Meanwhile it works and stops again, which nobody needs to hear of.
+    place.kill();
+    hub.kill();
+    add(&own, GO_ON);
+    add(&own, OVER);
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    until("the place is linked", || state("child").is_some());
+    thread::sleep(3 * QUICK.beat);
+    assert_eq!((state("child"), asker.mail().len()), (Some(AgentState::Stopped), 1));
+
+    add(&own, GO_ON);
+    becomes("child", AgentState::Live);
+    // Its turn limit shows only in the parent's transcript.
+    add(
+        &parent,
+        r#"{"type":"user","timestamp":"NOW","message":{"role":"user","content":[]},"toolUseResult":{"status":"completed","agentId":"id"}}"#,
+    );
+    becomes("child", AgentState::Stopped);
+    assert_eq!(state("main"), Some(AgentState::Live));
+
+    add(&own, GO_ON);
+    becomes("child", AgentState::Live);
+    add(&own, "no record at all");
+    becomes("child", AgentState::Unseen);
+    add(&own, OVER);
+    becomes("child", AgentState::Stopped);
+    fs::remove_file(&own).unwrap();
+    becomes("child", AgentState::Unseen);
 }

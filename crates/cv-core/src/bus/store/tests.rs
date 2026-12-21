@@ -64,7 +64,10 @@ impl World {
         }
     }
     fn state(&mut self, name: &str) -> AgentState {
-        match self.ok(Op::Overview { channel: None }) {
+        match self.ok(Op::Overview {
+            channel: None,
+            ended: false,
+        }) {
             Reply::Overview(o) => o.agents.into_iter().find(|a| a.name == name).unwrap().state,
             other => panic!("{other:?}"),
         }
@@ -85,6 +88,7 @@ fn join(name: &str, session: &str, pid: i64) -> Op {
         session: Some(session.into()),
         process: Some(process(pid)),
         goal: None,
+        conversation: Conversation::Main,
     }
 }
 fn lock(who: &Actor, resources: &[&str]) -> Op {
@@ -227,11 +231,29 @@ fn a_dead_process_gives_up_its_leases_and_its_questions_bounce() {
         started: 999,
         ..process(2)
     };
-    w.at("hbox", Op::Presence { dead: vec![reused] });
-    w.at("mac", Op::Presence { dead: vec![process(2)] });
+    w.at(
+        "hbox",
+        Op::Presence {
+            dead: vec![reused],
+            turns: None,
+        },
+    );
+    w.at(
+        "mac",
+        Op::Presence {
+            dead: vec![process(2)],
+            turns: None,
+        },
+    );
     assert_eq!(w.state("b"), AgentState::Live);
 
-    w.at("hbox", Op::Presence { dead: vec![process(2)] });
+    w.at(
+        "hbox",
+        Op::Presence {
+            dead: vec![process(2)],
+            turns: None,
+        },
+    );
     assert_eq!(w.state("b"), AgentState::Gone);
     fence(&w.lock(&a, &["x"]));
     let mail = w.inbox(&a);
@@ -280,7 +302,13 @@ fn a_silent_place_is_unknown_and_its_leases_run_to_their_ttl() {
         }
     ));
     assert_eq!(w.inbox(&a).len(), 0);
-    w.at("hbox", Op::Presence { dead: vec![] });
+    w.at(
+        "hbox",
+        Op::Presence {
+            dead: vec![],
+            turns: None,
+        },
+    );
     assert_eq!(w.state("b"), AgentState::Live);
 }
 
@@ -321,6 +349,7 @@ fn a_question_stays_open_until_its_answer() {
     };
     let open = |w: &mut World| match w.ok(Op::Overview {
         channel: Some("c".into()),
+        ended: false,
     }) {
         Reply::Overview(o) => o.open_asks.len(),
         other => panic!("{other:?}"),
@@ -480,7 +509,10 @@ fn a_clock_set_far_ahead_and_back_leaves_no_lease_that_never_ends() {
     assert_eq!(w.send("mac", "sent", say(&a, Some("b"), "hello")), sent);
     let ahead = fence(&w.lock(&a, &["x"]));
     w.now += 4_000;
-    w.ok(Op::Overview { channel: None });
+    w.ok(Op::Overview {
+        channel: None,
+        ended: false,
+    });
     w.now -= YEAR;
     // It has the 6 s it had left, no more and no less.
     assert_eq!(blockers(&w.lock(&b, &["x"])), [("a", true)]);
@@ -519,6 +551,7 @@ fn a_successor_does_not_speak_for_its_predecessor() {
         session: session.map(Into::into),
         process: Some(process(pid)),
         goal: None,
+        conversation: Conversation::Main,
     };
     let Reply::Joined { actor, resumed, .. } = w.ok(unnamed(None, 8)) else {
         panic!()
@@ -526,7 +559,10 @@ fn a_successor_does_not_speak_for_its_predecessor() {
     assert!(!resumed);
     w.ok(say(&actor, Some("b"), "hello"));
     assert_eq!(w.inbox(&b)[0].session, None);
-    let Reply::Overview(o) = w.ok(Op::Overview { channel: None }) else {
+    let Reply::Overview(o) = w.ok(Op::Overview {
+        channel: None,
+        ended: false,
+    }) else {
         panic!()
     };
     assert_eq!((&o.agents[0].session, &o.agents[0].status), (&None, &None));
@@ -596,7 +632,10 @@ fn an_overview_of_long_texts_is_cut_to_fit_a_line() {
                 text: text.clone(),
             });
         }
-        let Reply::Overview(o) = w.ok(Op::Overview { channel: None }) else {
+        let Reply::Overview(o) = w.ok(Op::Overview {
+            channel: None,
+            ended: false,
+        }) else {
             panic!()
         };
         assert!(serde_json::to_string(&o).unwrap().len() < 1 << 20);
@@ -604,4 +643,263 @@ fn an_overview_of_long_texts_is_cut_to_fit_a_line() {
     };
     assert_eq!(shown(&mut w, 1..3).len(), MAX_BODY_BYTES);
     assert_eq!(shown(&mut w, 3..20), format!("{}…", "é".repeat(500)));
+}
+
+/// A main conversation and its sub-agents, all in process 1 on `mac`, and what the place says of them.
+fn conversation(w: &mut World, name: &str, conversation: Conversation) -> Actor {
+    let op = Op::Join {
+        channel: "c".into(),
+        name: name.into(),
+        session: Some("s".into()),
+        process: Some(process(1)),
+        goal: None,
+        conversation,
+    };
+    match w.at("mac", op) {
+        Outcome::Ok(Reply::Joined { actor, .. }) => actor,
+        other => panic!("{other:?}"),
+    }
+}
+fn sub(w: &mut World, name: &str) -> Actor {
+    conversation(w, name, Conversation::Sub(format!("id-of-{name}")))
+}
+fn turns(w: &mut World, working: &[&Actor], stopped: &[&Actor]) -> bool {
+    let list = |of: &[&Actor]| of.iter().map(|a| (*a).clone()).collect();
+    let turns = Some(Turns {
+        working: list(working),
+        stopped: list(stopped),
+    });
+    match w.at("mac", Op::Presence { dead: vec![], turns }) {
+        Outcome::Ok(Reply::Present { changed, .. }) => changed,
+        other => panic!("{other:?}"),
+    }
+}
+fn notices(w: &mut World, who: &Actor) -> Vec<String> {
+    let mail = w.inbox(who).into_iter();
+    mail.filter(|m| m.kind == MessageKind::Notice).map(|m| m.body).collect()
+}
+
+#[test]
+fn a_stop_is_told_once_to_the_asker_and_once_to_whoever_can_resume_it() {
+    let mut w = World::new();
+    let asker = w.join("hbox", "asker", 9);
+    let main = conversation(&mut w, "main", Conversation::Main);
+    let child = sub(&mut w, "child");
+    w.ok(ask(&asker, "child"));
+    w.lock(&child, &["x"]);
+    assert!(turns(&mut w, &[&main], &[&child]));
+    assert_eq!(w.state("child"), AgentState::Stopped);
+    for (who, says) in [(&asker, "main can resume it"), (&main, "SendMessage to id-of-child")] {
+        let told = notices(&mut w, who);
+        assert!(told.len() == 1 && told[0].contains(says), "{told:?}");
+    }
+    // Nothing it held or was asked is lost, and its own calls do not make it work.
+    assert_eq!(blockers(&w.lock(&asker, &["x"])), [("child", true)]);
+    assert_eq!(w.inbox(&child).len(), 1);
+    assert_eq!(w.state("child"), AgentState::Stopped);
+    // The same again, and more mail, tell nobody twice.
+    assert!(!turns(&mut w, &[&main], &[&child]));
+    assert!(matches!(
+        w.ok(say(&asker, Some("child"), "well?")),
+        Reply::Sent {
+            recipient: Some(AgentState::Stopped),
+            waker: Some(Waker {
+                state: AgentState::Live,
+                ..
+            }),
+            ..
+        }
+    ));
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (1, 1));
+
+    // It works, and stops again: the asker knows already, but it must be woken again.
+    turns(&mut w, &[&main, &child], &[]);
+    turns(&mut w, &[&main], &[&child]);
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (1, 2));
+    // Its parent's own words are no news to the parent.
+    turns(&mut w, &[&main, &child], &[]);
+    w.ok(Op::Ack {
+        actor: child.clone(),
+        through: i64::MAX,
+        direct_only: false,
+    });
+    w.ok(Op::Reply {
+        actor: child.clone(),
+        ask: 1,
+        body: "the left one".into(),
+    });
+    turns(&mut w, &[&main], &[&child]);
+    assert_eq!(notices(&mut w, &main).len(), 2, "nothing waits for it");
+    w.ok(say(&main, Some("child"), "go on"));
+    assert_eq!(notices(&mut w, &main).len(), 2);
+}
+
+#[test]
+fn what_a_place_cannot_read_does_not_look_live() {
+    let mut w = World::new();
+    let (main, child) = (conversation(&mut w, "main", Conversation::Main), sub(&mut w, "child"));
+    w.at(
+        "mac",
+        Op::Presence {
+            dead: vec![],
+            turns: None,
+        },
+    );
+    assert_eq!(
+        w.state("child"),
+        AgentState::Live,
+        "a place that has not looked says nothing"
+    );
+    turns(&mut w, &[&main], &[]);
+    assert_eq!(w.state("child"), AgentState::Unseen);
+    // An old look at an earlier incarnation is no look at this one.
+    let old = Actor {
+        incarnation: child.incarnation - 1,
+        ..child.clone()
+    };
+    turns(&mut w, &[&main, &old], &[]);
+    assert_eq!(w.state("child"), AgentState::Unseen);
+    // Dead is dead, however its turn stood.
+    turns(&mut w, &[&main], &[&child]);
+    w.at(
+        "mac",
+        Op::Presence {
+            dead: vec![process(1)],
+            turns: None,
+        },
+    );
+    assert_eq!(w.state("child"), AgentState::Gone);
+}
+
+#[test]
+fn a_sub_agent_cannot_resume_as_its_sibling_or_its_parent() {
+    let mut w = World::new();
+    let main = conversation(&mut w, "main", Conversation::Main);
+    sub(&mut w, "child");
+    for (name, conversation) in [
+        ("child", Conversation::Sub("id-of-other".into())),
+        ("main", Conversation::Sub("id-of-child".into())),
+        ("child", Conversation::Main),
+        ("child", Conversation::Unknown),
+    ] {
+        // From the same process, and from a new one that resumed the session.
+        for pid in [1, 2] {
+            let op = Op::Join {
+                channel: "c".into(),
+                name: name.into(),
+                session: Some("s".into()),
+                process: Some(process(pid)),
+                goal: None,
+                conversation: conversation.clone(),
+            };
+            assert!(matches!(w.refused(op), Refusal::NameTaken { .. }), "{name}");
+        }
+    }
+    assert_eq!(conversation(&mut w, "main", Conversation::Main), main);
+}
+
+#[test]
+fn a_main_conversation_that_stops_has_nobody_to_wake_it() {
+    let mut w = World::new();
+    let (main, other) = (
+        conversation(&mut w, "main", Conversation::Main),
+        w.join("mac", "other", 2),
+    );
+    w.ok(ask(&other, "main"));
+    turns(&mut w, &[&other], &[&main]);
+    assert!(notices(&mut w, &other)[0].contains("nobody on the bus can resume it"));
+    assert_eq!(notices(&mut w, &main).len(), 0);
+    assert!(matches!(
+        w.ok(say(&other, Some("main"), "hello")),
+        Reply::Sent { waker: None, .. }
+    ));
+}
+
+#[test]
+fn who_ended_over_a_day_ago_is_counted_and_not_listed() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    w.ok(Op::Done {
+        actor: a,
+        summary: "landed".into(),
+    });
+    let seen = |w: &mut World, ended| match w.ok(Op::Overview { channel: None, ended }) {
+        Reply::Overview(o) => (o.agents.len(), o.hidden),
+        other => panic!("{other:?}"),
+    };
+    w.now += ENDED_SHOWN_MS - 1;
+    assert_eq!(seen(&mut w, false), (2, 0));
+    w.now += 1;
+    assert_eq!(seen(&mut w, false), (1, 1));
+    assert_eq!(seen(&mut w, true), (2, 0));
+    // Someone who waits for it still learns that it ended.
+    let op = Op::Agents {
+        channel: "c".into(),
+        names: vec!["a".into(), "nobody".into()],
+    };
+    let Reply::Agents { agents } = w.ok(op) else { panic!() };
+    assert_eq!((agents.len(), agents[0].state), (1, AgentState::Done));
+    // An agent that is still here is listed however long it has been silent.
+    assert_eq!(w.state(&b.name), AgentState::Live);
+}
+
+#[test]
+fn an_overview_of_thousands_leaves_out_the_first_that_ended() {
+    let mut w = World::new();
+    for pid in 1..=4_000 {
+        let actor = w.join("mac", &format!("agent-with-a-name-of-usual-length-{pid}"), pid);
+        w.now += 1;
+        if pid % 10 != 0 {
+            w.ok(Op::Done {
+                actor,
+                summary: "landed ".repeat(20),
+            });
+        }
+    }
+    let Reply::Overview(o) = w.ok(Op::Overview {
+        channel: None,
+        ended: true,
+    }) else {
+        panic!()
+    };
+    assert!(serde_json::to_string(&o).unwrap().len() < 1 << 20);
+    assert_eq!(o.agents.iter().filter(|a| a.ended_at.is_none()).count(), 400);
+    assert!(o.hidden > 0 && o.agents.len() as i64 + o.hidden == 4_000);
+}
+
+#[test]
+fn an_answer_that_will_never_come_wakes_a_stopped_asker_through_its_own_parent() {
+    let mut w = World::new();
+    // The process went on to another session: its first main conversation is still the parent.
+    let main = conversation(&mut w, "z-main", Conversation::Main);
+    let later = w.join("mac", "a-later", 1);
+    let child = sub(&mut w, "child");
+    let other = w.join("mac", "other", 2);
+    w.ok(ask(&child, "other"));
+    turns(&mut w, &[&main, &later, &other], &[&child]);
+    assert_eq!(notices(&mut w, &main).len(), 0);
+    w.at(
+        "mac",
+        Op::Presence {
+            dead: vec![process(2)],
+            turns: None,
+        },
+    );
+    assert_eq!((notices(&mut w, &main).len(), notices(&mut w, &later).len()), (1, 0));
+
+    // Last words that arrive after the end do not move it.
+    let ended_at = |w: &mut World| match w.ok(Op::Overview {
+        channel: None,
+        ended: true,
+    }) {
+        Reply::Overview(o) => o.agents.into_iter().find(|a| a.name == "other").unwrap().ended_at,
+        other => panic!("{other:?}"),
+    };
+    let ended = ended_at(&mut w);
+    w.now += 5_000;
+    w.ok(Op::Done {
+        actor: other,
+        summary: "landed".into(),
+    });
+    assert_eq!(ended_at(&mut w), ended);
 }

@@ -934,14 +934,9 @@ pub trait Adapter: Send + Sync {
         Ok(None)
     }
 
-    /// The same for a sub-agent, as its parent's transcript tells it: ends that leave no trace in the
-    /// sub-agent's own. Default: the parent does not say.
-    fn turn_by_parent(
-        &self,
-        _parent: &std::path::Path,
-        _agent: &str,
-        _from: u64,
-    ) -> Result<Option<crate::lanes::Turn>> {
+    /// The sub-agents that `parent` shows as having returned, in what was written after byte `from`:
+    /// some ends leave no trace in the sub-agent's own transcript. Default: the parent does not say.
+    fn returned_agents(&self, _parent: &std::path::Path, _from: u64) -> Result<Option<crate::lanes::Returned>> {
         Ok(None)
     }
 

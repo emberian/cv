@@ -394,8 +394,15 @@ impl Adapter for Claude {
         turn(transcript, from, own_turn).map(Some)
     }
 
-    fn turn_by_parent(&self, parent: &Path, agent: &str, from: u64) -> Result<Option<crate::lanes::Turn>> {
-        turn(parent, from, |head| returned_agent(head, agent)).map(Some)
+    fn returned_agents(&self, parent: &Path, from: u64) -> Result<Option<crate::lanes::Returned>> {
+        let mut agents = Vec::new();
+        let read_to = said_after(parent, from, |record, end| {
+            if let Some((head, at)) = record {
+                agents.extend(returned_agent(head)?.map(|agent| (agent, end, at)));
+            }
+            Ok(())
+        })?;
+        Ok(Some(crate::lanes::Returned { read_to, agents }))
     }
 
     fn task_notices(&self, parent: &SessionRef) -> Result<std::collections::HashMap<String, TaskNotice>> {
@@ -1738,31 +1745,51 @@ pub fn subagent_end(path: &std::path::Path) -> Result<SubagentEnd> {
 
 /// The last record after `from` of which `says` tells whether a turn was over with it.
 fn turn(path: &Path, from: u64, says: impl Fn(&record::Head) -> Result<Option<bool>>) -> Result<crate::lanes::Turn> {
-    let mut turn = crate::lanes::Turn {
-        read_to: from,
-        last: None,
-    };
+    let (mut last, mut unread) = (None, None);
+    let read_to = said_after(path, from, |record, end| {
+        match record {
+            Some((head, at)) => {
+                if let Some(over) = says(head)? {
+                    (last, unread) = (Some((at, over)), None);
+                }
+            }
+            None => unread = Some(end),
+        }
+        Ok(())
+    })?;
+    Ok(crate::lanes::Turn { read_to, last, unread })
+}
+
+/// Give `each` every whole record after `from` that has a time, with that time, or `None` for one that
+/// is no record; and the byte it ends at. Returns where the next read starts.
+fn said_after(
+    path: &Path,
+    from: u64,
+    mut each: impl FnMut(Option<(&record::Head, DateTime<Utc>)>, u64) -> Result<()>,
+) -> Result<u64> {
+    let mut read_to = from;
     jsonl::Read::open(path)?.lines(from, |line| {
         // A record still being written is read when it is whole.
         if !line.complete {
             return Ok(Flow::Stop);
         }
-        turn.read_to = line.end;
+        read_to = line.end;
+        if line.view.is_none() && !line.blank {
+            each(None, line.end)?;
+        }
         let head = line
             .view
             .map(|view| record::Head::parse(view, record::Demand::Turn))
             .transpose()?
             .flatten();
         if let Some(head) = head {
-            if let Some(over) = says(&head)? {
-                if let Some(at) = head.top.string("timestamp")?.as_deref().and_then(parse_ts) {
-                    turn.last = Some((at, over));
-                }
+            if let Some(at) = head.top.string("timestamp")?.as_deref().and_then(parse_ts) {
+                each(Some((&head, at)), line.end)?;
             }
         }
         Ok(Flow::Continue)
     })?;
-    Ok(turn)
+    Ok(read_to)
 }
 
 /// Seen with 2.1.354, where hooks tell only of the first: a turn ends with a reply that asks for no
@@ -1819,17 +1846,18 @@ fn own_turn(head: &record::Head) -> Result<Option<bool>> {
     ))
 }
 
-/// A foreground `Agent` call that came back. At its turn limit a sub-agent's own transcript just ends.
-fn returned_agent(head: &record::Head, agent: &str) -> Result<Option<bool>> {
+/// The agent of a foreground `Agent` call that came back. At its turn limit a sub-agent's own transcript just ends.
+fn returned_agent(head: &record::Head) -> Result<Option<String>> {
     let Some(result) = head.top.get("toolUseResult").filter(|_| head.ty == "user") else {
         return Ok(None);
     };
     let Some(fields) = super::store::document::Fields::parse(result, &["status", "agentId"])? else {
         return Ok(None);
     };
-    let returned =
-        fields.string("agentId")?.as_deref() == Some(agent) && fields.string("status")?.as_deref() == Some("completed");
-    Ok(returned.then_some(true))
+    if fields.string("status")?.as_deref() != Some("completed") {
+        return Ok(None);
+    }
+    fields.string("agentId")
 }
 
 /// Scan a parent transcript for `<task-notification>` records and reduce them to the last notice

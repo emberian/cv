@@ -151,7 +151,10 @@ mod tests {
                 op_id: "a".into(),
                 spooled: true,
                 said_at: Some(5),
-                op: Op::Overview { channel: None },
+                op: Op::Overview {
+                    channel: None,
+                    ended: false,
+                },
             }),
             Frame::Response(Response {
                 id: 3,

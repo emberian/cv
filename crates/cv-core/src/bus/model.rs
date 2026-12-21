@@ -8,6 +8,8 @@ pub const MAX_TTL_MS: i64 = 3_600_000;
 pub const QUEUE_KEEP_MS: i64 = 60_000;
 /// A place unheard for this long is `Silent`: its agents are unknown, not dead.
 pub const PLACE_SILENT_MS: i64 = 30_000;
+/// An agent that ended leaves the default overview after this long.
+pub const ENDED_SHOWN_MS: i64 = 86_400_000;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +47,7 @@ pub enum Outcome {
 
 /// One agent in one channel. `incarnation` rises when the name is taken up by a new process, so an
 /// operation from the previous one is refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Actor {
     pub channel: String,
     pub name: String,
@@ -60,6 +62,27 @@ pub struct Process {
     pub boot: String,
 }
 
+/// Which conversation of its harness session an agent is. A sub-agent shares process and session with
+/// its parent, so a name is resumed only by the same conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conversation {
+    Main,
+    /// A sub-agent, by the harness's own id: what its parent resumes it with.
+    Sub(String),
+    /// Nothing told the caller which one it was.
+    #[default]
+    Unknown,
+}
+
+/// What a place read in its agents' transcripts. An agent of that place in neither list is
+/// [`AgentState::Unseen`]: what cannot be read must not pass for work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turns {
+    pub working: Vec<Actor>,
+    pub stopped: Vec<Actor>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -70,6 +93,8 @@ pub enum Op {
         session: Option<String>,
         process: Option<Process>,
         goal: Option<String>,
+        #[serde(default)]
+        conversation: Conversation,
     },
     /// Say where the work stands. Replaces the last status.
     Status {
@@ -137,19 +162,31 @@ pub enum Op {
         resource: String,
         fence: i64,
     },
-    /// From the place itself: it is here, and these processes of its agents have ended.
+    /// From the place itself: it is here, these processes of its agents have ended, and this is how
+    /// the turns of the others stand. `turns: None` says it has not looked, and changes nothing.
     Presence {
         dead: Vec<Process>,
+        turns: Option<Turns>,
     },
+    /// `ended`: also the agents that ended over [`ENDED_SHOWN_MS`] ago.
     Overview {
         channel: Option<String>,
+        ended: bool,
+    },
+    /// The rows of these agents, whenever they ended.
+    Agents {
+        channel: String,
+        names: Vec<String>,
     },
 }
 
 impl Op {
     /// Operations that change nothing are answered afresh when resent.
     pub fn is_read(&self) -> bool {
-        matches!(self, Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. })
+        matches!(
+            self,
+            Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. } | Op::Agents { .. }
+        )
     }
     /// Who says what. Only these may wait in a place's spool while the hub is unreachable. A lock may
     /// not: nobody can promise it.
@@ -177,6 +214,8 @@ pub enum Reply {
     Sent {
         seq: i64,
         recipient: Option<AgentState>,
+        /// Who can resume a recipient that has stopped.
+        waker: Option<Waker>,
     },
     Inbox {
         messages: Vec<Message>,
@@ -205,6 +244,8 @@ pub enum Reply {
     /// Where the live agents of the place that asked are running, so it knows whom to look for.
     Present {
         processes: Vec<Process>,
+        /// Whether this told the hub anything an agent could notice.
+        changed: bool,
     },
     /// A spooled operation was refused. `seq` is the message that tells its agent, if there is one.
     Bounced {
@@ -212,6 +253,19 @@ pub enum Reply {
         seq: Option<i64>,
     },
     Overview(Overview),
+    Agents {
+        agents: Vec<AgentRow>,
+    },
+}
+
+/// The main conversation that started a stopped sub-agent. It has a [`MessageKind::Notice`], unless
+/// it is the one that sent the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waker {
+    pub name: String,
+    pub state: AgentState,
+    /// The harness's id of the agent to resume.
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -249,7 +303,13 @@ pub enum Refusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
+    /// In the middle of a turn, or it has just joined.
     Live,
+    /// Its process runs, its turn is over, and it can be resumed: a sub-agent by its parent, a main
+    /// conversation by a person or by a task it left running.
+    Stopped,
+    /// Its process runs. Nothing shows whether it works or has stopped.
+    Unseen,
     /// Its place has not been heard from. Leases run to their TTL; mail waits.
     Unknown,
     /// Its process ended without saying so.
@@ -265,6 +325,9 @@ pub enum MessageKind {
     Reply,
     /// An ask came back: its recipient is gone or done. `re` names the ask.
     Bounce,
+    /// From the hub: an agent has stopped, and the reader has asked it something or can resume it.
+    /// `re` names the question or the message it is about.
+    Notice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +374,8 @@ pub struct Overview {
     pub agents: Vec<AgentRow>,
     pub leases: Vec<LeaseRow>,
     pub open_asks: Vec<OpenAsk>,
+    /// Agents left out because they ended long ago.
+    pub hidden: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +392,8 @@ pub struct AgentRow {
     pub place: String,
     pub state: AgentState,
     pub session: Option<String>,
+    pub conversation: Conversation,
+    pub ended_at: Option<i64>,
     pub goal: Option<String>,
     pub status: Option<String>,
     pub status_at: Option<i64>,

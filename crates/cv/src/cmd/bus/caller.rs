@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use cv_core::bus::joined::{self, Joined, Queued};
-use cv_core::bus::{Actor, Process};
+use cv_core::bus::{Actor, Conversation, Process};
 use cv_core::ir::{Harness, SessionRef};
 use cv_core::lanes::TurnWatch;
 
@@ -426,6 +426,15 @@ impl Caller {
     /// The harness's id of the sub-agent that is calling.
     pub fn agent(&self) -> Option<&str> {
         self.known.as_ref()?.agent.as_deref()
+    }
+
+    /// The same as the hub is told it.
+    pub fn conversation(&self) -> Conversation {
+        match &self.known {
+            Some(Known { agent: Some(id), .. }) => Conversation::Sub(id.clone()),
+            Some(_) => Conversation::Main,
+            None => Conversation::Unknown,
+        }
     }
 
     /// What will show that this conversation has stopped. Not for one that is not known: a watch on

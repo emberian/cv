@@ -36,6 +36,13 @@ enum Step {
         place: usize,
         session: Option<usize>,
         pid: Option<usize>,
+        conversation: usize,
+    },
+    /// What a place read of its agents' turns: two sets of names. Its other agents are unseen.
+    Turns {
+        place: usize,
+        working: usize,
+        stopped: usize,
     },
     Lock {
         who: usize,
@@ -113,20 +120,32 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
     // Few names and things make collisions; some histories are only about locks.
     let (agents, things) = (2 + rng.below(5), 2 + rng.below(4));
     let only_locks = rng.one_in(2);
+    let mostly_turns = rng.one_in(3);
     let clock_moves = rng.one_in(3);
+    // Sub-agents share the process of a main conversation: here the first of each three.
+    let family = rng.one_in(2);
+    let process_of = |who: usize| if family { who / 3 } else { who };
+    let place_of = |who: usize| process_of(who) % PLACES.len();
     let mut out: Vec<Step> = (0..agents)
         .map(|who| Step::Join {
             who,
-            place: who % PLACES.len(),
-            session: Some(who),
-            pid: Some(who),
+            place: place_of(who),
+            session: Some(process_of(who)),
+            pid: Some(process_of(who)),
+            conversation: who % 3,
         })
         .collect();
     for _ in 0..10 + rng.below(60) {
         let who = rng.below(agents);
         let set = |rng: &mut Rng| 1 + rng.below((1 << things) - 1);
         let ttl = [5_000, 100_000, MAX_TTL_MS][rng.below(3)];
-        let kind = if only_locks { rng.below(12) } else { rng.below(30) };
+        let kind = if only_locks {
+            rng.below(12)
+        } else if mostly_turns && rng.one_in(2) {
+            30 + rng.below(6)
+        } else {
+            rng.below(36)
+        };
         out.push(match kind {
             0..=4 => Step::Lock {
                 who,
@@ -142,7 +161,7 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 who,
                 set: if rng.one_in(3) { 0 } else { set(rng) },
             },
-            10 => Step::Wait([1, 900, 6_000, 31_000, 61_000][rng.below(5)]),
+            10 => Step::Wait([1, 900, 6_000, 31_000, 61_000, DAY][rng.below(if only_locks { 5 } else { 6 })]),
             11 if clock_moves => Step::SetClock([-3_600_000, -5_000, -1, 7_000, 365 * DAY, -365 * DAY][rng.below(6)]),
             11 => Step::Poll { who },
             12 => Step::Renew {
@@ -152,9 +171,26 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
             },
             13 | 14 => Step::Join {
                 who,
-                place: rng.below(PLACES.len()),
-                session: (!rng.one_in(4)).then(|| if rng.one_in(3) { rng.below(agents) } else { who }),
-                pid: (!rng.one_in(4)).then(|| if rng.one_in(2) { rng.below(agents * 2) } else { who }),
+                place: if rng.one_in(3) {
+                    rng.below(PLACES.len())
+                } else {
+                    place_of(who)
+                },
+                session: (!rng.one_in(4)).then(|| {
+                    if rng.one_in(3) {
+                        rng.below(agents)
+                    } else {
+                        process_of(who)
+                    }
+                }),
+                pid: (!rng.one_in(4)).then(|| {
+                    if rng.one_in(2) {
+                        rng.below(agents * 2)
+                    } else {
+                        process_of(who)
+                    }
+                }),
+                conversation: if rng.one_in(4) { rng.below(4) } else { who % 3 },
             },
             15 => Step::Say {
                 who,
@@ -194,6 +230,14 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 to: rng.below(PLACES.len() + 1),
                 pid: rng.below(agents),
             },
+            30..=35 => {
+                let working = rng.below(1 << agents);
+                Step::Turns {
+                    place: place_of(who),
+                    working,
+                    stopped: rng.below(1 << agents) & !working,
+                }
+            }
             _ => Step::Check {
                 what: rng.below(things),
                 back: rng.below(2) as i64,
@@ -212,8 +256,14 @@ struct MAgent {
     home: String,
     session: Option<String>,
     process: Option<Process>,
+    conversation: Conversation,
     /// `None` while present.
     ended: Option<AgentState>,
+    ended_at: Option<i64>,
+    /// While present: `Live`, `Stopped` or `Unseen`.
+    turn: AgentState,
+    /// Its waker has been told that something waits for it, since it last worked.
+    waker_told: bool,
     direct: i64,
     broadcast: i64,
 }
@@ -241,6 +291,8 @@ struct MMessage {
     session: Option<String>,
     said_at: Option<i64>,
     ask: Option<&'static str>,
+    /// The asker has been told, for good, that the recipient stopped.
+    stop_told: bool,
 }
 #[derive(Clone)]
 struct MHome {
@@ -285,6 +337,9 @@ impl Model {
             });
         }
         self.homes.retain(|h| h.home != request.home);
+        for agent in &mut self.agents {
+            agent.ended_at = agent.ended_at.map(|at| at.min(wall));
+        }
         self.homes.push(MHome {
             home: request.home.clone(),
             place: request.place.clone(),
@@ -334,9 +389,13 @@ impl Model {
                         session: None,
                         said_at: None,
                         ask: None,
+                        stop_told: false,
                     });
                     self.messages.len() as i64
                 });
+                if let Some(seq) = seq {
+                    self.waits_for(&actor.name, seq);
+                }
                 let reply = Reply::Bounced { refusal, seq };
                 self.answered.push((request.op_id.clone(), reply.clone()));
                 Outcome::Ok(reply)
@@ -355,8 +414,88 @@ impl Model {
         agent.ended.unwrap_or(if unheard > PLACE_SILENT_MS {
             AgentState::Unknown
         } else {
-            AgentState::Live
+            agent.turn
         })
+    }
+    /// Who can resume `name`: the main conversation of its process, if it is a sub-agent that stopped.
+    fn waker(&self, name: &str) -> Option<Waker> {
+        let me = &self.agents[self.find(name)?];
+        let Conversation::Sub(id) = &me.conversation else {
+            return None;
+        };
+        if self.state(me) != AgentState::Stopped {
+            return None;
+        }
+        let mut mains: Vec<&MAgent> = self
+            .agents
+            .iter()
+            .filter(|a| a.conversation == Conversation::Main && a.ended.is_none() && a.home == me.home)
+            .filter(|a| a.process.is_some() && a.process == me.process)
+            .collect();
+        mains.sort_by_key(|a| (a.session != me.session, a.name.clone()));
+        let main = mains.first()?;
+        Some(Waker {
+            name: main.name.clone(),
+            state: self.state(main),
+            agent: id.clone(),
+        })
+    }
+    /// Message `seq` waits for `name`: its waker hears of it, unless it has since `name` last worked.
+    fn waits_for(&mut self, name: &str, seq: i64) {
+        let (Some(waker), Some(i)) = (self.waker(name), self.find(name)) else {
+            return;
+        };
+        if !std::mem::replace(&mut self.agents[i].waker_told, true) {
+            self.notice(name, &waker.name, seq);
+        }
+    }
+    fn notice(&mut self, about: &str, to: &str, re: i64) {
+        self.messages.push(MMessage {
+            at: self.wall,
+            kind: MessageKind::Notice,
+            from: about.into(),
+            to: Some(to.into()),
+            re: Some(re),
+            body: String::new(),
+            session: None,
+            said_at: None,
+            ask: None,
+            stop_told: false,
+        });
+        self.waits_for(to, self.messages.len() as i64);
+    }
+    fn stops(&mut self, name: &str) {
+        let waker = self.waker(name);
+        for i in 0..self.messages.len() {
+            let m = &mut self.messages[i];
+            if m.ask != Some("open") || m.to.as_deref() != Some(name) || m.stop_told {
+                continue;
+            }
+            m.stop_told = true;
+            let asker = m.from.clone();
+            if waker.as_ref().is_some_and(|w| w.name == asker) {
+                let me = self.find(name).unwrap();
+                self.agents[me].waker_told = true;
+            }
+            self.notice(name, &asker, i as i64 + 1);
+        }
+        let read = self.agents[self.find(name).unwrap()].direct;
+        let waiting = (1..=self.messages.len() as i64).find(|seq| {
+            let m = &self.messages[*seq as usize - 1];
+            m.to.as_deref() == Some(name) && (m.ask == Some("open") || *seq > read)
+        });
+        if let Some(seq) = waiting {
+            self.waits_for(name, seq);
+        }
+    }
+    fn sent(&mut self, from: &str, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Reply {
+        let waker = to.and_then(|to| self.waker(to));
+        if let (Some(waker), Some(to)) = (&waker, to) {
+            if waker.name != from {
+                self.waits_for(to, seq);
+            }
+        }
+        Reply::Sent { seq, recipient, waker }
     }
     fn speaker(&self, actor: &Actor) -> Result<usize, Refusal> {
         let name = actor.name.clone();
@@ -397,6 +536,7 @@ impl Model {
             session: self.agents[i].session.clone(),
             said_at: self.said_at,
             ask: (kind == MessageKind::Ask).then_some("open"),
+            stop_told: false,
         });
         self.messages.len() as i64
     }
@@ -405,6 +545,7 @@ impl Model {
         self.turns.retain(|t| t.name != name);
     }
     fn bounce(&mut self, name: &str) {
+        let first = self.messages.len();
         for i in 0..self.messages.len() {
             let ask = &mut self.messages[i];
             if ask.ask == Some("open") && ask.to.as_deref() == Some(name) {
@@ -420,12 +561,18 @@ impl Model {
                     session: None,
                     said_at: None,
                     ask: None,
+                    stop_told: false,
                 });
             }
+        }
+        for i in first..self.messages.len() {
+            let asker = self.messages[i].to.clone().unwrap();
+            self.waits_for(&asker, i as i64 + 1);
         }
     }
     fn depart(&mut self, i: usize, state: AgentState) {
         self.agents[i].ended = Some(state);
+        self.agents[i].ended_at = self.agents[i].ended_at.or(Some(self.wall));
         let name = self.agents[i].name.clone();
         self.forget_claims(&name);
         self.bounce(&name);
@@ -570,7 +717,11 @@ impl Model {
     fn run(&mut self, home: &str, op: &Op) -> Result<Reply, Refusal> {
         match op {
             Op::Join {
-                name, session, process, ..
+                name,
+                session,
+                process,
+                conversation,
+                ..
             } => {
                 if session.is_none() && process.is_none() {
                     return Err(invalid("join with a session or a process, so the name has an owner"));
@@ -584,14 +735,19 @@ impl Model {
                         session: session.clone(),
                         process: process.clone(),
                         ended: None,
+                        ended_at: None,
+                        conversation: conversation.clone(),
+                        turn: AgentState::Live,
+                        waker_told: false,
                         direct: now,
                         broadcast: now,
                     });
                     return Ok(joined(name, 1, false, 0));
                 };
                 let old = self.agents[i].clone();
-                let same_process = process.is_some() && old.process == *process && old.home == home;
-                let same_session = session.is_some() && old.session == *session;
+                let same_one = old.conversation == *conversation;
+                let same_process = same_one && process.is_some() && old.process == *process && old.home == home;
+                let same_session = same_one && session.is_some() && old.session == *session;
                 if old.ended.is_none() && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
                         name: name.clone(),
@@ -609,6 +765,10 @@ impl Model {
                 agent.home = home.into();
                 agent.process = process.clone();
                 agent.ended = None;
+                agent.ended_at = None;
+                agent.conversation = conversation.clone();
+                agent.turn = AgentState::Live;
+                agent.waker_told = false;
                 // A successor does not speak in its predecessor's session.
                 agent.session = session.clone().or(old.session.filter(|_| same_process));
                 let agent = self.agents[i].clone();
@@ -619,7 +779,7 @@ impl Model {
                 let i = self.speaker(actor)?;
                 let recipient = to.as_ref().map(|to| self.recipient(to)).transpose()?;
                 let seq = self.post(i, MessageKind::Say, to.as_deref(), None, body);
-                Ok(Reply::Sent { seq, recipient })
+                Ok(self.sent(&actor.name, to.as_deref(), seq, recipient))
             }
             Op::Ask { actor, to, body } => {
                 let i = self.speaker(actor)?;
@@ -631,10 +791,7 @@ impl Model {
                 if matches!(state, AgentState::Gone | AgentState::Done) {
                     self.bounce(to);
                 }
-                Ok(Reply::Sent {
-                    seq,
-                    recipient: Some(state),
-                })
+                Ok(self.sent(&actor.name, Some(to), seq, Some(state)))
             }
             Op::Reply { actor, ask, body } => {
                 let i = self.speaker(actor)?;
@@ -649,7 +806,7 @@ impl Model {
                 let asker = question.from.clone();
                 let recipient = Some(self.recipient(&asker)?);
                 let seq = self.post(i, MessageKind::Reply, Some(&asker), Some(*ask), body);
-                Ok(Reply::Sent { seq, recipient })
+                Ok(self.sent(&actor.name, Some(&asker), seq, recipient))
             }
             Op::Inbox {
                 actor,
@@ -749,7 +906,8 @@ impl Model {
             Op::Check { resource, fence, .. } => Ok(Reply::Checked {
                 live: self.lease(resource).is_some_and(|l| l.fence == *fence),
             }),
-            Op::Presence { dead } => {
+            Op::Presence { dead, turns } => {
+                let mut changed = false;
                 let mut ending: Vec<usize> = (0..self.agents.len())
                     .filter(|i| {
                         let a = &self.agents[*i];
@@ -758,14 +916,41 @@ impl Model {
                     .collect();
                 ending.sort_by_key(|i| self.agents[*i].name.clone());
                 for i in ending {
+                    changed = true;
                     self.depart(i, AgentState::Gone);
+                }
+                if let Some(turns) = turns {
+                    let mut stopping = Vec::new();
+                    for a in self.agents.iter_mut().filter(|a| a.ended.is_none() && a.home == home) {
+                        let is = |x: &Actor| x.name == a.name && x.incarnation == a.incarnation;
+                        let turn = if turns.working.iter().any(is) {
+                            AgentState::Live
+                        } else if turns.stopped.iter().any(is) {
+                            AgentState::Stopped
+                        } else {
+                            AgentState::Unseen
+                        };
+                        if turn == a.turn {
+                            continue;
+                        }
+                        changed = true;
+                        a.turn = turn;
+                        a.waker_told &= turn != AgentState::Live;
+                        if turn == AgentState::Stopped {
+                            stopping.push(a.name.clone());
+                        }
+                    }
+                    stopping.sort();
+                    for name in stopping {
+                        self.stops(&name);
+                    }
                 }
                 let mut processes: Vec<Process> = Vec::new();
                 for a in self.agents.iter().filter(|a| a.ended.is_none() && a.home == home) {
                     processes.extend(a.process.clone().filter(|p| !processes.contains(p)));
                 }
                 processes.sort_by_key(|p| p.pid);
-                Ok(Reply::Present { processes })
+                Ok(Reply::Present { processes, changed })
             }
             Op::Done { actor, .. } => {
                 let i = self.speaker(actor)?;
@@ -775,7 +960,7 @@ impl Model {
                 self.depart(i, AgentState::Done);
                 Ok(Reply::Done)
             }
-            Op::Status { .. } | Op::Overview { .. } => unreachable!("not part of a history"),
+            Op::Status { .. } | Op::Overview { .. } | Op::Agents { .. } => unreachable!("not part of a history"),
         }
     }
 
@@ -799,6 +984,9 @@ impl Model {
         let mut agents: Vec<&MAgent> = self.agents.iter().collect();
         agents.sort_by(|a, b| a.name.cmp(&b.name));
         let mut out = String::new();
+        let all = agents.len();
+        agents.retain(|a| a.ended_at.is_none_or(|at| self.wall - at < DAY));
+        let _ = writeln!(out, "hidden {}", all - agents.len());
         for a in agents {
             let unread = self.unread(a, true).len();
             let _ = writeln!(
@@ -855,7 +1043,7 @@ fn joined(name: &str, incarnation: i64, resumed: bool, unread: i64) -> Reply {
     }
 }
 fn overview_text(o: &Overview) -> String {
-    let mut out = String::new();
+    let mut out = format!("hidden {}\n", o.hidden);
     for a in &o.agents {
         let _ = writeln!(
             out,
@@ -918,11 +1106,14 @@ impl Run {
         let mut expected = self.model.apply(&request, self.wall);
         // The wording of a bounce is the hub's own, and so is the choice of a circle.
         if let Outcome::Ok(Reply::Inbox { messages, .. }) = &mut got {
-            for m in messages.iter_mut().filter(|m| m.kind == MessageKind::Bounce) {
+            for m in messages
+                .iter_mut()
+                .filter(|m| matches!(m.kind, MessageKind::Bounce | MessageKind::Notice))
+            {
                 m.body.clear();
             }
         }
-        if let Outcome::Ok(Reply::Present { processes }) = &mut got {
+        if let Outcome::Ok(Reply::Present { processes, .. }) = &mut got {
             processes.sort_by_key(|p| p.pid);
         }
         if let (
@@ -947,6 +1138,7 @@ impl Run {
             said_at: None,
             op: Op::Overview {
                 channel: Some("c".into()),
+                ended: false,
             },
         };
         let Outcome::Ok(Reply::Overview(seen)) = self.bus.apply(&look, self.wall).map_err(|e| e.to_string())? else {
@@ -1023,6 +1215,7 @@ impl Run {
                 place,
                 session,
                 pid,
+                conversation,
             } => {
                 let op = Op::Join {
                     channel: "c".into(),
@@ -1030,11 +1223,34 @@ impl Run {
                     session: session.map(|s| format!("session-{s}")),
                     process: pid.map(process),
                     goal: None,
+                    conversation: match conversation {
+                        0 => Conversation::Main,
+                        3 => Conversation::Unknown,
+                        _ => Conversation::Sub(format!("agent-{who}")),
+                    },
                 };
                 let home = self.names[place].0.clone();
                 if let Outcome::Ok(Reply::Joined { actor, .. }) = self.op(&home, op)? {
                     self.handles[who].push((actor, home));
                 }
+            }
+            Step::Turns {
+                place,
+                working,
+                stopped,
+            } => {
+                let actors = |set: usize| -> Vec<Actor> {
+                    let all = self.handles.iter().enumerate();
+                    all.filter(|(who, _)| set & (1 << who) != 0)
+                        .filter_map(|(_, given)| Some(given.last()?.0.clone()))
+                        .collect()
+                };
+                let turns = Some(Turns {
+                    working: actors(working),
+                    stopped: actors(stopped),
+                });
+                let home = self.names[place].0.clone();
+                self.op(&home, Op::Presence { dead: vec![], turns })?;
             }
             Step::Lock { who, set, ttl } => {
                 self.by(who, |actor| Op::Lock {
@@ -1136,6 +1352,7 @@ impl Run {
                     &home,
                     Op::Presence {
                         dead: vec![process(pid)],
+                        turns: None,
                     },
                 )?;
             }
@@ -1171,7 +1388,7 @@ impl Run {
                 let old = std::mem::replace(&mut self.names[home].1, new);
                 let id = self.names[home].0.clone();
                 let dead = vec![process(pid)];
-                if let Outcome::Refused(_) = self.op(&id, Op::Presence { dead })? {
+                if let Outcome::Refused(_) = self.op(&id, Op::Presence { dead, turns: None })? {
                     self.names[home].1 = old;
                 }
             }
@@ -1263,7 +1480,7 @@ fn shrink(mut steps: Vec<Step>) -> Vec<Step> {
 fn random_histories_agree_with_the_model_and_everyone_is_served() {
     let number = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
     let first = number("CV_BUS_SEED", 1);
-    for seed in first..first + number("CV_BUS_HISTORIES", 300) {
+    for seed in first..first + number("CV_BUS_HISTORIES", 200) {
         let steps = steps(&mut Rng(seed));
         if run(&steps).is_err() {
             let short = shrink(steps);

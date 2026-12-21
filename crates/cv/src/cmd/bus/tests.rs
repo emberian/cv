@@ -32,6 +32,7 @@ impl Hub {
             session: Some("claude:one-session".into()),
             process: Some(process(pid)),
             goal: Some(format!("the goal of {name}")),
+            conversation: Conversation::Main,
         };
         match self.ask(op) {
             Reply::Joined { actor, .. } => actor,
@@ -56,7 +57,7 @@ impl Link for Hub {
         self.ops += 1;
         let mut request: Request = serde_json::from_value(json!({
             "v": PROTOCOL, "id": self.ops, "place": self.place, "home": self.place, "op_id": self.ops.to_string(),
-            "op": Op::Overview { channel: None },
+            "op": Op::Overview { channel: None, ended: false },
         }))?;
         request.op = op;
         Ok(Answer::Hub(self.bus.apply(&request, self.now)?))
@@ -171,7 +172,7 @@ fn a_deadlock_ends_the_wait_and_leaves_no_turn_behind() {
     let refused = hub.wait(&b, Some(&both), &[]).err().expect("a deadlock");
     let text = refused.downcast_ref::<Refused>().unwrap().to_string();
     assert!(text.contains("a waits for something you hold"), "{text}");
-    let o = overview(&mut hub, None).unwrap();
+    let o = overview(&mut hub, None, false).unwrap();
     let held: Vec<_> = o
         .leases
         .iter()
@@ -232,14 +233,16 @@ fn the_overview_shows_silence() {
         body: "is it\ndone?".into(),
     });
     hub.ask(say(&gone, None, "hello"));
-    hub.ask(Op::Presence { dead: vec![process(9)] });
-    let fresh = render_overview(&overview(&mut hub, None).unwrap(), false, false);
+    hub.ask(Op::Presence {
+        dead: vec![process(9)],
+        turns: None,
+    });
+    let fresh = render_overview(&overview(&mut hub, None, false).unwrap(), false, false);
     for line in [
         "mac  heard from 0s ago",
-        "a  mac  alive     reading store.rs (0s ago)",
-        "b  mac  alive     has set no status; came to: the goal of b [1 unread]",
+        "a  mac  working   reading store.rs (0s ago)",
+        "b  mac  working   has set no status; came to: the goal of b [1 unread]",
         "gone, their processes ended without a word: lost",
-        "a, b share claude:one-session: if one ends",
         "build:x by a (why), 3m left; waiting: b",
         "a asked b, 0s ago: is it done?",
     ] {
@@ -249,7 +252,7 @@ fn the_overview_shows_silence() {
     // Twenty minutes on, seen from another machine: nothing was heard from this one.
     hub.now += 20 * 60_000;
     hub.place = "hbox".into();
-    let late = render_overview(&overview(&mut hub, None).unwrap(), false, false);
+    let late = render_overview(&overview(&mut hub, None, false).unwrap(), false, false);
     for line in [
         "mac  SILENT for 20m",
         "a  mac  UNKNOWN   reading store.rs (SILENT since, 20m ago)",
@@ -335,4 +338,91 @@ fn a_message_that_came_late_shows_when_it_was_said() {
         assert!(!message(&mail(unremarkable), "").contains("said"));
     }
     assert!(rfc3339(json!(mail(Some(hour_ago))))["said_at"].is_string());
+}
+
+/// `bob` asks `child`, which stops; `main` started it. What each of them reads.
+#[test]
+fn a_stop_is_shown_from_every_side() {
+    let mut hub = Hub::new();
+    let mut join = |name: &str, pid, conversation| {
+        let op = Op::Join {
+            channel: "cv".into(),
+            name: name.into(),
+            session: Some(format!("claude:{pid}")),
+            process: Some(process(pid)),
+            goal: None,
+            conversation,
+        };
+        match hub.ask(op) {
+            Reply::Joined { actor, .. } => actor,
+            other => panic!("{other:?}"),
+        }
+    };
+    let main = join("main", 1, Conversation::Main);
+    let child = join("child", 1, Conversation::Sub("a17".into()));
+    let bob = join("bob", 2, Conversation::Main);
+    let turns = |working: &[&Actor], stopped: &[&Actor]| Op::Presence {
+        dead: vec![],
+        turns: Some(Turns {
+            working: working.iter().map(|a| (*a).clone()).collect(),
+            stopped: stopped.iter().map(|a| (*a).clone()).collect(),
+        }),
+    };
+    hub.meanwhile = vec![turns(&[&main, &bob], &[&child])];
+    let woken = hub.wait(&bob, None, &["child"]).unwrap();
+    assert!(woken.only_stopped());
+    let text = woken.text("");
+    assert!(
+        text.contains("child has stopped without `done`") && text.contains("SendMessage to a17"),
+        "{text}"
+    );
+    assert_eq!(woken.json()["stopped"][0]["state"], "stopped");
+
+    let ask = |actor: &Actor| Op::Ask {
+        actor: actor.clone(),
+        to: "child".into(),
+        body: "which?".into(),
+    };
+    let said = |hub: &mut Hub, actor: &Actor| match hub.ask(ask(actor)) {
+        Reply::Sent { recipient, waker, .. } => caution(&actor.name, "child", recipient, waker.as_ref()).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        said(&mut hub, &bob),
+        "child has stopped. main can resume it and has been told."
+    );
+    assert!(said(&mut hub, &main).contains("Resume it: SendMessage to a17"));
+    let told = hub.wait(&main, None, &[]).unwrap().text("");
+    assert!(
+        told.contains("the bus tells you: child has stopped, and #1 waits for it"),
+        "{told}"
+    );
+
+    hub.ask(turns(&[], &[&main, &child]));
+    let shown = render_overview(&overview(&mut hub, None, false).unwrap(), false, false);
+    for line in [
+        "STOPPED   has not said what it is doing [its parent can resume it] [2 unread]",
+        "STOPPED   has not said what it is doing [its turn is over: waits for a person, or for a task it left running]",
+        "unseen    has not",
+        "unseen: the process runs, but nothing shows",
+    ] {
+        assert!(shown.contains(line), "{line:?} is missing:\n{shown}");
+    }
+    assert!(said(&mut hub, &bob).contains("its own turn is over too"));
+
+    hub.ask(Op::Presence {
+        dead: vec![process(1)],
+        turns: None,
+    });
+    hub.now += ENDED_SHOWN_MS;
+    let later = render_overview(&overview(&mut hub, None, false).unwrap(), false, false);
+    assert!(
+        later.contains("2 more ended over a day ago: cv bus overview --all"),
+        "{later}"
+    );
+    assert!(!later.contains("child"), "{later}");
+    assert_eq!(
+        hub.wait(&bob, None, &["child"]).unwrap().ended[0].state,
+        AgentState::Gone
+    );
 }

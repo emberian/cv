@@ -26,16 +26,23 @@ CREATE INDEX ops_at ON ops(at);
 CREATE TABLE agents (
     channel TEXT NOT NULL, name TEXT NOT NULL, incarnation INTEGER NOT NULL, home TEXT NOT NULL,
     session TEXT, pid INTEGER, started INTEGER, boot TEXT,
-    state TEXT NOT NULL CHECK (state IN ('live', 'gone', 'done')),
+    conversation TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('live', 'stopped', 'unseen', 'gone', 'done')),
+    -- Null for as long as its process runs.
+    ended_at INTEGER CHECK ((ended_at IS NULL) = (state NOT IN ('gone', 'done'))),
+    -- Whoever can resume it was told that something waits for it, since it last worked.
+    waker_told INTEGER NOT NULL DEFAULT 0,
     goal TEXT, status TEXT, status_at INTEGER,
     direct_cursor INTEGER NOT NULL, broadcast_cursor INTEGER NOT NULL,
     PRIMARY KEY (channel, name)
 ) WITHOUT ROWID;
-CREATE INDEX agents_process ON agents(home, pid) WHERE state = 'live';
+CREATE INDEX agents_process ON agents(home, pid) WHERE ended_at IS NULL;
 CREATE TABLE messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL,
     sender TEXT NOT NULL, recipient TEXT, re INTEGER REFERENCES messages(seq), body TEXT NOT NULL, session TEXT,
-    said_at INTEGER, ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot'))
+    said_at INTEGER, ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot')),
+    -- Its asker was told that the recipient had stopped: once, however often it stops.
+    stop_told INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX messages_to ON messages(channel, recipient, seq);
 CREATE INDEX messages_open ON messages(channel, recipient) WHERE ask_state = 'open';
@@ -176,6 +183,14 @@ impl Bus {
                 match request.op.said().filter(|_| request.spooled) {
                     Some((actor, text)) => {
                         let seq = return_to_sender(&tx, request, actor, text, &refusal, now)?;
+                        if let Some(seq) = seq {
+                            let at = At { tx: &tx, now, request };
+                            match at.tell_waker(&actor.channel, &actor.name, seq) {
+                                Ok(()) => {}
+                                Err(Stop::Fault(error)) => return Err(error),
+                                Err(Stop::Refused(refusal)) => return Ok(Outcome::Refused(refusal)),
+                            }
+                        }
                         let reply = Reply::Bounced { refusal, seq };
                         remember(&tx, request, &reply, now)?;
                         Outcome::Ok(reply)
@@ -205,6 +220,7 @@ fn set_clock(tx: &Connection, now: i64) -> rusqlite::Result<()> {
         tx.execute("UPDATE turns SET keep_until = keep_until + ?1", [step])?;
         tx.execute("UPDATE places SET seen_at = seen_at + ?1", [step])?;
         tx.execute("UPDATE agents SET status_at = ?1 WHERE status_at > ?1", [now])?;
+        tx.execute("UPDATE agents SET ended_at = ?1 WHERE ended_at > ?1", [now])?;
         tx.execute("UPDATE ops SET at = ?1 WHERE at > ?1", [now])?;
     } else if step > DAY_MS {
         // Nobody could resend anything meanwhile, so that time does not age an answer.
@@ -311,6 +327,7 @@ fn check_body(body: &str) -> Result<(), Refusal> {
 }
 
 struct Agent {
+    conversation: Conversation,
     incarnation: i64,
     home: String,
     place: String,
@@ -342,7 +359,15 @@ impl At<'_> {
                 session,
                 process,
                 goal,
-            } => self.join(channel, name, session.as_deref(), process.as_ref(), goal.as_deref()),
+                conversation,
+            } => self.join(
+                channel,
+                name,
+                session.as_deref(),
+                process.as_ref(),
+                goal.as_deref(),
+                conversation,
+            ),
             Op::Status { actor, text } => {
                 check_body(text)?;
                 self.speaker(actor)?;
@@ -374,7 +399,7 @@ impl At<'_> {
                     None => None,
                 };
                 let seq = self.post(actor, &sender, MessageKind::Say, to.as_deref(), None, body)?;
-                Ok(Reply::Sent { seq, recipient })
+                self.sent(actor, to.as_deref(), seq, recipient)
             }
             Op::Ask { actor, to, body } => {
                 check_body(body)?;
@@ -387,10 +412,7 @@ impl At<'_> {
                 if matches!(state, AgentState::Gone | AgentState::Done) {
                     self.bounce(&actor.channel, to, state)?;
                 }
-                Ok(Reply::Sent {
-                    seq,
-                    recipient: Some(state),
-                })
+                self.sent(actor, Some(to), seq, Some(state))
             }
             Op::Reply { actor, ask, body } => self.reply(actor, *ask, body),
             Op::Inbox {
@@ -452,11 +474,12 @@ impl At<'_> {
             } => Ok(Reply::Checked {
                 live: live_fence(self.tx, channel, resource)? == Some(*fence),
             }),
-            Op::Presence { dead } => {
+            Op::Presence { dead, turns } => {
+                let mut changed = false;
                 for process in dead {
                     let mut find = self.tx.prepare_cached(
                         "SELECT channel, name FROM agents
-                         WHERE home = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4 AND state = 'live'",
+                         WHERE home = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4 AND ended_at IS NULL",
                     )?;
                     let ended: Vec<(String, String)> = find
                         .query_map(
@@ -465,14 +488,18 @@ impl At<'_> {
                         )?
                         .collect::<Result<_, _>>()?;
                     for (channel, name) in ended {
+                        changed = true;
                         self.depart(&channel, &name, AgentState::Gone)?;
                     }
+                }
+                if let Some(turns) = turns {
+                    changed |= self.turns(turns)?;
                 }
                 let processes = self
                     .tx
                     .prepare_cached(
                         "SELECT DISTINCT pid, started, boot FROM agents
-                         WHERE home = ?1 AND state = 'live' AND pid IS NOT NULL",
+                         WHERE home = ?1 AND ended_at IS NULL AND pid IS NOT NULL",
                     )?
                     .query_map([&self.request.home], |r| {
                         Ok(Process {
@@ -482,9 +509,16 @@ impl At<'_> {
                         })
                     })?
                     .collect::<Result<_, _>>()?;
-                Ok(Reply::Present { processes })
+                Ok(Reply::Present { processes, changed })
             }
-            Op::Overview { channel } => Ok(Reply::Overview(self.overview(channel.as_deref())?)),
+            Op::Overview { channel, ended } => Ok(Reply::Overview(self.overview(channel.as_deref(), *ended)?)),
+            Op::Agents { channel, names } => {
+                let mut agents = Vec::new();
+                for name in names {
+                    agents.extend(self.rows(Some(channel), Some(name), None)?);
+                }
+                Ok(Reply::Agents { agents })
+            }
         }
     }
 
@@ -494,7 +528,7 @@ impl At<'_> {
         self.tx
             .prepare_cached(
                 "SELECT a.incarnation, a.home, p.place, a.session, a.pid, a.started, a.boot, a.state, p.seen_at,
-                        a.direct_cursor, a.broadcast_cursor
+                        a.direct_cursor, a.broadcast_cursor, a.conversation
                  FROM agents a JOIN places p USING (home) WHERE a.channel = ?1 AND a.name = ?2",
             )?
             .query_row(params![channel, name], |r| {
@@ -507,6 +541,7 @@ impl At<'_> {
                     state: self.state_of(&r.get::<_, String>(7)?, r.get(8)?),
                     direct_cursor: r.get(9)?,
                     broadcast_cursor: r.get(10)?,
+                    conversation: conversation_from(r.get(11)?),
                 })
             })
             .optional()
@@ -517,6 +552,8 @@ impl At<'_> {
             "gone" => AgentState::Gone,
             "done" => AgentState::Done,
             _ if self.now - place_seen_at > PLACE_SILENT_MS => AgentState::Unknown,
+            "stopped" => AgentState::Stopped,
+            "unseen" => AgentState::Unseen,
             _ => AgentState::Live,
         }
     }
@@ -528,6 +565,7 @@ impl At<'_> {
         session: Option<&str>,
         process: Option<&Process>,
         goal: Option<&str>,
+        conversation: &Conversation,
     ) -> Step<Reply> {
         check_name("channel", channel)?;
         check_name("name", name)?;
@@ -542,13 +580,15 @@ impl At<'_> {
         let (incarnation, resumed, direct, broadcast) = match &before {
             None => (1, false, last, last),
             Some(old) => {
-                let same_session = session.is_some() && old.session.as_deref() == session;
+                // Sub-agents share both with their parent, and are others all the same.
+                let same_one = old.conversation == *conversation;
+                let same_session = same_one && session.is_some() && old.session.as_deref() == session;
                 let same_process =
-                    process.is_some() && old.process.as_ref() == process && old.home == self.request.home;
+                    same_one && process.is_some() && old.process.as_ref() == process && old.home == self.request.home;
                 if same_process {
                     session = session.or(old.session.as_deref());
                 }
-                let present = matches!(old.state, AgentState::Live | AgentState::Unknown);
+                let present = !matches!(old.state, AgentState::Gone | AgentState::Done);
                 if present && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
                         name: name.into(),
@@ -573,11 +613,12 @@ impl At<'_> {
         };
         self.tx.execute(
             "INSERT INTO agents (channel, name, incarnation, home, session, pid, started, boot, state, goal,
-                                 direct_cursor, broadcast_cursor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'live', ?9, ?10, ?11)
+                                 direct_cursor, broadcast_cursor, conversation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'live', ?9, ?10, ?11, ?13)
              ON CONFLICT DO UPDATE SET incarnation = excluded.incarnation, home = excluded.home,
                 session = excluded.session, pid = excluded.pid, started = excluded.started,
-                boot = excluded.boot, state = 'live',
+                boot = excluded.boot, state = 'live', conversation = excluded.conversation,
+                ended_at = NULL, waker_told = 0,
                 -- A successor takes over the name and its mail, not what its predecessor was doing.
                 goal = CASE WHEN ?12 THEN ifnull(excluded.goal, goal) ELSE excluded.goal END,
                 status = CASE WHEN ?12 THEN status END, status_at = CASE WHEN ?12 THEN status_at END",
@@ -593,7 +634,8 @@ impl At<'_> {
                 goal,
                 direct,
                 broadcast,
-                resumed
+                resumed,
+                conversation_name(conversation)
             ],
         )?;
         let unread = self.tx.query_row(
@@ -657,8 +699,8 @@ impl At<'_> {
     fn depart(&self, channel: &str, name: &str, state: AgentState) -> Step<()> {
         let stored = if state == AgentState::Done { "done" } else { "gone" };
         self.tx.execute(
-            "UPDATE agents SET state = ?3 WHERE channel = ?1 AND name = ?2",
-            params![channel, name, stored],
+            "UPDATE agents SET state = ?3, ended_at = ifnull(ended_at, ?4) WHERE channel = ?1 AND name = ?2",
+            params![channel, name, stored, self.now],
         )?;
         self.drop_claims(channel, name)?;
         self.bounce(channel, name, state)
@@ -674,6 +716,167 @@ impl At<'_> {
             params![channel, name],
         )?;
         Ok(())
+    }
+
+    /// How the turns of this place's agents stand now. Nothing an agent does itself says so: a stopped
+    /// one may have left a `cv bus wait` running, which goes on asking.
+    fn turns(&self, turns: &Turns) -> Step<bool> {
+        let key = |actor: &'_ Actor| (actor.channel.clone(), actor.name.clone(), actor.incarnation);
+        let working: BTreeSet<_> = turns.working.iter().map(key).collect();
+        let stopped: BTreeSet<_> = turns.stopped.iter().map(key).collect();
+        let present: Vec<((String, String, i64), String)> = self
+            .tx
+            .prepare_cached(
+                "SELECT channel, name, incarnation, state FROM agents WHERE home = ?1 AND ended_at IS NULL
+                 ORDER BY channel, name",
+            )?
+            .query_map([&self.request.home], |r| {
+                Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut stopping = Vec::new();
+        let mut changed = false;
+        for (who, before) in present {
+            let state = if working.contains(&who) {
+                "live"
+            } else if stopped.contains(&who) {
+                "stopped"
+            } else {
+                "unseen"
+            };
+            if state == before {
+                continue;
+            }
+            changed = true;
+            self.tx.execute(
+                "UPDATE agents SET state = ?3, waker_told = CASE WHEN ?3 = 'live' THEN 0 ELSE waker_told END
+                 WHERE channel = ?1 AND name = ?2",
+                params![who.0, who.1, state],
+            )?;
+            if state == "stopped" {
+                stopping.push(who);
+            }
+        }
+        // After all of them have their new state, so that a notice says how things stand now.
+        for (channel, name, _) in stopping {
+            self.has_stopped(&channel, &name)?;
+        }
+        Ok(changed)
+    }
+
+    /// Tell whoever asked `name` something, once for each question, and whoever can resume it.
+    fn has_stopped(&self, channel: &str, name: &str) -> Step<()> {
+        let waker = self.waker(channel, name)?;
+        let asks: Vec<(i64, String)> = self
+            .tx
+            .prepare_cached(
+                "UPDATE messages SET stop_told = 1
+                 WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open' AND NOT stop_told RETURNING seq, sender",
+            )?
+            .query_map([channel, name], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (ask, asker) in asks {
+            let next = match &waker {
+                Some(waker) if waker.name == asker => {
+                    self.tx.execute(
+                        "UPDATE agents SET waker_told = 1 WHERE channel = ?1 AND name = ?2",
+                        [channel, name],
+                    )?;
+                    resume_with(&waker.agent)
+                }
+                Some(waker) => format!("{} can resume it and has been told", waker.name),
+                None => "nobody on the bus can resume it".into(),
+            };
+            let body = format!("{name} has stopped without answering #{ask}, which stays open; {next}");
+            self.notice(channel, name, &asker, ask, &body)?;
+        }
+        let waiting: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT min(seq) FROM messages WHERE channel = ?1 AND recipient = ?2
+                   AND (ask_state = 'open' OR seq > (SELECT direct_cursor FROM agents WHERE channel = ?1 AND name = ?2))",
+                [channel, name],
+                |r| r.get(0),
+            )?;
+        match waiting {
+            Some(seq) => self.tell_waker(channel, name, seq),
+            None => Ok(()),
+        }
+    }
+
+    /// `seq` has arrived for `name`. If it has stopped, whoever can resume it is told, once until it
+    /// works again.
+    fn tell_waker(&self, channel: &str, name: &str, seq: i64) -> Step<()> {
+        let Some(waker) = self.waker(channel, name)? else {
+            return Ok(());
+        };
+        let new = self.tx.execute(
+            "UPDATE agents SET waker_told = 1 WHERE channel = ?1 AND name = ?2 AND NOT waker_told",
+            [channel, name],
+        )?;
+        if new == 1 {
+            let body = format!(
+                "{name} has stopped, and #{seq} waits for it; {}",
+                resume_with(&waker.agent)
+            );
+            self.notice(channel, name, &waker.name, seq, &body)?;
+        }
+        Ok(())
+    }
+
+    /// The main conversation that can resume `name`, if `name` is a sub-agent that has stopped.
+    fn waker(&self, channel: &str, name: &str) -> Step<Option<Waker>> {
+        let Some(stopped) = self.agent(channel, name)?.filter(|a| a.state == AgentState::Stopped) else {
+            return Ok(None);
+        };
+        let (Conversation::Sub(agent), Some(process)) = (stopped.conversation, stopped.process) else {
+            return Ok(None);
+        };
+        // A process that went on to another session has two main conversations: its own comes first.
+        let main: Option<String> = self
+            .tx
+            .prepare_cached(
+                "SELECT name FROM agents WHERE home = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4
+                   AND ended_at IS NULL AND channel = ?5 AND conversation = 'main'
+                 ORDER BY session IS NOT ?6, name LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    stopped.home,
+                    process.pid,
+                    process.started,
+                    process.boot,
+                    channel,
+                    stopped.session
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(name) = main else { return Ok(None) };
+        let state = self.recipient(channel, &name)?;
+        Ok(Some(Waker { name, state, agent }))
+    }
+
+    fn notice(&self, channel: &str, about: &str, to: &str, re: i64, body: &str) -> Step<()> {
+        self.tx.execute(
+            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body)
+             VALUES (?1, ?2, 'notice', ?3, ?4, ?5, ?6)",
+            params![self.now, channel, about, to, re, body],
+        )?;
+        self.tell_waker(channel, to, self.tx.last_insert_rowid())
+    }
+
+    /// The answer to a sender, once `seq` is in place.
+    fn sent(&self, actor: &Actor, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Step<Reply> {
+        let mut waker = None;
+        if let Some(to) = to.filter(|_| recipient == Some(AgentState::Stopped)) {
+            waker = self.waker(&actor.channel, to)?;
+            // Whoever resumes it need not be told of what it said itself.
+            if waker.as_ref().is_some_and(|w| w.name != actor.name) {
+                self.tell_waker(&actor.channel, to, seq)?;
+            }
+        }
+        Ok(Reply::Sent { seq, recipient, waker })
     }
 
     // Messages.
@@ -713,16 +916,24 @@ impl At<'_> {
         } else {
             "is gone: its process ended"
         };
-        self.tx.execute(
-            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body)
-             SELECT ?3, channel, 'bounce', recipient, sender, seq, recipient || ' ' || ?4 || ', so this was not answered'
-             FROM messages WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open' ORDER BY seq",
-            params![channel, name, self.now, why],
-        )?;
+        let back: Vec<(i64, String)> = self
+            .tx
+            .prepare_cached(
+                "INSERT INTO messages (at, channel, kind, sender, recipient, re, body)
+                 SELECT ?3, channel, 'bounce', recipient, sender, seq,
+                        recipient || ' ' || ?4 || ', so this was not answered'
+                 FROM messages WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open' ORDER BY seq
+                 RETURNING seq, recipient",
+            )?
+            .query_map(params![channel, name, self.now, why], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
         self.tx.execute(
             "UPDATE messages SET ask_state = 'bounced' WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open'",
             params![channel, name],
         )?;
+        for (seq, asker) in back {
+            self.tell_waker(channel, &asker, seq)?;
+        }
         Ok(())
     }
 
@@ -745,7 +956,7 @@ impl At<'_> {
         };
         let recipient = Some(self.recipient(&actor.channel, &asker)?);
         let seq = self.post(actor, &sender, MessageKind::Reply, Some(&asker), Some(ask), body)?;
-        Ok(Reply::Sent { seq, recipient })
+        self.sent(actor, Some(&asker), seq, recipient)
     }
 
     fn inbox(&self, actor: &Actor, direct_only: bool, limit: u32) -> Step<Reply> {
@@ -959,7 +1170,38 @@ impl At<'_> {
 
     // The whole picture.
 
-    fn overview(&self, channel: Option<&str>) -> Step<Overview> {
+    fn rows(&self, channel: Option<&str>, name: Option<&str>, ended_after: Option<i64>) -> Step<Vec<AgentRow>> {
+        let rows = self
+            .tx
+            .prepare_cached(
+                "SELECT a.channel, a.name, p.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
+                    (SELECT count(*) FROM messages m
+                     WHERE m.channel = a.channel AND m.recipient = a.name AND m.seq > a.direct_cursor),
+                    a.conversation, a.ended_at
+                 FROM agents a JOIN places p USING (home)
+                 WHERE (?1 IS NULL OR a.channel = ?1) AND (?2 IS NULL OR a.name = ?2)
+                   AND (?3 IS NULL OR a.ended_at IS NULL OR a.ended_at > ?3) ORDER BY a.channel, a.name",
+            )?
+            .query_map(params![channel, name, ended_after], |r| {
+                Ok(AgentRow {
+                    channel: r.get(0)?,
+                    name: r.get(1)?,
+                    place: r.get(2)?,
+                    state: self.state_of(&r.get::<_, String>(3)?, r.get(4)?),
+                    session: r.get(5)?,
+                    goal: r.get(6)?,
+                    status: r.get(7)?,
+                    status_at: r.get(8)?,
+                    unread_direct: r.get(9)?,
+                    conversation: conversation_from(r.get(10)?),
+                    ended_at: r.get(11)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    fn overview(&self, channel: Option<&str>, ended: bool) -> Step<Overview> {
         let places = self
             .tx
             .prepare("SELECT place, seen_at FROM places ORDER BY place")?
@@ -972,29 +1214,13 @@ impl At<'_> {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        let agents = self
-            .tx
-            .prepare(
-                "SELECT a.channel, a.name, p.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
-                    (SELECT count(*) FROM messages m
-                     WHERE m.channel = a.channel AND m.recipient = a.name AND m.seq > a.direct_cursor)
-                 FROM agents a JOIN places p USING (home)
-                 WHERE ?1 IS NULL OR a.channel = ?1 ORDER BY a.channel, a.name",
-            )?
-            .query_map([channel], |r| {
-                Ok(AgentRow {
-                    channel: r.get(0)?,
-                    name: r.get(1)?,
-                    place: r.get(2)?,
-                    state: self.state_of(&r.get::<_, String>(3)?, r.get(4)?),
-                    session: r.get(5)?,
-                    goal: r.get(6)?,
-                    status: r.get(7)?,
-                    status_at: r.get(8)?,
-                    unread_direct: r.get(9)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
+        let agents = self.rows(channel, None, (!ended).then_some(self.now - ENDED_SHOWN_MS))?;
+        let all: i64 = self.tx.query_row(
+            "SELECT count(*) FROM agents WHERE ?1 IS NULL OR channel = ?1",
+            [channel],
+            |r| r.get(0),
+        )?;
+        let hidden = all - agents.len() as i64;
         let held: Vec<(String, Lease)> = self
             .tx
             .prepare(
@@ -1040,12 +1266,25 @@ impl At<'_> {
             agents,
             leases,
             open_asks,
+            hidden,
         };
         for longest in [1_000, 200, 60] {
             if serde_json::to_vec(&overview)?.len() <= OVERVIEW_BYTES {
                 break;
             }
             shorten(&mut overview, longest);
+        }
+        // Then the ones that ended first are left out, and counted.
+        while serde_json::to_vec(&overview)?.len() > OVERVIEW_BYTES {
+            let mut ended: Vec<i64> = overview.agents.iter().filter_map(|a| a.ended_at).collect();
+            if ended.is_empty() {
+                break;
+            }
+            ended.sort_unstable();
+            let until = ended[ended.len() / 2];
+            let before = overview.agents.len();
+            overview.agents.retain(|a| a.ended_at.is_none_or(|at| at > until));
+            overview.hidden += (before - overview.agents.len()) as i64;
         }
         Ok(overview)
     }
@@ -1234,12 +1473,34 @@ fn lease_from(r: &Row<'_>) -> rusqlite::Result<Lease> {
     })
 }
 
+/// As it is stored: `main`, `sub:<id>`, or nothing.
+fn conversation_name(conversation: &Conversation) -> String {
+    match conversation {
+        Conversation::Main => "main".into(),
+        Conversation::Sub(id) => format!("sub:{id}"),
+        Conversation::Unknown => String::new(),
+    }
+}
+
+fn conversation_from(stored: String) -> Conversation {
+    match stored.strip_prefix("sub:") {
+        Some(id) => Conversation::Sub(id.into()),
+        None if stored == "main" => Conversation::Main,
+        None => Conversation::Unknown,
+    }
+}
+
+fn resume_with(agent: &str) -> String {
+    format!("to resume it, SendMessage to {agent} and tell it to run cv bus inbox")
+}
+
 fn kind_name(kind: MessageKind) -> &'static str {
     match kind {
         MessageKind::Say => "say",
         MessageKind::Ask => "ask",
         MessageKind::Reply => "reply",
         MessageKind::Bounce => "bounce",
+        MessageKind::Notice => "notice",
     }
 }
 
@@ -1248,6 +1509,7 @@ fn kind_from(name: &str) -> MessageKind {
         "ask" => MessageKind::Ask,
         "reply" => MessageKind::Reply,
         "bounce" => MessageKind::Bounce,
+        "notice" => MessageKind::Notice,
         _ => MessageKind::Say,
     }
 }

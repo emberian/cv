@@ -74,7 +74,7 @@ pub(super) fn now_ms() -> i64 {
 fn others_can_see(request: &Request, outcome: &Outcome) -> bool {
     match (&request.op, outcome) {
         (_, Outcome::Refused(_) | Outcome::Ok(Reply::Queued { .. })) => false,
-        (Op::Presence { dead }, _) => !dead.is_empty(),
+        (_, Outcome::Ok(Reply::Present { changed, .. })) => *changed,
         (Op::Ack { .. } | Op::Renew { .. }, _) => false,
         (op, _) => !op.is_read(),
     }

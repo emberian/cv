@@ -1,5 +1,5 @@
 //! A place: this machine's one connection to the hub, what it keeps while the hub is away, and its
-//! watch over the processes its agents run in.
+//! watch over its agents: whether their processes run, and whether their turns are over.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use super::serve::{bus_dir, log, refused, serve, survive_broken_pipes, Seat, Ticks};
 use super::spool::Spool;
 use super::wire::{Frame, Lines, Signal};
-use super::{Op, Outcome, Process, Refusal, Reply, Request, Response, PROTOCOL};
+use super::{joined, Op, Outcome, Process, Refusal, Reply, Request, Response, Turns, PROTOCOL};
 use crate::lanes::current_boot_id;
 use crate::state::tables::proc_start_time_of;
 
@@ -27,7 +27,7 @@ use crate::state::tables::proc_start_time_of;
 /// [`super::PLACE_SILENT_MS`]; a hung link is noticed within `beat + answer`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Timing {
-    /// Between looks at the agents' processes.
+    /// Between looks at the agents' processes and transcripts.
     pub(super) look: Duration,
     pub(super) beat: Duration,
     /// An operation unanswered for this long means the link is dead.
@@ -199,7 +199,8 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
     }));
     let at = place.clone();
     parts.push(Box::new(move || at.stay_linked(&reach)));
-    parts.push(Box::new(move || place.keep_watch()));
+    let bus = dir.to_owned();
+    parts.push(Box::new(move || place.keep_watch(&bus)));
     // A place with one of these gone would look alive and do nothing, so it ends with the first.
     for part in parts {
         let stop = stop.clone();
@@ -242,6 +243,8 @@ struct Open {
     up: bool,
     watching: bool,
     beat_at: Instant,
+    /// How the agents' turns stood when the hub was last told on this link.
+    told: Option<Turns>,
     /// Why this place itself gave the link up.
     dropped: Option<String>,
 }
@@ -430,7 +433,7 @@ impl Place {
             }
             Asker::Beat => {
                 match outcome? {
-                    Outcome::Ok(Reply::Present { processes }) => state.processes = processes.into_iter().collect(),
+                    Outcome::Ok(Reply::Present { processes, .. }) => state.processes = processes.into_iter().collect(),
                     Outcome::Refused(refusal) => {
                         if matches!(refusal, Refusal::PlaceTaken { .. }) {
                             let _ = self.stop.send(refusal.to_string());
@@ -462,11 +465,13 @@ impl Place {
 
     // Presence.
 
-    fn keep_watch(&self) {
+    fn keep_watch(&self, bus: &Path) {
+        let mut look = joined::Look::default();
         loop {
             thread::sleep(self.timing.look);
             let known: Vec<Process> = self.state().processes.iter().cloned().collect();
             let dead: Vec<Process> = known.into_iter().filter(has_ended).collect();
+            let (joining, turns) = look.look(bus).unzip();
             let mut state = self.state();
             if let Some(why) = state.overdue(&self.timing) {
                 state.drop_link(why);
@@ -475,12 +480,14 @@ impl Place {
             let beating = state.waiting.values().any(|w| matches!(w.asker, Asker::Beat));
             let Some(open) = &state.open else { continue };
             let due = open.beat_at.elapsed() >= self.timing.beat;
-            if beating || !(due || (open.up && !dead.is_empty())) {
+            let news = !dead.is_empty() || (turns.is_some() && turns != open.told);
+            if beating || !(due || (open.up && news)) {
                 continue;
             }
-            // While the spool is on its way the dead are left out: their last words go first.
-            let dead = if open.up { dead } else { Vec::new() };
-            state.beat(self, dead);
+            // While the spool is on its way both are left out: what the agents said before goes first.
+            let (dead, turns) = if open.up { (dead, turns) } else { (Vec::new(), None) };
+            state.beat(self, dead, turns);
+            drop(joining);
         }
     }
 }
@@ -523,8 +530,12 @@ impl State {
         }
     }
 
-    /// Say that this place is here. The answer names the processes to look for.
-    fn beat(&mut self, place: &Place, dead: Vec<Process>) {
+    /// Say that this place is here. The answer names the processes to look for. This is made as it is
+    /// sent and never sent again, since how the turns stand is true only now.
+    fn beat(&mut self, place: &Place, dead: Vec<Process>, turns: Option<Turns>) {
+        if let (Some(open), Some(_)) = (&mut self.open, &turns) {
+            open.told.clone_from(&turns);
+        }
         let number = self.enqueue(
             Request {
                 v: PROTOCOL,
@@ -534,7 +545,7 @@ impl State {
                 op_id: uuid::Uuid::new_v4().to_string(),
                 spooled: false,
                 said_at: None,
-                op: Op::Presence { dead },
+                op: Op::Presence { dead, turns },
             },
             Asker::Beat,
         );
@@ -552,9 +563,10 @@ impl State {
             up: false,
             watching: false,
             beat_at: Instant::now(),
+            told: None,
             dropped: None,
         });
-        self.beat(place, Vec::new());
+        self.beat(place, Vec::new(), None);
     }
 
     /// Send what may be sent now: the spool first, one at a time, and then everything else.

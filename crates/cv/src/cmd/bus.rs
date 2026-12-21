@@ -2,7 +2,7 @@
 //! the hub's (`cv_core::bus`); this file says who is calling ([`caller`]), asks, and prints.
 //!
 //! Exit codes: 0 done, 1 it broke, 2 the call was wrong, 3 not yet (queued, or the time ran out),
-//! 4 the answer is no.
+//! 4 the answer is no, 5 an agent waited for has stopped and can be resumed.
 
 mod caller;
 mod calls;
@@ -41,6 +41,7 @@ const SAID_APART_MS: i64 = 10_000;
 
 const NOT_YET: i32 = 3;
 const NO: i32 = 4;
+const STOPPED: i32 = 5;
 
 #[derive(Subcommand)]
 pub(crate) enum BusCmd {
@@ -49,7 +50,7 @@ pub(crate) enum BusCmd {
         /// Only this channel.
         #[arg(long)]
         channel: Option<String>,
-        /// List finished and ended agents in full too.
+        /// List finished and ended agents in full too, also those that ended over a day ago.
         #[arg(long)]
         all: bool,
         /// Print every text whole.
@@ -123,9 +124,10 @@ pub(crate) enum BusCmd {
         json: bool,
     },
     /// Return when something happens for you: mail, an answer, a lock you are queued for, or a named
-    /// agent ending. Prints what happened; exits 3 when the time runs out.
+    /// agent ending or stopping. Prints what happened. Exits 3 when the time runs out, and 5 when all
+    /// that happened is that an agent stopped: it has not finished, and can be resumed.
     Wait {
-        /// Also return when one of these agents finishes or its process ends.
+        /// Also return when one of these agents finishes, stops, or its process ends.
         agents: Vec<String>,
         /// How long (`30s`, `5m`). Keep it under your harness's limit for one command.
         #[arg(long = "for", value_name = "DURATION", default_value = WAIT)]
@@ -384,7 +386,7 @@ fn run(action: BusCmd) -> Result<i32> {
             wide,
             json,
         } => {
-            let overview = overview(&mut connect()?, channel)?;
+            let overview = overview(&mut connect()?, channel, all)?;
             if json {
                 print_json(&overview)?;
             } else {
@@ -433,7 +435,16 @@ fn run(action: BusCmd) -> Result<i32> {
                 return Ok(0);
             };
             return match reply {
-                Some(Reply::Sent { seq, .. }) => s.wait(Goal::Answer(seq), Vec::new(), within, true),
+                Some(Reply::Sent {
+                    seq,
+                    recipient,
+                    ref waker,
+                }) => {
+                    if let Some(caution) = caution(&s.me.actor.name, &to, recipient, waker.as_ref()) {
+                        eprintln!("cv bus: {caution}");
+                    }
+                    s.wait(Goal::Answer(seq), Vec::new(), within, true)
+                }
                 None => {
                     s.sent(&reply, &to, true)?;
                     Ok(NOT_YET)
@@ -694,7 +705,7 @@ impl Session {
     }
 
     fn sent(&self, reply: &Option<Reply>, to: &str, is_question: bool) -> Result<()> {
-        let Some(Reply::Sent { seq, recipient }) = reply else {
+        let Some(Reply::Sent { seq, recipient, waker }) = reply else {
             return if reply.is_none() {
                 self.plain(reply, "")
             } else {
@@ -702,23 +713,13 @@ impl Session {
             };
         };
         let kind = if is_question { "Question " } else { "" };
-        let after = match recipient {
-            None | Some(AgentState::Live) if is_question => {
-                format!(" The answer comes to your inbox: cv bus wait{}", self.suffix)
-            }
-            None | Some(AgentState::Live) => String::new(),
-            Some(AgentState::Unknown) => {
-                " Its machine has not been heard from; it can read this when it is back.".to_string()
-            }
-            Some(state @ (AgentState::Gone | AgentState::Done)) => format!(
-                " But that agent {}, so nobody reads this unless the name is joined again.",
-                if *state == AgentState::Done {
-                    "has finished"
-                } else {
-                    "is gone: its process ended"
-                }
-            ),
-        };
+        let mut after = String::new();
+        if let Some(caution) = caution(&self.me.actor.name, to, *recipient, waker.as_ref()) {
+            after = format!(" {caution}");
+        }
+        if is_question && !matches!(recipient, Some(AgentState::Done | AgentState::Gone)) {
+            after += &format!(" The answer comes to your inbox: cv bus wait{}", self.suffix);
+        }
         self.plain(reply, &format!("{kind}#{seq} sent to {to}.{after}"))
     }
 
@@ -797,7 +798,7 @@ impl Session {
             what.push(format!("the lock on {}", clean(&q.resources.join(", "))));
         }
         if !agents.is_empty() {
-            what.push(format!("{} to end", agents.join(" or ")));
+            what.push(format!("{} to end or stop", agents.join(" or ")));
         }
         eprintln!(
             "cv bus: waiting for {}, for {}",
@@ -828,13 +829,21 @@ impl Session {
             self.queue(None)?;
         }
         Ok(match goal {
+            Goal::Anything if woken.only_stopped() => STOPPED,
             Goal::Anything if woken.happened() => 0,
             Goal::Lock if !woken.granted.is_empty() => 0,
-            Goal::Answer(seq) => match woken.mail.messages.iter().find(|m| m.re == Some(seq)) {
-                Some(m) if m.kind == MessageKind::Bounce => NO,
-                Some(_) => 0,
-                None => NOT_YET,
-            },
+            Goal::Answer(seq) => {
+                let about = |kind| woken.mail.messages.iter().any(|m| m.re == Some(seq) && m.kind == kind);
+                if about(MessageKind::Reply) {
+                    0
+                } else if about(MessageKind::Bounce) {
+                    NO
+                } else if about(MessageKind::Notice) {
+                    STOPPED
+                } else {
+                    NOT_YET
+                }
+            }
             _ => NOT_YET,
         })
     }
@@ -887,6 +896,7 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
             session: caller.session.clone(),
             process: Some(caller.process.clone()),
             goal,
+            conversation: caller.conversation(),
         };
         reply = ask_hub(&mut link, op)?;
         match &reply {
@@ -932,7 +942,7 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
 fn done(who: &WhoArgs, summary: String, json: bool) -> Result<i32> {
     let mut s = Session::open(who, json)?;
     // Told now, since a finished agent has no inbox.
-    let unanswered: Vec<OpenAsk> = overview(&mut s.link, Some(s.me.actor.channel.clone()))
+    let unanswered: Vec<OpenAsk> = overview(&mut s.link, Some(s.me.actor.channel.clone()), false)
         .map(|o| o.open_asks)
         .unwrap_or_default()
         .into_iter()
@@ -981,6 +991,7 @@ struct Woken {
     granted: Vec<Lease>,
     mail: Mail,
     ended: Vec<AgentRow>,
+    stopped: Vec<AgentRow>,
     behind: Vec<Blocker>,
     /// Agents waited for that have not joined.
     absent: Vec<String>,
@@ -990,7 +1001,11 @@ struct Woken {
 
 impl Woken {
     fn happened(&self) -> bool {
-        !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+        self.only_stopped() || !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+    }
+
+    fn only_stopped(&self) -> bool {
+        !self.stopped.is_empty() && self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty()
     }
 
     fn json(&self) -> Value {
@@ -1000,6 +1015,7 @@ impl Woken {
             "messages": self.mail.messages,
             "more": self.mail.more,
             "ended": self.ended,
+            "stopped": self.stopped,
             "queued_behind": self.behind,
             "unreachable": self.unreachable,
         }))
@@ -1038,6 +1054,18 @@ impl Woken {
                 (_, None) => format!("{} is gone: its process ended without a word.\n", clean(&agent.name)),
             };
         }
+        for agent in &self.stopped {
+            out += &format!(
+                "{} has stopped without `done`: {}{}\n",
+                clean(&agent.name),
+                how_to_resume(&agent.conversation),
+                agent
+                    .status
+                    .as_ref()
+                    .map(|status| format!(" Its last status: {}", body(status)))
+                    .unwrap_or_default()
+            );
+        }
         for m in &self.mail.messages {
             out += &message(m, suffix);
         }
@@ -1059,6 +1087,7 @@ fn message(m: &Message, suffix: &str) -> String {
         (MessageKind::Ask, _) => format!("{from} asks you"),
         (MessageKind::Reply, Some(re)) => format!("{from} answers your #{re}"),
         (MessageKind::Bounce, Some(re)) => format!("your question #{re} came back"),
+        (MessageKind::Notice, _) => "the bus tells you".into(),
         (MessageKind::Bounce, None) => "something you said was refused".into(),
         _ if m.to.is_none() => format!("{from} to everyone"),
         _ => format!("{from} to you"),
@@ -1113,8 +1142,8 @@ fn unread(link: &mut dyn Link, actor: &Actor, direct: bool) -> Result<Mail> {
     Ok(Mail { messages, more, direct })
 }
 
-fn overview(link: &mut dyn Link, channel: Option<String>) -> Result<Overview> {
-    match ask_hub(link, Op::Overview { channel })? {
+fn overview(link: &mut dyn Link, channel: Option<String>, ended: bool) -> Result<Overview> {
+    match ask_hub(link, Op::Overview { channel, ended })? {
         Some(Reply::Overview(overview)) => Ok(overview),
         other => unexpected(&other),
     }
@@ -1163,10 +1192,18 @@ fn look(
     }
     woken.mail = unread(link, actor, direct)?;
     if !agents.is_empty() {
-        let rows = overview(link, Some(actor.channel.clone()))?.agents;
+        let op = Op::Agents {
+            channel: actor.channel.clone(),
+            names: agents.to_vec(),
+        };
+        let reply = ask_hub(link, op)?;
+        let Some(Reply::Agents { agents: rows }) = reply else {
+            return unexpected(&reply);
+        };
         for name in agents {
             match rows.iter().find(|row| row.name == *name) {
                 Some(row) if matches!(row.state, AgentState::Done | AgentState::Gone) => woken.ended.push(row.clone()),
+                Some(row) if row.state == AgentState::Stopped => woken.stopped.push(row.clone()),
                 Some(_) => {}
                 None => woken.absent.push(name.clone()),
             }
@@ -1192,7 +1229,7 @@ fn timeout_text(woken: &Woken, agents: &[String], within: Duration, suffix: &str
     if !woken.absent.is_empty() {
         out += &format!("\nNot joined yet: {}.", woken.absent.join(", "));
     } else if !agents.is_empty() && woken.unreachable.is_none() {
-        out += &format!("\nNot ended: {}.", agents.join(", "));
+        out += &format!("\nNeither ended nor known to have stopped: {}.", agents.join(", "));
     }
     out
 }
@@ -1377,13 +1414,15 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
     for channel in channels {
         out += &format!("\nChannel {}\n", clean(channel));
         let agents: Vec<&AgentRow> = o.agents.iter().filter(|a| a.channel == channel).collect();
-        let is_here = |a: &AgentRow| matches!(a.state, AgentState::Live | AgentState::Unknown);
+        let is_here = |a: &AgentRow| a.ended_at.is_none();
         let (shown, ended): (Vec<&AgentRow>, Vec<&AgentRow>) = agents.iter().partition(|a| all || is_here(a));
         let name_width = shown.iter().map(|a| a.name.chars().count()).max().unwrap_or(0);
         let place_width = shown.iter().map(|a| a.place.chars().count()).max().unwrap_or(0);
         for a in &shown {
             let state = match a.state {
-                AgentState::Live => "alive",
+                AgentState::Live => "working",
+                AgentState::Stopped => "STOPPED",
+                AgentState::Unseen => "unseen",
                 AgentState::Unknown => "UNKNOWN",
                 AgentState::Gone => "GONE",
                 AgentState::Done => "finished",
@@ -1391,7 +1430,9 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
             let mut doing = match (&a.status, a.status_at, &a.goal) {
                 (Some(status), Some(at), _) => {
                     let ago = o.now - at;
-                    let stale = if ago > STALE_MS && is_here(a) {
+                    let stale = if ago > STALE_MS
+                        && matches!(a.state, AgentState::Live | AgentState::Unseen | AgentState::Unknown)
+                    {
                         "SILENT since, "
                     } else {
                         ""
@@ -1401,6 +1442,12 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
                 (_, _, Some(goal)) => format!("has set no status; came to: {}", cut(goal, 90)),
                 _ => "has not said what it is doing".into(),
             };
+            if a.state == AgentState::Stopped {
+                doing += match a.conversation {
+                    Conversation::Sub(_) => " [its parent can resume it]",
+                    _ => " [its turn is over: waits for a person, or for a task it left running]",
+                };
+            }
             if a.unread_direct > 0 && is_here(a) {
                 doing += &format!(" [{} unread]", a.unread_direct);
             }
@@ -1429,18 +1476,8 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
                 out += &format!("  {what}: {}{tail}\n", names[..names.len().min(8)].join(", "));
             }
         }
-        let mut shared: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
-        for a in agents.iter().filter(|a| is_here(a)) {
-            if let Some(session) = &a.session {
-                shared.entry(session).or_default().push(clean(&a.name));
-            }
-        }
-        for (session, names) in shared.iter().filter(|(_, names)| names.len() > 1) {
-            out += &format!(
-                "  {} share {}: if one ends without `done`, the bus cannot see it\n",
-                names.join(", "),
-                cut(session, 24)
-            );
+        if shown.iter().any(|a| a.state == AgentState::Unseen) {
+            out += "  unseen: the process runs, but nothing shows the bus whether the agent works or has stopped\n";
         }
 
         out += "  Held\n";
@@ -1488,7 +1525,54 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
             out += "    none\n";
         }
     }
+    if o.hidden > 0 {
+        out += &format!("\n{} more ended over a day ago: cv bus overview --all\n", o.hidden);
+    }
     out
+}
+
+fn how_to_resume(conversation: &Conversation) -> String {
+    match conversation {
+        Conversation::Sub(id) => format!("its parent can resume it, by SendMessage to {}.", clean(id)),
+        _ => "its turn is over, and it goes on when a person, or a task it left running, wakes it.".into(),
+    }
+}
+
+/// What a sender should know of a recipient that may not read this soon.
+fn caution(me: &str, to: &str, recipient: Option<AgentState>, waker: Option<&Waker>) -> Option<String> {
+    Some(match recipient? {
+        AgentState::Live => return None,
+        AgentState::Stopped => match waker {
+            Some(w) if w.name == me => format!(
+                "{to} has stopped. Resume it: SendMessage to {}, and tell it to run cv bus inbox.",
+                clean(&w.agent)
+            ),
+            Some(w) => format!(
+                "{to} has stopped. {} can resume it and has been told{}.",
+                clean(&w.name),
+                match w.state {
+                    AgentState::Live => "",
+                    AgentState::Stopped =>
+                        ", but its own turn is over too, so that waits for a person or a task of its own",
+                    AgentState::Unseen => "; whether that one is working cannot be seen",
+                    AgentState::Unknown => ", but its machine has not been heard from",
+                    AgentState::Gone | AgentState::Done => ", but it has ended",
+                }
+            ),
+            None => format!(
+                "{to} has stopped, and nobody on the bus can wake it. It reads this when a person, or a task it left \
+                 running such as cv bus wait, does."
+            ),
+        },
+        AgentState::Unseen => {
+            format!("It is in the inbox of {to}. Whether that agent works or has stopped is not known here.")
+        }
+        AgentState::Unknown => "Its machine has not been heard from; it can read this when it is back.".into(),
+        AgentState::Done => "But that agent has finished, so nobody reads this unless the name is joined again.".into(),
+        AgentState::Gone => {
+            "But that agent is gone: its process ended, so nobody reads this unless the name is joined again.".into()
+        }
+    })
 }
 
 #[cfg(test)]

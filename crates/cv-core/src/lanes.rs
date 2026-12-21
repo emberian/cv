@@ -1202,6 +1202,97 @@ pub struct Turn {
     pub read_to: u64,
     /// The last record that says anything: when, and whether the turn was over with it.
     pub last: Option<(DateTime<Utc>, bool)>,
+    /// Where a record after that one ends which could not be read, and may have said otherwise.
+    pub unread: Option<u64>,
+}
+
+/// The sub-agents a stretch of their parent's transcript shows as having returned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Returned {
+    /// Where the next read starts.
+    pub read_to: u64,
+    /// The agent's id, the byte its record ends at, and when.
+    pub agents: Vec<(String, u64, DateTime<Utc>)>,
+}
+
+/// What parents' transcripts say of all their sub-agents. Each is read once, however many it has.
+#[derive(Debug, Default)]
+pub struct Parents(std::collections::HashMap<PathBuf, ParentRead>);
+
+#[derive(Debug, Default)]
+struct ParentRead {
+    from: u64,
+    read_to: u64,
+    /// The last return of each agent: the byte its record ends at, and when.
+    returned: std::collections::HashMap<String, (u64, DateTime<Utc>)>,
+}
+
+impl Parents {
+    /// Read on in the parents of `watches`, and forget all others. Reading starts where the first of
+    /// them does.
+    pub fn read(&mut self, watches: &[&TurnWatch]) -> Result<(), Vec<(PathBuf, anyhow::Error)>> {
+        let mut wanted: std::collections::HashMap<&PathBuf, (crate::ir::Harness, u64)> = Default::default();
+        for watch in watches {
+            if let Some((_, path)) = &watch.parent {
+                let from = &mut wanted.entry(path).or_insert((watch.harness, watch.parent_from)).1;
+                *from = watch.parent_from.min(*from);
+            }
+        }
+        self.0.retain(|path, _| wanted.contains_key(path));
+        let mut unread = Vec::new();
+        for (path, (harness, from)) in wanted {
+            let read = self.0.entry(path.clone()).or_default();
+            if from < read.from || read.read_to < from {
+                *read = ParentRead {
+                    from,
+                    read_to: from,
+                    ..ParentRead::default()
+                };
+            }
+            if let Err(error) = read.go_on(path, harness) {
+                unread.push((path.clone(), error));
+            }
+        }
+        if unread.is_empty() {
+            Ok(())
+        } else {
+            Err(unread)
+        }
+    }
+
+    fn returned(&self, watch: &TurnWatch) -> Option<DateTime<Utc>> {
+        let (agent, path) = watch.parent.as_ref()?;
+        let (end, at) = self.0.get(path)?.returned.get(agent)?;
+        (*end > watch.parent_from).then_some(*at)
+    }
+}
+
+impl ParentRead {
+    fn go_on(&mut self, path: &std::path::Path, harness: crate::ir::Harness) -> Result<()> {
+        if !grown(path, self.read_to)? {
+            return Ok(());
+        }
+        let Some(adapter) = crate::harness::rootless(harness) else {
+            return Ok(());
+        };
+        if let Some(more) = adapter.returned_agents(path, self.read_to)? {
+            self.read_to = more.read_to;
+            for (agent, end, at) in more.agents {
+                self.returned.insert(agent, (end, at));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether there is anything after byte `from`. A transcript that got shorter was written anew, and
+/// what was read of it says nothing any more.
+fn grown(path: &std::path::Path, from: u64) -> Result<bool> {
+    let len = std::fs::metadata(path)?.len();
+    if len < from {
+        anyhow::bail!("it was {from} bytes long and is now {len}");
+    }
+    Ok(len > from)
 }
 
 /// Follows one conversation from a point in its transcript, reading each byte once.
@@ -1215,8 +1306,8 @@ pub struct TurnWatch {
     parent_from: u64,
     /// The last word of its own transcript: when, and whether the turn was over with it.
     own: Option<(DateTime<Utc>, bool)>,
-    /// When the parent's records last showed the sub-agent back.
-    returned: Option<DateTime<Utc>>,
+    #[serde(default)]
+    unread: Option<u64>,
 }
 
 impl TurnWatch {
@@ -1230,33 +1321,29 @@ impl TurnWatch {
             transcript,
             parent,
             own: None,
-            returned: None,
+            unread: None,
         }
     }
 
-    /// Whether the conversation has stopped and waits to be resumed. A transcript that has not grown
-    /// costs one `stat`.
-    pub fn has_stopped(&mut self) -> Result<bool> {
-        let Some(adapter) = crate::harness::rootless(self.harness) else {
-            return Ok(false);
-        };
-        let grown = |path: &PathBuf, from: u64| std::fs::metadata(path).is_ok_and(|m| m.len() > from);
-        // The parent first: a sub-agent resumed in between is then seen as resumed.
-        if let Some((agent, path)) = &self.parent {
-            if grown(path, self.parent_from) {
-                if let Some(turn) = adapter.turn_by_parent(path, agent, self.parent_from)? {
-                    self.parent_from = turn.read_to;
-                    self.returned = turn.last.map(|(at, _)| at).or(self.returned);
-                }
-            }
+    /// Whether the conversation has stopped and waits to be resumed. `parents` was read just before
+    /// this, so that a sub-agent resumed in between is seen as resumed. A transcript that has not
+    /// grown costs one `stat`.
+    pub fn has_stopped(&mut self, parents: &Parents) -> Result<bool> {
+        if grown(&self.transcript, self.from)? {
+            let turn = crate::harness::rootless(self.harness)
+                .map(|adapter| adapter.turn(&self.transcript, self.from))
+                .transpose()?
+                .flatten()
+                .context("cv cannot tell a turn in this harness's transcripts")?;
+            self.from = turn.read_to;
+            self.unread = turn.unread.or(self.unread.filter(|_| turn.last.is_none()));
+            self.own = turn.last.or(self.own);
         }
-        if grown(&self.transcript, self.from) {
-            if let Some(turn) = adapter.turn(&self.transcript, self.from)? {
-                self.from = turn.read_to;
-                self.own = turn.last.or(self.own);
-            }
+        if let Some(end) = self.unread {
+            anyhow::bail!("the record that ends at byte {end} is not one cv can read");
         }
-        let returned = self.returned.filter(|at| self.own.is_none_or(|(own, _)| *at >= own));
+        let returned = parents.returned(self);
+        let returned = returned.filter(|at| self.own.is_none_or(|(own, _)| *at >= own));
         Ok(returned.is_some() || self.own.is_some_and(|(_, over)| over))
     }
 }
@@ -2579,6 +2666,12 @@ mod tests {
             r#"{"type":"text","text":"done"}"#,
             r#"{"type":"tool_use","id":"t","name":"Bash","input":{}}"#,
         );
+        let mut parents = Parents::default();
+        let mut stopped = |watch: &mut TurnWatch| {
+            parents.read(&[watch]).unwrap();
+            watch.has_stopped(&parents)
+        };
+        add(&parent, "");
         // Before the watch began: not this turn's business.
         add(&own, &reply(0, text, "end_turn"));
         let mut watch = TurnWatch::from_now(
@@ -2586,21 +2679,21 @@ mod tests {
             own.clone(),
             Some(("a1".into(), parent.clone())),
         );
-        assert!(!watch.has_stopped().unwrap());
+        assert!(!stopped(&mut watch).unwrap());
 
         add(&own, &reply(1, call, "tool_use"));
-        assert!(!watch.has_stopped().unwrap());
+        assert!(!stopped(&mut watch).unwrap());
         add(&own, &reply(2, r#"{"type":"thinking","thinking":""}"#, "end_turn"));
-        assert!(!watch.has_stopped().unwrap(), "its last words are still to come");
+        assert!(!stopped(&mut watch).unwrap(), "its last words are still to come");
         let last = reply(3, text, "end_turn");
         add(&own, &last[..40]);
-        assert!(!watch.has_stopped().unwrap(), "half a record");
+        assert!(!stopped(&mut watch).unwrap(), "half a record");
         add(&own, &last[40..]);
-        assert!(watch.has_stopped().unwrap(), "a finished turn");
-        assert!(watch.has_stopped().unwrap(), "nothing new changes nothing");
+        assert!(stopped(&mut watch).unwrap(), "a finished turn");
+        assert!(stopped(&mut watch).unwrap(), "nothing new changes nothing");
         // What a restarted place reads back goes on from there.
         let kept = serde_json::to_string(&watch).unwrap();
-        assert!(serde_json::from_str::<TurnWatch>(&kept).unwrap().has_stopped().unwrap());
+        assert!(stopped(&mut serde_json::from_str::<TurnWatch>(&kept).unwrap()).unwrap());
 
         add(
             &own,
@@ -2610,7 +2703,7 @@ mod tests {
                 r#""message":{"role":"user","content":"<command-name>/model</command-name>"}"#,
             ),
         );
-        assert!(watch.has_stopped().unwrap(), "a slash command is no turn");
+        assert!(stopped(&mut watch).unwrap(), "a slash command is no turn");
         add(
             &own,
             &said(
@@ -2619,7 +2712,7 @@ mod tests {
                 r#""isMeta":true,"message":{"role":"user","content":"go on"}"#,
             ),
         );
-        assert!(!watch.has_stopped().unwrap(), "resumed");
+        assert!(!stopped(&mut watch).unwrap(), "resumed");
         add(
             &own,
             &said(
@@ -2628,9 +2721,9 @@ mod tests {
                 r#""message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}"#,
             ),
         );
-        assert!(watch.has_stopped().unwrap(), "TaskStop, or a person's interrupt");
+        assert!(stopped(&mut watch).unwrap(), "TaskStop, or a person's interrupt");
         add(&own, &said(7, "user", r#""message":{"role":"user","content":"go on"}"#));
-        assert!(!watch.has_stopped().unwrap());
+        assert!(!stopped(&mut watch).unwrap());
         add(
             &own,
             &said(
@@ -2639,7 +2732,7 @@ mod tests {
                 r#""isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"limit"}],"stop_reason":"stop_sequence"}"#,
             ),
         );
-        assert!(watch.has_stopped().unwrap(), "an API failure");
+        assert!(stopped(&mut watch).unwrap(), "an API failure");
 
         // The turn limit: its own transcript just ends in a tool result, and only the parent knows.
         add(
@@ -2655,7 +2748,7 @@ mod tests {
                 r#""message":{{"role":"user","content":[]}},"toolUseResult":{{"status":"{status}","agentId":"{agent}"}}"#
             );
             add(&parent, &said(sec, "user", &rest));
-            assert!(!watch.has_stopped().unwrap(), "{agent} {status}");
+            assert!(!stopped(&mut watch).unwrap(), "{agent} {status}");
         }
         add(
             &parent,
@@ -2665,12 +2758,12 @@ mod tests {
                 r#""message":{"role":"user","content":[]},"toolUseResult":{"status":"completed","agentId":"a1"}"#,
             ),
         );
-        assert!(watch.has_stopped().unwrap());
+        assert!(stopped(&mut watch).unwrap());
         add(
             &own,
             &said(12, "user", r#""message":{"role":"user","content":"go on"}"#),
         );
-        assert!(!watch.has_stopped().unwrap());
+        assert!(!stopped(&mut watch).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
