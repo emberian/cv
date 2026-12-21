@@ -13,6 +13,8 @@ pub mod affordance;
 pub mod api;
 #[cfg(feature = "sqlite")]
 pub mod blame;
+#[cfg(feature = "sqlite")]
+pub mod bus;
 pub mod catalog;
 pub mod compaction;
 pub mod config;

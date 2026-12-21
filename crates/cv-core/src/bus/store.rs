@@ -1,0 +1,1147 @@
+//! The hub's state and its rules. [`Bus::apply`] is the only way in: one request, one transaction.
+//! The caller supplies the wall clock, so tests decide what time it is.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+
+use super::model::*;
+
+const SCHEMA_VERSION: i64 = 1;
+/// How long an answered operation can still be resent and recognised.
+const OPS_KEEP_MS: i64 = 14 * 86_400_000;
+
+const SCHEMA: &str = r#"
+CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
+INSERT INTO clock VALUES (1, 0);
+CREATE TABLE places (place TEXT PRIMARY KEY, seen_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE ops (
+    place TEXT NOT NULL, op_id TEXT NOT NULL, digest BLOB NOT NULL, reply TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (place, op_id)
+) WITHOUT ROWID;
+CREATE INDEX ops_at ON ops(at);
+CREATE TABLE agents (
+    channel TEXT NOT NULL, name TEXT NOT NULL, incarnation INTEGER NOT NULL, place TEXT NOT NULL,
+    session TEXT, pid INTEGER, started INTEGER, boot TEXT,
+    state TEXT NOT NULL CHECK (state IN ('live', 'gone', 'done')),
+    goal TEXT, status TEXT, status_at INTEGER,
+    direct_cursor INTEGER NOT NULL, broadcast_cursor INTEGER NOT NULL,
+    PRIMARY KEY (channel, name)
+) WITHOUT ROWID;
+CREATE INDEX agents_process ON agents(place, pid) WHERE state = 'live';
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL,
+    sender TEXT NOT NULL, recipient TEXT, re INTEGER REFERENCES messages(seq), body TEXT NOT NULL, session TEXT,
+    ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot'))
+);
+CREATE INDEX messages_to ON messages(channel, recipient, seq);
+CREATE INDEX messages_open ON messages(channel, recipient) WHERE ask_state = 'open';
+CREATE TABLE leases (
+    channel TEXT NOT NULL, resource TEXT NOT NULL, holder TEXT NOT NULL, fence INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL, intent TEXT,
+    PRIMARY KEY (channel, resource)
+) WITHOUT ROWID;
+CREATE TABLE fences (
+    channel TEXT NOT NULL, resource TEXT NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (channel, resource)
+) WITHOUT ROWID;
+CREATE TABLE turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, name TEXT NOT NULL, resources TEXT NOT NULL,
+    intent TEXT, keep_until INTEGER NOT NULL, UNIQUE (channel, name)
+);
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BusError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("bus.db is version {found}; this cv reads version {SCHEMA_VERSION}")]
+    Version { found: i64 },
+}
+
+/// Why an operation stopped: a refusal is an answer, a fault is not.
+enum Stop {
+    Refused(Refusal),
+    Fault(BusError),
+}
+impl From<Refusal> for Stop {
+    fn from(r: Refusal) -> Self {
+        Stop::Refused(r)
+    }
+}
+impl From<rusqlite::Error> for Stop {
+    fn from(e: rusqlite::Error) -> Self {
+        Stop::Fault(e.into())
+    }
+}
+impl From<serde_json::Error> for Stop {
+    fn from(e: serde_json::Error) -> Self {
+        Stop::Fault(e.into())
+    }
+}
+type Step<T> = Result<T, Stop>;
+
+pub struct Bus {
+    conn: Connection,
+}
+
+impl Bus {
+    pub fn open(path: &Path) -> Result<Self, BusError> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self, BusError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self, BusError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // An answered operation survives a power cut.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match tx.pragma_query_value(None, "user_version", |r| r.get(0))? {
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            found => return Err(BusError::Version { found }),
+        }
+        tx.commit()?;
+        Ok(Self { conn })
+    }
+
+    /// Apply one request. A refusal changes nothing; an error means it was not applied.
+    pub fn apply(&mut self, request: &Request, wall_ms: i64) -> Result<Outcome, BusError> {
+        if request.v != PROTOCOL {
+            return Ok(Outcome::Refused(invalid(format!(
+                "this hub speaks protocol {PROTOCOL}, not {}",
+                request.v
+            ))));
+        }
+        let mut tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The hub's clock never runs backwards, across restarts included.
+        let now: i64 = tx.query_row("UPDATE clock SET now = max(now, ?1) RETURNING now", [wall_ms], |r| {
+            r.get(0)
+        })?;
+        tx.execute("DELETE FROM leases WHERE expires_at <= ?1", [now])?;
+        tx.execute("DELETE FROM turns WHERE keep_until <= ?1", [now])?;
+        tx.execute(
+            "INSERT INTO places VALUES (?1, ?2) ON CONFLICT DO UPDATE SET seen_at = excluded.seen_at",
+            params![request.place, now],
+        )?;
+        let digest = blake3::hash(&serde_json::to_vec(&request.op)?);
+        if !request.op.is_read() {
+            if let Some(earlier) = earlier_answer(&tx, request, digest.as_bytes())? {
+                tx.commit()?;
+                return Ok(earlier);
+            }
+        }
+        let savepoint = tx.savepoint()?;
+        let outcome = match (At {
+            tx: &savepoint,
+            now,
+            place: &request.place,
+        })
+        .run(&request.op)
+        {
+            Ok(reply) => {
+                // A queued lock is not remembered: asking again is how it keeps its turn.
+                if !request.op.is_read() && !matches!(reply, Reply::Queued { .. }) {
+                    savepoint.execute(
+                        "INSERT INTO ops VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            request.place,
+                            request.op_id,
+                            digest.as_bytes(),
+                            serde_json::to_string(&reply)?,
+                            now
+                        ],
+                    )?;
+                    savepoint.execute("DELETE FROM ops WHERE at < ?1", [now - OPS_KEEP_MS])?;
+                }
+                savepoint.commit()?;
+                Outcome::Ok(reply)
+            }
+            Err(Stop::Refused(refusal)) => {
+                drop(savepoint);
+                Outcome::Refused(refusal)
+            }
+            Err(Stop::Fault(error)) => return Err(error),
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+}
+
+fn earlier_answer(tx: &Transaction<'_>, request: &Request, digest: &[u8]) -> Result<Option<Outcome>, BusError> {
+    let row: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT digest, reply FROM ops WHERE place = ?1 AND op_id = ?2",
+            params![request.place, request.op_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((seen, reply)) = row else { return Ok(None) };
+    if seen != digest {
+        return Ok(Some(Outcome::Refused(Refusal::OpReused {
+            op_id: request.op_id.clone(),
+        })));
+    }
+    let reply: Reply = serde_json::from_str(&reply)?;
+    // A grant is repeated only while it is still true.
+    if let (Op::Lock { actor, .. } | Op::Renew { actor, .. }, Reply::Granted { leases } | Reply::Renewed { leases }) =
+        (&request.op, &reply)
+    {
+        let mut ended = Vec::new();
+        for lease in leases {
+            if live_fence(tx, &actor.channel, &lease.resource)? != Some(lease.fence) {
+                ended.push(lease.resource.clone());
+            }
+        }
+        if !ended.is_empty() {
+            return Ok(Some(Outcome::Refused(Refusal::NotHeld { resources: ended })));
+        }
+    }
+    Ok(Some(Outcome::Ok(reply)))
+}
+
+fn live_fence(tx: &Connection, channel: &str, resource: &str) -> rusqlite::Result<Option<i64>> {
+    tx.query_row(
+        "SELECT fence FROM leases WHERE channel = ?1 AND resource = ?2",
+        params![channel, resource],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn invalid(reason: impl Into<String>) -> Refusal {
+    Refusal::Invalid { reason: reason.into() }
+}
+
+fn check_name(what: &str, name: &str) -> Result<(), Refusal> {
+    let ok = !name.is_empty() && name.len() <= 128 && !name.chars().any(|c| c.is_whitespace() || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!("a {what} is 1 to 128 bytes without spaces: {name:?}")))
+    }
+}
+
+fn check_body(body: &str) -> Result<(), Refusal> {
+    if body.trim().is_empty() {
+        return Err(invalid("the text is empty"));
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(invalid(format!(
+            "{} bytes is over the {MAX_BODY_BYTES} limit; write a file and name it",
+            body.len()
+        )));
+    }
+    Ok(())
+}
+
+struct Agent {
+    incarnation: i64,
+    place: String,
+    session: Option<String>,
+    process: Option<Process>,
+    state: AgentState,
+    direct_cursor: i64,
+    broadcast_cursor: i64,
+}
+
+struct Turn {
+    id: i64,
+    resources: Vec<String>,
+}
+
+/// One operation in progress.
+struct At<'a> {
+    tx: &'a Connection,
+    now: i64,
+    place: &'a str,
+}
+
+impl At<'_> {
+    fn run(&self, op: &Op) -> Step<Reply> {
+        match op {
+            Op::Join {
+                channel,
+                name,
+                session,
+                process,
+                goal,
+            } => self.join(channel, name, session.as_deref(), process.as_ref(), goal.as_deref()),
+            Op::Status { actor, text } => {
+                check_body(text)?;
+                self.speaker(actor)?;
+                self.tx.execute(
+                    "UPDATE agents SET status = ?3, status_at = ?4 WHERE channel = ?1 AND name = ?2",
+                    params![actor.channel, actor.name, text, self.now],
+                )?;
+                Ok(Reply::Done)
+            }
+            Op::Done { actor, summary } => {
+                check_body(summary)?;
+                self.speaker(actor)?;
+                self.tx.execute(
+                    "UPDATE agents SET status = ?3, status_at = ?4 WHERE channel = ?1 AND name = ?2",
+                    params![actor.channel, actor.name, summary, self.now],
+                )?;
+                self.tx.execute(
+                    "UPDATE messages SET ask_state = 'moot' WHERE channel = ?1 AND sender = ?2 AND ask_state = 'open'",
+                    params![actor.channel, actor.name],
+                )?;
+                self.depart(&actor.channel, &actor.name, AgentState::Done)?;
+                Ok(Reply::Done)
+            }
+            Op::Say { actor, to, body } => {
+                check_body(body)?;
+                let sender = self.speaker(actor)?;
+                let recipient = match to {
+                    Some(to) => Some(self.recipient(&actor.channel, to)?),
+                    None => None,
+                };
+                let seq = self.post(actor, &sender, MessageKind::Say, to.as_deref(), None, body)?;
+                Ok(Reply::Sent { seq, recipient })
+            }
+            Op::Ask { actor, to, body } => {
+                check_body(body)?;
+                let sender = self.speaker(actor)?;
+                if *to == actor.name {
+                    return Err(invalid("that is a question to yourself").into());
+                }
+                let state = self.recipient(&actor.channel, to)?;
+                let seq = self.post(actor, &sender, MessageKind::Ask, Some(to), None, body)?;
+                if matches!(state, AgentState::Gone | AgentState::Done) {
+                    self.bounce(&actor.channel, to, state)?;
+                }
+                Ok(Reply::Sent {
+                    seq,
+                    recipient: Some(state),
+                })
+            }
+            Op::Reply { actor, ask, body } => self.reply(actor, *ask, body),
+            Op::Inbox {
+                actor,
+                direct_only,
+                limit,
+            } => self.inbox(actor, *direct_only, *limit),
+            Op::Ack {
+                actor,
+                through,
+                direct_only,
+            } => {
+                self.speaker(actor)?;
+                let last: i64 = self
+                    .tx
+                    .query_row("SELECT ifnull(max(seq), 0) FROM messages", [], |r| r.get(0))?;
+                let through = (*through).clamp(0, last);
+                self.tx.execute(
+                    "UPDATE agents SET direct_cursor = max(direct_cursor, ?3),
+                        broadcast_cursor = CASE WHEN ?4 THEN broadcast_cursor ELSE max(broadcast_cursor, ?3) END
+                     WHERE channel = ?1 AND name = ?2",
+                    params![actor.channel, actor.name, through, direct_only],
+                )?;
+                Ok(Reply::Acked { through })
+            }
+            Op::Lock {
+                actor,
+                resources,
+                ttl_ms,
+                intent,
+            } => self.lock(actor, resources, *ttl_ms, intent.as_deref()),
+            Op::Renew {
+                actor,
+                resources,
+                ttl_ms,
+            } => {
+                self.worker(actor)?;
+                let expires = self.now + check_ttl(*ttl_ms)?;
+                let held = self.held(&actor.channel, &actor.name)?;
+                let wanted = if resources.is_empty() {
+                    held.iter().cloned().collect()
+                } else {
+                    distinct(resources)?
+                };
+                let ended: Vec<String> = wanted.iter().filter(|r| !held.contains(*r)).cloned().collect();
+                if !ended.is_empty() {
+                    return Err(Refusal::NotHeld { resources: ended }.into());
+                }
+                self.extend(&actor.channel, &wanted, expires)?;
+                Ok(Reply::Renewed {
+                    leases: self.leases(&actor.channel, &wanted)?,
+                })
+            }
+            Op::Release { actor, resources } => self.release(actor, resources),
+            Op::Check {
+                channel,
+                resource,
+                fence,
+            } => Ok(Reply::Checked {
+                live: live_fence(self.tx, channel, resource)? == Some(*fence),
+            }),
+            Op::Presence { alive: _, dead } => {
+                for process in dead {
+                    let mut find = self.tx.prepare_cached(
+                        "SELECT channel, name FROM agents
+                         WHERE place = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4 AND state = 'live'",
+                    )?;
+                    let ended: Vec<(String, String)> = find
+                        .query_map(params![self.place, process.pid, process.started, process.boot], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    for (channel, name) in ended {
+                        self.depart(&channel, &name, AgentState::Gone)?;
+                    }
+                }
+                Ok(Reply::Done)
+            }
+            Op::Overview { channel } => Ok(Reply::Overview(self.overview(channel.as_deref())?)),
+        }
+    }
+
+    // Agents.
+
+    fn agent(&self, channel: &str, name: &str) -> rusqlite::Result<Option<Agent>> {
+        self.tx
+            .prepare_cached(
+                "SELECT a.incarnation, a.place, a.session, a.pid, a.started, a.boot, a.state, p.seen_at,
+                        a.direct_cursor, a.broadcast_cursor
+                 FROM agents a JOIN places p USING (place) WHERE a.channel = ?1 AND a.name = ?2",
+            )?
+            .query_row(params![channel, name], |r| {
+                Ok(Agent {
+                    incarnation: r.get(0)?,
+                    place: r.get(1)?,
+                    session: r.get(2)?,
+                    process: process_of(r, 3)?,
+                    state: self.state_of(&r.get::<_, String>(6)?, r.get(7)?),
+                    direct_cursor: r.get(8)?,
+                    broadcast_cursor: r.get(9)?,
+                })
+            })
+            .optional()
+    }
+
+    fn state_of(&self, stored: &str, place_seen_at: i64) -> AgentState {
+        match stored {
+            "gone" => AgentState::Gone,
+            "done" => AgentState::Done,
+            _ if self.now - place_seen_at > PLACE_SILENT_MS => AgentState::Unknown,
+            _ => AgentState::Live,
+        }
+    }
+
+    fn join(
+        &self,
+        channel: &str,
+        name: &str,
+        session: Option<&str>,
+        process: Option<&Process>,
+        goal: Option<&str>,
+    ) -> Step<Reply> {
+        check_name("channel", channel)?;
+        check_name("name", name)?;
+        if session.is_none() && process.is_none() {
+            return Err(invalid("join with a session or a process, so the name has an owner").into());
+        }
+        let before = self.agent(channel, name)?;
+        let last: i64 = self
+            .tx
+            .query_row("SELECT ifnull(max(seq), 0) FROM messages", [], |r| r.get(0))?;
+        let (incarnation, resumed, direct, broadcast) = match &before {
+            None => (1, false, last, last),
+            Some(old) => {
+                let same_process = process.is_some() && old.process.as_ref() == process && old.place == self.place;
+                let same_session = session.is_some() && old.session.as_deref() == session;
+                let present = matches!(old.state, AgentState::Live | AgentState::Unknown);
+                if present && !same_process && !same_session {
+                    return Err(Refusal::NameTaken {
+                        name: name.into(),
+                        session: old.session.clone(),
+                        place: old.place.clone(),
+                    }
+                    .into());
+                }
+                // Coming back as the same running process (after a compaction, say) keeps its leases.
+                let same = present && (same_process || (same_session && process.is_none() && old.process.is_none()));
+                if !same {
+                    self.drop_claims(channel, name)?;
+                }
+                let incarnation = if same { old.incarnation } else { old.incarnation + 1 };
+                (
+                    incarnation,
+                    same_session || same_process,
+                    old.direct_cursor,
+                    old.broadcast_cursor,
+                )
+            }
+        };
+        self.tx.execute(
+            "INSERT INTO agents (channel, name, incarnation, place, session, pid, started, boot, state, goal,
+                                 direct_cursor, broadcast_cursor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'live', ?9, ?10, ?11)
+             ON CONFLICT DO UPDATE SET incarnation = excluded.incarnation, place = excluded.place,
+                session = ifnull(excluded.session, session), pid = excluded.pid, started = excluded.started,
+                boot = excluded.boot, state = 'live', goal = ifnull(excluded.goal, goal)",
+            params![
+                channel,
+                name,
+                incarnation,
+                self.place,
+                session,
+                process.map(|p| p.pid),
+                process.map(|p| p.started),
+                process.map(|p| p.boot.as_str()),
+                goal,
+                direct,
+                broadcast
+            ],
+        )?;
+        let unread = self.tx.query_row(
+            "SELECT count(*) FROM messages WHERE channel = ?1 AND sender <> ?2
+               AND ((recipient = ?2 AND seq > ?3) OR (recipient IS NULL AND seq > ?4))",
+            params![channel, name, direct, broadcast],
+            |r| r.get(0),
+        )?;
+        let actor = Actor {
+            channel: channel.into(),
+            name: name.into(),
+            incarnation,
+        };
+        Ok(Reply::Joined { actor, resumed, unread })
+    }
+
+    /// Who is speaking. An agent whose process has ended may still be heard: its last words can
+    /// arrive after its death, from a place that was cut off.
+    fn speaker(&self, actor: &Actor) -> Step<Agent> {
+        let Some(agent) = self.agent(&actor.channel, &actor.name)? else {
+            return Err(Refusal::NotJoined {
+                name: actor.name.clone(),
+            }
+            .into());
+        };
+        if agent.incarnation != actor.incarnation {
+            return Err(Refusal::Superseded {
+                name: actor.name.clone(),
+            }
+            .into());
+        }
+        if agent.state == AgentState::Done {
+            return Err(Refusal::Finished {
+                name: actor.name.clone(),
+            }
+            .into());
+        }
+        Ok(agent)
+    }
+
+    /// A speaker that can hold leases: not one whose process has ended.
+    fn worker(&self, actor: &Actor) -> Step<Agent> {
+        let agent = self.speaker(actor)?;
+        if agent.state == AgentState::Gone {
+            return Err(Refusal::NotJoined {
+                name: actor.name.clone(),
+            }
+            .into());
+        }
+        Ok(agent)
+    }
+
+    fn recipient(&self, channel: &str, name: &str) -> Step<AgentState> {
+        match self.agent(channel, name)? {
+            Some(agent) => Ok(agent.state),
+            None => Err(Refusal::NoSuchRecipient { name: name.into() }.into()),
+        }
+    }
+
+    fn depart(&self, channel: &str, name: &str, state: AgentState) -> Step<()> {
+        let stored = if state == AgentState::Done { "done" } else { "gone" };
+        self.tx.execute(
+            "UPDATE agents SET state = ?3 WHERE channel = ?1 AND name = ?2",
+            params![channel, name, stored],
+        )?;
+        self.drop_claims(channel, name)?;
+        self.bounce(channel, name, state)
+    }
+
+    fn drop_claims(&self, channel: &str, name: &str) -> Step<()> {
+        self.tx.execute(
+            "DELETE FROM leases WHERE channel = ?1 AND holder = ?2",
+            params![channel, name],
+        )?;
+        self.tx.execute(
+            "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
+            params![channel, name],
+        )?;
+        Ok(())
+    }
+
+    // Messages.
+
+    fn post(
+        &self,
+        actor: &Actor,
+        sender: &Agent,
+        kind: MessageKind,
+        to: Option<&str>,
+        re: Option<i64>,
+        body: &str,
+    ) -> Step<i64> {
+        self.tx.execute(
+            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body, session, ask_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                self.now,
+                actor.channel,
+                kind_name(kind),
+                actor.name,
+                to,
+                re,
+                body,
+                sender.session,
+                (kind == MessageKind::Ask).then_some("open")
+            ],
+        )?;
+        Ok(self.tx.last_insert_rowid())
+    }
+
+    /// Return every open question to its asker: `name` will not answer.
+    fn bounce(&self, channel: &str, name: &str, state: AgentState) -> Step<()> {
+        let why = if state == AgentState::Done {
+            "has finished"
+        } else {
+            "is gone: its process ended"
+        };
+        self.tx.execute(
+            "INSERT INTO messages (at, channel, kind, sender, recipient, re, body)
+             SELECT ?3, channel, 'bounce', recipient, sender, seq, recipient || ' ' || ?4 || ', so this was not answered'
+             FROM messages WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open' ORDER BY seq",
+            params![channel, name, self.now, why],
+        )?;
+        self.tx.execute(
+            "UPDATE messages SET ask_state = 'bounced' WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open'",
+            params![channel, name],
+        )?;
+        Ok(())
+    }
+
+    fn reply(&self, actor: &Actor, ask: i64, body: &str) -> Step<Reply> {
+        check_body(body)?;
+        let sender = self.speaker(actor)?;
+        // A bounced question may still be answered by an agent that came back.
+        let asker: Option<String> = self
+            .tx
+            .query_row(
+                "UPDATE messages SET ask_state = 'answered'
+                 WHERE seq = ?1 AND channel = ?2 AND recipient = ?3 AND ask_state IN ('open', 'bounced')
+                 RETURNING sender",
+                params![ask, actor.channel, actor.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(asker) = asker else {
+            return Err(Refusal::NotYourAsk { ask }.into());
+        };
+        let recipient = Some(self.recipient(&actor.channel, &asker)?);
+        let seq = self.post(actor, &sender, MessageKind::Reply, Some(&asker), Some(ask), body)?;
+        Ok(Reply::Sent { seq, recipient })
+    }
+
+    fn inbox(&self, actor: &Actor, direct_only: bool, limit: u32) -> Step<Reply> {
+        let me = self.speaker(actor)?;
+        let limit = limit.clamp(1, 500) as usize;
+        let mut find = self.tx.prepare_cached(
+            "SELECT seq, at, kind, sender, recipient, re, body, session FROM messages
+             WHERE channel = ?1 AND sender <> ?2
+               AND ((recipient = ?2 AND seq > ?3) OR (recipient IS NULL AND seq > ?4 AND NOT ?5))
+             ORDER BY seq LIMIT ?6",
+        )?;
+        let mut messages: Vec<Message> = find
+            .query_map(
+                params![
+                    actor.channel,
+                    actor.name,
+                    me.direct_cursor,
+                    me.broadcast_cursor,
+                    direct_only,
+                    limit as i64 + 1
+                ],
+                |r| {
+                    Ok(Message {
+                        seq: r.get(0)?,
+                        at: r.get(1)?,
+                        kind: kind_from(&r.get::<_, String>(2)?),
+                        from: r.get(3)?,
+                        to: r.get(4)?,
+                        re: r.get(5)?,
+                        body: r.get(6)?,
+                        session: r.get(7)?,
+                    })
+                },
+            )?
+            .collect::<Result<_, _>>()?;
+        let more = messages.len() > limit;
+        messages.truncate(limit);
+        Ok(Reply::Inbox { messages, more })
+    }
+
+    // Leases.
+
+    fn lock(&self, actor: &Actor, resources: &[String], ttl_ms: i64, intent: Option<&str>) -> Step<Reply> {
+        self.worker(actor)?;
+        let (channel, me) = (actor.channel.as_str(), actor.name.as_str());
+        let wanted = distinct(resources)?;
+        if wanted.is_empty() {
+            return Err(invalid("name at least one resource").into());
+        }
+        let expires = self.now + check_ttl(ttl_ms)?;
+
+        let mut queue = Queue::load(self.tx, channel)?;
+        // One turn per agent. Asking for the same things keeps it; asking for others starts again.
+        if queue.turns.get(me).is_none_or(|turn| turn.resources != wanted) {
+            self.tx.execute(
+                "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
+                params![channel, me],
+            )?;
+            self.tx.execute(
+                "INSERT INTO turns (channel, name, resources, intent, keep_until) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    channel,
+                    me,
+                    serde_json::to_string(&wanted)?,
+                    intent,
+                    self.now + QUEUE_KEEP_MS
+                ],
+            )?;
+            queue.turns.insert(
+                me.into(),
+                Turn {
+                    id: self.tx.last_insert_rowid(),
+                    resources: wanted.clone(),
+                },
+            );
+        } else {
+            self.tx.execute(
+                "UPDATE turns SET keep_until = ?3 WHERE channel = ?1 AND name = ?2",
+                params![channel, me, self.now + QUEUE_KEEP_MS],
+            )?;
+        }
+
+        let deadlocked = queue.held_in_a_circle(me);
+        if !deadlocked.is_empty() {
+            return Err(Refusal::Deadlock { with: deadlocked }.into());
+        }
+        let behind = queue.blockers(me);
+        if !behind.is_empty() {
+            let behind = behind
+                .into_iter()
+                .map(|(resource, name, holds)| {
+                    let sql = if holds {
+                        "SELECT intent FROM leases WHERE channel = ?1 AND holder = ?2 AND resource = ?3"
+                    } else {
+                        "SELECT intent FROM turns WHERE channel = ?1 AND name = ?2 AND ?3 = ?3"
+                    };
+                    let intent = self.tx.query_row(sql, params![channel, name, resource], |r| r.get(0))?;
+                    Ok(Blocker {
+                        resource,
+                        name,
+                        holds,
+                        intent,
+                    })
+                })
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok(Reply::Queued { behind });
+        }
+
+        self.tx.execute(
+            "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
+            params![channel, me],
+        )?;
+        for resource in &wanted {
+            if queue.holder.contains_key(resource) {
+                continue; // Already mine: same fence, extended below.
+            }
+            let fence: i64 = self.tx.query_row(
+                "INSERT INTO fences VALUES (?1, ?2, 1) ON CONFLICT DO UPDATE SET last = last + 1 RETURNING last",
+                params![channel, resource],
+                |r| r.get(0),
+            )?;
+            self.tx.execute(
+                "INSERT INTO leases VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![channel, resource, me, fence, expires, intent],
+            )?;
+        }
+        self.extend(channel, &wanted, expires)?;
+        Ok(Reply::Granted {
+            leases: self.leases(channel, &wanted)?,
+        })
+    }
+
+    fn release(&self, actor: &Actor, resources: &[String]) -> Step<Reply> {
+        self.speaker(actor)?;
+        let (channel, me) = (&actor.channel, &actor.name);
+        let held = self.held(channel, me)?;
+        let asked = distinct(resources)?;
+        let queued: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT resources FROM turns WHERE channel = ?1 AND name = ?2",
+                params![channel, me],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let queued: Vec<String> = queued
+            .map(|q| serde_json::from_str(&q))
+            .transpose()?
+            .unwrap_or_default();
+        if asked.is_empty() || asked.iter().any(|r| queued.contains(r)) {
+            self.tx.execute(
+                "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
+                params![channel, me],
+            )?;
+        }
+        let ending: Vec<String> = held
+            .iter()
+            .filter(|r| asked.is_empty() || asked.contains(r))
+            .cloned()
+            .collect();
+        for resource in &ending {
+            self.tx.execute(
+                "DELETE FROM leases WHERE channel = ?1 AND resource = ?2 AND holder = ?3",
+                params![channel, resource, me],
+            )?;
+        }
+        let lost = asked
+            .into_iter()
+            .filter(|r| !held.contains(r) && !queued.contains(r))
+            .collect();
+        Ok(Reply::Released {
+            resources: ending,
+            lost,
+        })
+    }
+
+    fn held(&self, channel: &str, name: &str) -> rusqlite::Result<BTreeSet<String>> {
+        self.tx
+            .prepare_cached("SELECT resource FROM leases WHERE channel = ?1 AND holder = ?2")?
+            .query_map(params![channel, name], |r| r.get(0))?
+            .collect()
+    }
+
+    fn extend(&self, channel: &str, resources: &[String], expires: i64) -> rusqlite::Result<()> {
+        for resource in resources {
+            self.tx.execute(
+                "UPDATE leases SET expires_at = max(expires_at, ?3) WHERE channel = ?1 AND resource = ?2",
+                params![channel, resource, expires],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn leases(&self, channel: &str, resources: &[String]) -> rusqlite::Result<Vec<Lease>> {
+        let mut find = self.tx.prepare_cached(
+            "SELECT resource, holder, fence, expires_at, intent FROM leases WHERE channel = ?1 AND resource = ?2",
+        )?;
+        resources
+            .iter()
+            .map(|resource| find.query_row(params![channel, resource], lease_from))
+            .collect()
+    }
+
+    // The whole picture.
+
+    fn overview(&self, channel: Option<&str>) -> Step<Overview> {
+        let places = self
+            .tx
+            .prepare("SELECT place, seen_at FROM places ORDER BY place")?
+            .query_map([], |r| {
+                let seen_at: i64 = r.get(1)?;
+                Ok(PlaceRow {
+                    place: r.get(0)?,
+                    seen_at,
+                    silent: self.now - seen_at > PLACE_SILENT_MS,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let agents = self
+            .tx
+            .prepare(
+                "SELECT a.channel, a.name, a.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
+                    (SELECT count(*) FROM messages m
+                     WHERE m.channel = a.channel AND m.recipient = a.name AND m.seq > a.direct_cursor)
+                 FROM agents a JOIN places p USING (place)
+                 WHERE ?1 IS NULL OR a.channel = ?1 ORDER BY a.channel, a.name",
+            )?
+            .query_map([channel], |r| {
+                Ok(AgentRow {
+                    channel: r.get(0)?,
+                    name: r.get(1)?,
+                    place: r.get(2)?,
+                    state: self.state_of(&r.get::<_, String>(3)?, r.get(4)?),
+                    session: r.get(5)?,
+                    goal: r.get(6)?,
+                    status: r.get(7)?,
+                    status_at: r.get(8)?,
+                    unread_direct: r.get(9)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let held: Vec<(String, Lease)> = self
+            .tx
+            .prepare(
+                "SELECT resource, holder, fence, expires_at, intent, channel FROM leases
+                 WHERE ?1 IS NULL OR channel = ?1 ORDER BY channel, resource",
+            )?
+            .query_map([channel], |r| Ok((r.get(5)?, lease_from(r)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut queues: BTreeMap<String, Queue> = BTreeMap::new();
+        let mut leases = Vec::with_capacity(held.len());
+        for (channel, lease) in held {
+            if !queues.contains_key(&channel) {
+                queues.insert(channel.clone(), Queue::load(self.tx, &channel)?);
+            }
+            let waiting = queues[&channel].waiting_for(&lease.resource);
+            leases.push(LeaseRow {
+                channel,
+                lease,
+                waiting,
+            });
+        }
+        let open_asks = self
+            .tx
+            .prepare(
+                "SELECT channel, seq, sender, recipient, at, body FROM messages
+                 WHERE ask_state = 'open' AND (?1 IS NULL OR channel = ?1) ORDER BY seq",
+            )?
+            .query_map([channel], |r| {
+                Ok(OpenAsk {
+                    channel: r.get(0)?,
+                    seq: r.get(1)?,
+                    from: r.get(2)?,
+                    to: r.get(3)?,
+                    at: r.get(4)?,
+                    body: r.get(5)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Overview {
+            now: self.now,
+            places,
+            agents,
+            leases,
+            open_asks,
+        })
+    }
+}
+
+/// Who holds and who waits in one channel.
+struct Queue {
+    holder: BTreeMap<String, String>,
+    turns: BTreeMap<String, Turn>,
+}
+
+impl Queue {
+    fn load(tx: &Connection, channel: &str) -> Step<Self> {
+        let holder = tx
+            .prepare_cached("SELECT resource, holder FROM leases WHERE channel = ?1")?
+            .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let rows: Vec<(String, i64, String)> = tx
+            .prepare_cached("SELECT name, id, resources FROM turns WHERE channel = ?1")?
+            .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut turns = BTreeMap::new();
+        for (name, id, resources) in rows {
+            turns.insert(
+                name,
+                Turn {
+                    id,
+                    resources: serde_json::from_str(&resources)?,
+                },
+            );
+        }
+        Ok(Self { holder, turns })
+    }
+
+    /// What `name` waits for and does not already hold.
+    fn needs<'q>(&'q self, name: &'q str) -> impl Iterator<Item = &'q String> + 'q {
+        self.turns
+            .get(name)
+            .into_iter()
+            .flat_map(|turn| &turn.resources)
+            .filter(move |r| self.holder.get(*r).map(String::as_str) != Some(name))
+    }
+
+    /// The agents holding something `name` waits for.
+    fn holders(&self, name: &str) -> BTreeSet<&str> {
+        self.needs(name)
+            .filter_map(|r| self.holder.get(r))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Agents that asked before `name` did for something it also waits for.
+    fn ahead(&self, name: &str) -> BTreeSet<(&str, &str)> {
+        let Some(mine) = self.turns.get(name) else {
+            return BTreeSet::new();
+        };
+        let needs: BTreeSet<&String> = self.needs(name).collect();
+        self.turns
+            .iter()
+            .filter(|(other, turn)| other.as_str() != name && turn.id < mine.id)
+            .flat_map(|(other, _)| {
+                self.needs(other)
+                    .filter(|r| needs.contains(r))
+                    .map(|r| (r.as_str(), other.as_str()))
+            })
+            .collect()
+    }
+
+    /// Whether `from` waits on `to`, through any chain of holders and earlier turns.
+    fn waits_on(&self, from: &str, to: &str) -> bool {
+        let mut seen = BTreeSet::from([from]);
+        let mut stack = vec![from];
+        while let Some(name) = stack.pop() {
+            for next in self
+                .holders(name)
+                .into_iter()
+                .chain(self.ahead(name).into_iter().map(|(_, other)| other))
+            {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// `(resource, agent, holds)` for each thing between `name` and its grant. An earlier turn that
+    /// itself waits on `name` is passed over: making `name` wait for it would stop both.
+    fn blockers(&self, name: &str) -> Vec<(String, String, bool)> {
+        let mut found: Vec<_> = self
+            .needs(name)
+            .filter_map(|r| self.holder.get(r).map(|holder| (r.clone(), holder.clone(), true)))
+            .collect();
+        found.extend(
+            self.ahead(name)
+                .into_iter()
+                .filter(|(_, other)| !self.waits_on(other, name))
+                .map(|(resource, other)| (resource.to_owned(), other.to_owned(), false)),
+        );
+        found
+    }
+
+    /// The other agents in a circle of holders through `name`, each waiting for what the next holds.
+    /// Earlier turns cannot close such a circle, since [`Self::blockers`] passes over them.
+    fn held_in_a_circle(&self, name: &str) -> Vec<String> {
+        fn walk<'q>(
+            queue: &'q Queue,
+            at: &'q str,
+            home: &str,
+            seen: &mut BTreeSet<&'q str>,
+            path: &mut Vec<String>,
+        ) -> bool {
+            for next in queue.holders(at) {
+                if next == home {
+                    return true;
+                }
+                if seen.insert(next) {
+                    path.push(next.to_owned());
+                    if walk(queue, next, home, seen, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
+            }
+            false
+        }
+        let mut path = Vec::new();
+        if walk(self, name, name, &mut BTreeSet::new(), &mut path) {
+            path
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn waiting_for(&self, resource: &str) -> Vec<String> {
+        let mut waiting: Vec<(i64, &String)> = self
+            .turns
+            .iter()
+            .filter(|(name, turn)| {
+                turn.resources.iter().any(|r| r == resource) && self.holder.get(resource) != Some(name)
+            })
+            .map(|(name, turn)| (turn.id, name))
+            .collect();
+        waiting.sort_unstable();
+        waiting.into_iter().map(|(_, name)| name.clone()).collect()
+    }
+}
+
+fn distinct(resources: &[String]) -> Result<Vec<String>, Refusal> {
+    for resource in resources {
+        if resource.is_empty() || resource.len() > 1024 || resource.chars().any(char::is_control) {
+            return Err(invalid(format!("not a resource name: {resource:?}")));
+        }
+    }
+    Ok(resources.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect())
+}
+
+fn check_ttl(ttl_ms: i64) -> Result<i64, Refusal> {
+    if (1..=MAX_TTL_MS).contains(&ttl_ms) {
+        Ok(ttl_ms)
+    } else {
+        Err(invalid(format!(
+            "a lease lasts 1 to {MAX_TTL_MS} ms, not {ttl_ms}; renew a longer one"
+        )))
+    }
+}
+
+fn process_of(r: &Row<'_>, at: usize) -> rusqlite::Result<Option<Process>> {
+    let (pid, started, boot): (Option<i64>, Option<i64>, Option<String>) = (r.get(at)?, r.get(at + 1)?, r.get(at + 2)?);
+    Ok(pid
+        .zip(started)
+        .zip(boot)
+        .map(|((pid, started), boot)| Process { pid, started, boot }))
+}
+
+fn lease_from(r: &Row<'_>) -> rusqlite::Result<Lease> {
+    Ok(Lease {
+        resource: r.get(0)?,
+        holder: r.get(1)?,
+        fence: r.get(2)?,
+        expires_at: r.get(3)?,
+        intent: r.get(4)?,
+    })
+}
+
+fn kind_name(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Say => "say",
+        MessageKind::Ask => "ask",
+        MessageKind::Reply => "reply",
+        MessageKind::Bounce => "bounce",
+    }
+}
+
+fn kind_from(name: &str) -> MessageKind {
+    match name {
+        "ask" => MessageKind::Ask,
+        "reply" => MessageKind::Reply,
+        "bounce" => MessageKind::Bounce,
+        _ => MessageKind::Say,
+    }
+}
+
+#[cfg(test)]
+mod tests;

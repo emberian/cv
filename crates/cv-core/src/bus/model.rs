@@ -1,0 +1,323 @@
+//! Wire types. A [`Request`] is one JSON line to the hub; a [`Response`] is one line back.
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL: u32 = 1;
+/// A lease nobody renews ends after this long.
+pub const DEFAULT_TTL_MS: i64 = 180_000;
+pub const MAX_TTL_MS: i64 = 3_600_000;
+/// A queued lock request keeps its turn for this long after it last asked.
+pub const QUEUE_KEEP_MS: i64 = 60_000;
+/// A place unheard for this long is `Silent`: its agents are unknown, not dead.
+pub const PLACE_SILENT_MS: i64 = 30_000;
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub v: u32,
+    /// Correlates the response on a shared connection.
+    pub id: u64,
+    pub place: String,
+    /// Names this operation for good: resent after a lost answer, it returns the first answer.
+    pub op_id: String,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Response {
+    pub id: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok(Reply),
+    Refused(Refusal),
+}
+
+/// One agent in one channel. `incarnation` rises when the name is taken up by a new process, so an
+/// operation from the previous one is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub channel: String,
+    pub name: String,
+    pub incarnation: i64,
+}
+
+/// The operating-system process an agent runs in, exact across pid reuse and reboots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: i64,
+    pub started: i64,
+    pub boot: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    Join {
+        channel: String,
+        name: String,
+        /// The harness session, `claude:<id>`: what ties this agent to its transcript.
+        session: Option<String>,
+        process: Option<Process>,
+        goal: Option<String>,
+    },
+    /// Say where the work stands. Replaces the last status.
+    Status {
+        actor: Actor,
+        text: String,
+    },
+    /// Finish: releases every lease and answers no more mail.
+    Done {
+        actor: Actor,
+        summary: String,
+    },
+    /// `to: None` is everyone in the channel.
+    Say {
+        actor: Actor,
+        to: Option<String>,
+        body: String,
+    },
+    /// Stays open until the named agent replies, or bounces when that agent is gone.
+    Ask {
+        actor: Actor,
+        to: String,
+        body: String,
+    },
+    Reply {
+        actor: Actor,
+        ask: i64,
+        body: String,
+    },
+    /// Unread messages. Reading moves nothing; [`Op::Ack`] does, so mail lost on the way is read again.
+    Inbox {
+        actor: Actor,
+        direct_only: bool,
+        limit: u32,
+    },
+    /// `direct_only` leaves broadcasts up to `through` unread.
+    Ack {
+        actor: Actor,
+        through: i64,
+        direct_only: bool,
+    },
+    /// All of `resources` or none, first come first served. Ask again to keep the turn.
+    Lock {
+        actor: Actor,
+        resources: Vec<String>,
+        ttl_ms: i64,
+        intent: Option<String>,
+    },
+    /// Extend leases still held.
+    Renew {
+        actor: Actor,
+        resources: Vec<String>,
+        ttl_ms: i64,
+    },
+    /// Release leases, or give up a queued turn for them. Empty means all.
+    Release {
+        actor: Actor,
+        resources: Vec<String>,
+    },
+    /// Whether `fence` is still the live lease on `resource`: asked just before a guarded write.
+    Check {
+        channel: String,
+        resource: String,
+        fence: i64,
+    },
+    /// From the place itself: the processes it looked for and found, or found gone.
+    Presence {
+        alive: Vec<Process>,
+        dead: Vec<Process>,
+    },
+    Overview {
+        channel: Option<String>,
+    },
+}
+
+impl Op {
+    /// Operations that change nothing are answered afresh when resent.
+    pub fn is_read(&self) -> bool {
+        matches!(self, Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. })
+    }
+    /// Only these may wait in a place's spool while the hub is unreachable. A lock may not: nobody
+    /// can promise it.
+    pub fn may_spool(&self) -> bool {
+        matches!(
+            self,
+            Op::Status { .. } | Op::Say { .. } | Op::Reply { .. } | Op::Ask { .. } | Op::Done { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Joined {
+        actor: Actor,
+        resumed: bool,
+        unread: i64,
+    },
+    Done,
+    Sent {
+        seq: i64,
+        recipient: Option<AgentState>,
+    },
+    Inbox {
+        messages: Vec<Message>,
+        more: bool,
+    },
+    Acked {
+        through: i64,
+    },
+    Granted {
+        leases: Vec<Lease>,
+    },
+    Queued {
+        behind: Vec<Blocker>,
+    },
+    Renewed {
+        leases: Vec<Lease>,
+    },
+    /// `lost` had already ended when this arrived: someone else may have written since.
+    Released {
+        resources: Vec<String>,
+        lost: Vec<String>,
+    },
+    Checked {
+        live: bool,
+    },
+    Overview(Overview),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "refusal", rename_all = "snake_case")]
+pub enum Refusal {
+    #[error("{name} is in use by {session:?} on {place}")]
+    NameTaken {
+        name: String,
+        session: Option<String>,
+        place: String,
+    },
+    #[error("no agent {name} in this channel; join first")]
+    NotJoined { name: String },
+    #[error("a newer process has taken up {name}")]
+    Superseded { name: String },
+    #[error("{name} has finished; join again to continue")]
+    Finished { name: String },
+    #[error("no agent {name} has ever joined this channel")]
+    NoSuchRecipient { name: String },
+    #[error("#{ask} is not an open question to you")]
+    NotYourAsk { ask: i64 },
+    #[error("waiting here would deadlock with {with:?}; release what you hold first")]
+    Deadlock { with: Vec<String> },
+    #[error("not held any more: {resources:?}")]
+    NotHeld { resources: Vec<String> },
+    #[error("operation {op_id} was already used for something else")]
+    OpReused { op_id: String },
+    #[error("{reason}")]
+    Invalid { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Live,
+    /// Its place has not been heard from. Leases run to their TTL; mail waits.
+    Unknown,
+    /// Its process ended without saying so.
+    Gone,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Say,
+    Ask,
+    Reply,
+    /// An ask came back: its recipient is gone or done. `re` names the ask.
+    Bounce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub seq: i64,
+    pub at: i64,
+    pub kind: MessageKind,
+    pub from: String,
+    pub to: Option<String>,
+    pub re: Option<i64>,
+    pub body: String,
+    /// The sender's session, so a reader can open the transcript at `at`.
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub resource: String,
+    pub holder: String,
+    /// Rises with every grant of this resource and never repeats.
+    pub fence: i64,
+    pub expires_at: i64,
+    pub intent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub resource: String,
+    pub name: String,
+    /// Holding it, or only ahead in the queue.
+    pub holds: bool,
+    pub intent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overview {
+    pub now: i64,
+    pub places: Vec<PlaceRow>,
+    pub agents: Vec<AgentRow>,
+    pub leases: Vec<LeaseRow>,
+    pub open_asks: Vec<OpenAsk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRow {
+    pub place: String,
+    pub seen_at: i64,
+    pub silent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRow {
+    pub channel: String,
+    pub name: String,
+    pub place: String,
+    pub state: AgentState,
+    pub session: Option<String>,
+    pub goal: Option<String>,
+    pub status: Option<String>,
+    pub status_at: Option<i64>,
+    pub unread_direct: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRow {
+    pub channel: String,
+    #[serde(flatten)]
+    pub lease: Lease,
+    pub waiting: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAsk {
+    pub channel: String,
+    pub seq: i64,
+    pub from: String,
+    pub to: String,
+    pub at: i64,
+    pub body: String,
+}
