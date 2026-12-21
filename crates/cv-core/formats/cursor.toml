@@ -28,3 +28,46 @@ date = "2026-05-29"
 "field.tokenCount" = { status = "generic", note = "" }
 
 "field.providerOptions" = { status = "generic", note = "CLI injected context, summaries, model and error metadata" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.cursor"
+[home.read]
+"chats/*/*/store.db" = "sessions"
+"acp-sessions/*/store.db" = "sessions"
+[home.unread]
+"configuration, not something an agent did" = [
+  "argv.json", "cli-config.json", "mcp.json", "ide_state.json", "sandbox-policies", ".gitignore",
+]
+"the program itself, and what it downloaded or built" = [
+  "extensions", "projects/*/mcps", "projects/*/mcp-cache.json", "projects/*/canvases", "projects/*/rules",
+]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "skills", "skills-cursor", "plugins", "hooks.json*", "agents",
+]
+"locks, sockets and markers: they name a process, never its work" = ["projects/.agent-data-cleanup*"]
+"what a shell printed" = ["projects/*/terminals"]
+"an index or copy of the sessions cv reads from their own store" = ["projects/*/agent-transcripts"]
+"which edits a model made, by hash: the edits are in the sessions" = ["ai-tracking"]
+
+[[home]]
+path = "~/Library/Application Support/Cursor"
+electron = true
+[home.read]
+"User/globalStorage/state.vscdb" = "sessions"
+"User/workspaceStorage/*/state.vscdb" = "sessions"
+"User/workspaceStorage/*/workspace.json" = "the session's directory"
+[home.unread]
+"the editor's own state, extensions and settings" = [
+  "User/History", "User/snippets", "User/*.json", "User/globalStorage/storage.json", "User/globalStorage/*.*",
+]
+"an index or copy of the sessions cv reads from their own store" = [
+  "User/globalStorage/conversation-search.db", "User/globalStorage/state.vscdb.backup",
+  "User/workspaceStorage/*/state.vscdb.backup",
+]
+"extensions' own storage" = ["User/globalStorage/*", "User/workspaceStorage/*/*"]
+"internal logs and request dumps, which can hold secrets and account details" = ["process-monitor"]
+"the program itself, and what it downloaded or built" = [".com.todesktop.*"]
+"says something about agents, and cv does not read it yet" = ["AgentStores"]

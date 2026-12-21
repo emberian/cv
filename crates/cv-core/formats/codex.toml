@@ -65,3 +65,113 @@ realtime_item = { status = "carried", note = "paginated only" }
 "item.Reasoning" = { status = "ignored", note = "twin" }
 "item.FunctionCallOutput" = { status = "ignored", note = "twin" }
 "content.output_text" = { status = "generic", note = "content_blocks() reads `.text` off any part type, so no per-type arm" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.codex"
+env = "CODEX_HOME"
+[home.read]
+"sessions" = "sessions"
+"archived_sessions" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = [
+  "auth*", "mcp-oauth-locks", "installation_id", ".codex-global-state*", "..codex-global-state*",
+  "state_5.sqlite#remote_control_enrollments",
+]
+"internal logs and request dumps, which can hold secrets and account details" = [
+  "logs_2.sqlite", "log", "sqlite/logs_2.sqlite", "app-server-daemon", "node_repl",
+]
+"configuration, not something an agent did" = [
+  "browser", "computer-use", "config.toml*", "config.json", "AGENTS.md", "keybindings.json", "rules",
+  "instructions.md", "chrome-native-hosts-v2.json", "state_5.sqlite#external_agent_config_imports",
+  "state_5.sqlite#project*",
+]
+"the program itself, and what it downloaded or built" = [
+  "packages", "vendor_imports", ".tmp", "tmp", "version.json", "update-check.json", "code-review-plugin", "pets",
+]
+"a cache of what a server or the program can give again" = ["cache", "models_cache.json"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "skills", "plugins", "hooks.json*",
+]
+"locks, sockets and markers: they name a process, never its work" = [
+  "*.lock", "ipc", "app-server-control", "thread-writer-locks", "project-metadata-locks",
+  ".app-server-state-reconciled-v1", ".personality_migration", ".sandbox_migration", "rollout-migrations",
+]
+"snapshots of a shell's environment, which can hold exported secrets: never opened" = ["shell_snapshots"]
+"the app's window and interface state" = [
+  "ambient-suggestions", "tui-*", "state_5.sqlite#thread_sections", "state_5.sqlite#thread_read_receipts",
+  "slash_command_usage.json",
+]
+"put there by a person or a script, not by the harness" = [
+  "calibration", "takeovers", "specification-transport-conference-*.txt", "crossplayproxy.*",
+]
+"the person's typed input history: what reached an agent is in its session" = [
+  "history.jsonl", "history.json", "dictation-history", "transcription-history.jsonl",
+]
+"media and documents a session names by path" = ["attachments", "generated_images", "visualizations"]
+"an index or copy of the sessions cv reads from their own store" = [
+  "session_index.jsonl", "thread_history_1.sqlite#thread_*", "turn_metadata_1.sqlite#turns",
+  "turn_metadata_1.sqlite#facts", "state_5.sqlite#threads", "state_5.sqlite#session_model_ids",
+  "state_5.sqlite#thread_attachments", "state_5.sqlite#thread_dynamic_tools",
+]
+"superseded: the harness no longer writes it" = [
+  "sqlite/goals_1.sqlite", "sqlite/memories_1.sqlite", "sqlite/state_5.sqlite", "sqlite/codex-dev.db",
+]
+"the database's own bookkeeping" = [
+  "goals_1.sqlite#_sqlx_migrations", "memories_1.sqlite#_sqlx_migrations", "queue_1.sqlite#_sqlx_migrations",
+  "thread_history_1.sqlite#_sqlx_migrations", "state_5.sqlite#_sqlx_migrations", "state_5.sqlite#backfill_state",
+  "state_5.sqlite#rollout_migration_*", "sqlite/codex.db#codex_schema_migrations",
+  "sqlite/codex.db#local_app_server_feature_enablement", "sqlite/codex.db#local_thread_catalog*",
+]
+"says something about agents, and cv does not read it yet" = [
+  "goals_1.sqlite#thread_*", "queue_1.sqlite#queued_*", "memories_1.sqlite#stage1_outputs",
+  "memories_1.sqlite#jobs", "memories_1.sqlite#consolidation_progress", "memories", "process_manager",
+  "automations", "state_5.sqlite#thread_spawn_edges", "state_5.sqlite#guardian_review_feedback",
+  "sqlite/codex.db#inbox_items", "sqlite/codex.db#automations", "sqlite/codex.db#automation_runs",
+  "sqlite/codex.db#thread_timeline_ledger", "sqlite/codex.db#live_visualization_suggestions",
+  "sqlite/codex.db#active_chat_turns", "sqlite/codex.db#local_heartbeat_runs",
+]
+
+[[home]]
+path = "~/Library/Application Support/Codex"
+electron = true
+[home.unread]
+"Chromium's own component files" = [
+  "ActorSafetyLists",
+  "AmountExtractionHeuristicRegexes",
+  "BrowserMetrics*",
+  "CaptchaProviders",
+  "CertificateRevocation",
+  "ChromeFeatureState",
+  "Crowd Deny",
+  "Default",
+  "FileTypePolicies",
+  "Last Version",
+  "MEIPreload",
+  "OnDeviceHeadSuggestModel",
+  "Opt*",
+  "OriginTrials",
+  "PKIMetadata",
+  "RunningChromeVersion",
+  "SSLErrorAssistant",
+  "Safe*",
+  "Singleton*",
+  "Subresource Filter",
+  "TrustTokenKeyCommitments",
+  "WasmTtsEngine",
+  "WidevineCdm",
+  "ZxcvbnData",
+  "*_crx_cache",
+  "segmentation_platform",
+  "owl-feature-bootstrap-cache.json",
+  "storage-cache",
+]
+"credentials and account identity: never opened" = [".codex-tpp-*", "computer-use-helper.receipt"]
+"telemetry, usage and account limits" = ["statsig-state.json*"]
+"the program itself, and what it downloaded or built" = [
+  "codex-browser-app", "executor-plugins", "update-install-policy.json",
+]
+"the app's window and interface state" = ["browser-sidebar-*.json"]
+"media and documents a session names by path" = ["artifact-sessions"]

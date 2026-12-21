@@ -27,3 +27,24 @@ date = "2026-05-29"
 "v3.Compaction" = { status = "handled", note = "Summary" }
 "v3.Summary" = { status = "handled", note = "" }
 "v3.Resume" = { status = "generic", note = "bare marker" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/Library/Application Support/Zed"
+[home.read]
+"threads/threads.db" = "sessions"
+[home.unread]
+"the editor's own state, extensions and settings" = [
+  "agent-navigation-history.json", "copilot", "db", "debug_adapters", "extensions", "hang_traces", "languages",
+  "node", "prettier",
+]
+"the program itself, and what it downloaded or built" = ["external_agents"]
+"superseded: the harness no longer writes it" = ["threads/threads-db.*"]
+
+[[home]]
+path = "~/.config/zed"
+[home.unread]
+"configuration, not something an agent did" = [".tmp*", "settings*.json", "themes", "keymap.json"]
+"superseded: the harness no longer writes it" = ["conversations", "embeddings", "prompts"]

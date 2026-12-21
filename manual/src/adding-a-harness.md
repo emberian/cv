@@ -113,6 +113,21 @@ vocabulary. `source_files` includes the wire codec.
 appear in the source, none restates an arm, every `ignore_literals` entry is an arm literal.
 [`cv formats`](cli.md#cv-formats) names record types real sessions carry that the manifest lacks.
 
+Name everything else the harness keeps too, so the next store it adds shows as `NEW`:
+
+```toml
+[[home]]
+path = "~/.yours"
+env = "YOURS_HOME"
+[home.read]                       # pattern = where cv shows it; `file#table` is a database table
+"sessions/*/*.jsonl" = "sessions"
+[home.unread]                     # reason = what it covers
+"credentials: never opened" = ["auth.json"]
+```
+
+`*` matches within one name, the most literal match decides, and a pattern covers what is below it
+unless another goes deeper.
+
 A harness `cv port` writes can add `[load]`: how the harness itself continues a session, with
 `${session}`, `${prompt}`, `${base_url}`, `${api_key}` and `${home}` filled in by the caller.
 

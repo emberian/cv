@@ -33,3 +33,13 @@ date = "2026-10-11"
 "history_item.json" = { status = "handled", note = "parentTaskId -> Lineage.parent; mode, rootTaskId, totals -> extra" }
 "tasks/_index.json" = { status = "ignored", note = "the task-history index; history_item.json carries the same row" }
 "checkpoints" = { status = "ignored", note = "per-task shadow git repo; ui checkpoint_saved records point into it" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.roo"
+[home.read]
+"tasks" = "sessions"
+[home.unread]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]

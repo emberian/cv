@@ -315,6 +315,13 @@ ignored`, and `handled` only for an item no match arm names; an item the adapter
 `handled` by inference). `cargo test -p clustervision-core --test formats_manifest` holds the
 manifest to the source; `tools/harness-drift.sh` greps the `~/pug` checkouts against the manifests.
 
+The same census covers what lies beside the conversations. `[[home]]` in a manifest names every
+file, directory and database table a harness keeps: `[home.read]` maps a pattern to where cv shows
+it, `[home.unread]` maps a reason to the patterns it covers, and what neither matches is **new**
+(`formats::stores`). It reads names, sizes, times and table names, never contents; a credential is
+listed by its file name and opened by nothing. `formats_manifest` fails when a store said to be
+read is named by no source file of its adapter.
+
 ## 8. Where this is going (the attractor)
 
 *Named 2026-09-20 in a parsimony pass. Not a plan; a direction.* cv keeps discovering one idea and

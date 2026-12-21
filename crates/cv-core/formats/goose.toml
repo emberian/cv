@@ -37,3 +37,27 @@ date = "2026-10-11"
 "column.parent_session_id" = { status = "handled", note = "" }
 "table.usage_ledger" = { status = "ignored", note = "not read" }
 "table.schema_version" = { status = "handled", note = "16" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/Library/Application Support/Block.block.goose"
+[home.read]
+"sessions" = "sessions"
+
+[[home]]
+path = "~/.local/share/goose"
+[home.read]
+"sessions" = "sessions"
+
+[[home]]
+path = "~/.config/goose"
+[home.unread]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"configuration, not something an agent did" = ["config.yaml*", "permission*"]
+
+[[home]]
+path = "~/.local/state/goose"
+[home.unread]
+"internal logs and request dumps, which can hold secrets and account details" = ["logs"]

@@ -74,3 +74,34 @@ date = "2026-10-11"
 "role.user" = { status = "generic", note = "the `_` arm: user and anything unknown" }
 # `message.origin.kind` — who put the text in the user slot.
 "origin.injection" = { status = "generic", note = "injection/system_trigger/unknown -> InjectedContext/Harness" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.kimi-code"
+env = "KIMI_CODE_HOME"
+[home.read]
+"sessions/wd_*/*/state.json" = "sessions"
+"sessions/wd_*/*/agents" = "sessions"
+"session_index.jsonl" = "sessions"
+"workspaces.json" = "the session's directory"
+[home.unread]
+"credentials and account identity: never opened" = ["credentials", "oauth", "device_id"]
+"internal logs and request dumps, which can hold secrets and account details" = [
+  "logs", "telemetry", "sessions/wd_*/*/logs", "migration-*",
+]
+"configuration, not something an agent did" = [
+  "config.toml*", "tui.toml", "region", "projects.json", "workspace-trust", "migrations-effort.json",
+]
+"the program itself, and what it downloaded or built" = ["bin", "updates"]
+"a cache of what a server or the program can give again" = [
+  "cache", "image-upload-cache", "search-index", "sessions/.index-*",
+]
+"locks, sockets and markers: they name a process, never its work" = ["locks", ".projects-write-lock"]
+"the app's window and interface state" = ["feedback-survey-state.json"]
+"the person's typed input history: what reached an agent is in its session" = ["user-history"]
+"copies of the person's files, for undo" = ["file-history"]
+"media and documents a session names by path" = ["file", "files", "sessions/wd_*/*/media"]
+"an index or copy of the sessions cv reads from their own store" = ["workspaces.json.pre-*"]
+"says something about agents, and cv does not read it yet" = ["sessions/wd_*/*/notify"]

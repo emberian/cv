@@ -44,3 +44,17 @@ date = "2026-10-11"
 "system.goal_turn_end" = { status = "ignored", note = "" }
 "system.omni_recall" = { status = "ignored", note = "" }
 "system.managed_session_*" = { status = "ignored", note = "managed-session protocol" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.qwen"
+[home.read]
+"projects/*/chats" = "sessions"
+"projects/*/subagents" = "show --subagents"
+"tmp" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["oauth_creds.json", "installation_id"]
+"configuration, not something an agent did" = ["settings.json"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]

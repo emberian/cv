@@ -42,3 +42,31 @@ date = "2026-10-11"
 "part.functionResponse" = { status = "generic", note = "" }
 "part.inlineData" = { status = "generic", note = "image" }
 "part.fileData" = { status = "generic", note = "file" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.gemini"
+[home.read]
+"tmp/*/chats" = "sessions"
+"tmp/*/checkpoint*.json" = "sessions"
+"tmp/*/logs.json" = "sessions"
+"tmp/*/*/plans" = "show --kind plan"
+"tmp/*/*/tracker" = "show --kind plan"
+"projects.json" = "the session's directory"
+"history/*/.project_root" = "the session's directory"
+"tmp/*/.project_root" = "the session's directory"
+[home.unread]
+"credentials and account identity: never opened" = ["google_accounts.json", "installation_id", "oauth_creds.json"]
+"configuration, not something an agent did" = [
+  "settings.json*", "trustedFolders.json", "GEMINI.md", "config", "sandbox",
+]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"the program itself, and what it downloaded or built" = ["tmp/bin", "state.json"]
+"Antigravity's homes: accounted for under antigravity" = ["antigravity*"]
+"the person's typed input history: what reached an agent is in its session" = ["tmp/*/shell_history"]
+"internal logs and request dumps, which can hold secrets and account details" = ["tmp/*/server.log"]
+"media and documents a session names by path" = ["tmp/*/images"]
+"what a tool printed, spilled beside the session" = ["tmp/*/*_*.txt", "tmp/*/tool-outputs", "tmp/*/tool_output"]
+"put there by a person or a script, not by the harness" = ["tmp/prompt_wh2.txt"]

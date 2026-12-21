@@ -62,3 +62,36 @@ date = "2026-10-11"
 "column.reasoning" = { status = "handled", note = "" }
 "column.reasoning_content" = { status = "handled", note = "" }
 "column.reasoning_details" = { status = "handled", note = "" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.hermes"
+env = "HERMES_HOME"
+[home.read]
+"state.db#sessions" = "sessions"
+"state.db#messages" = "sessions"
+"state.db#system_prompts" = "sessions"
+"state.db#state_meta" = "show --kind goal,schedule"
+"profiles/*/state.db" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["auth.json", "auth.lock", "pairing", ".env"]
+"internal logs and request dumps, which can hold secrets and account details" = ["logs", "sessions"]
+"configuration, not something an agent did" = ["config.yaml*", "SOUL.md", "profiles"]
+"the program itself, and what it downloaded or built" = ["bin", "sandboxes", ".update_check", "source-checks"]
+"a cache of what a server or the program can give again" = [
+  "cache", "models_dev_cache.json", ".skills_prompt_snapshot.json",
+]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "skills", "plugins", "hooks",
+]
+"media and documents a session names by path" = ["audio_cache", "image_cache"]
+"the database's own bookkeeping" = [
+  "state.db#schema_version", "state.db#session_model_usage", "state.db#gateway_*", "state.db#compression_locks",
+  "state.db#session_turn_leases",
+]
+"an index or copy of the sessions cv reads from their own store" = [
+  "state.db#messages_fts*", "state.db#conversation_generations", "backups",
+]
+"says something about agents, and cv does not read it yet" = ["memories", "cron", "state.db#async_delegations"]

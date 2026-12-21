@@ -53,3 +53,23 @@ date = "2026-10-11"
 "table.session_entry_snapshots" = { status = "ignored", note = "2026.10: skillsSnapshot/systemPromptReport side table" }
 "file.subagents_runs" = { status = "ignored", note = "JSONL era subagents/runs.json; sqlite era state/openclaw.sqlite subagent_runs" }
 "file.cron" = { status = "ignored", note = "cron/jobs.json + cron/runs/<job>.jsonl; sqlite era cron_jobs/cron_run_receipts" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.openclaw"
+env = "OPENCLAW_STATE_DIR"
+[home.read]
+"agents/*/sessions" = "sessions"
+"agents/*/agent/openclaw-agent*.sqlite" = "sessions"
+"cron" = "show --kind schedule"
+"subagents" = "show --kind subagent_spawn"
+"state/openclaw.sqlite" = "show --kind schedule"
+[home.unread]
+"credentials and account identity: never opened" = ["identity", "credentials"]
+"configuration, not something an agent did" = [
+  "openclaw.json*", "agents/*/agent/models.json", "agents/*/agent/auth*",
+]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"files the agent works in" = ["workspace"]

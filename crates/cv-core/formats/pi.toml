@@ -33,3 +33,17 @@ date = "2026-11-19"
 "tree.leaf" = { status = "generic", note = "the last entry is the default leaf (Pi's own rule); no literal names it" }
 "entry.context_edit" = { status = "carried", note = "projected onto targetId in lean reads (null drops, object swaps content); raw edit record carried under complete" }
 "writer" = { status = "ignored", note = "the writer is not implemented; the reader is the first deliverable" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.pi"
+[home.read]
+"agent/sessions" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["agent/auth.json"]
+"configuration, not something an agent did" = ["agent/settings.json", "agent/models.json"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "agent/skills",
+]

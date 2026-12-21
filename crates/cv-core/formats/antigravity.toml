@@ -114,3 +114,155 @@ date = "2026-11-21"
 
 # Unknown future Cortex step types carried verbatim under Demand::COMPLETE.
 "record.*" = { status = "carried", note = "unrecognized Cortex step types become Carrier messages under Demand::COMPLETE" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.gemini/antigravity-cli"
+[home.read]
+"brain/*/.system_generated/logs" = "sessions"
+"brain/*/.system_generated/subagents" = "show --subagents, lanes"
+"brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"annotations/*.pbtxt" = "the session's title"
+"conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
+"conversations/*.db#steps" = "sessions"
+"conversations/*.db#gen_metadata" = "sessions"
+"conversations/*.db#trajectory_metadata_blob" = "sessions"
+"conversations/*.db#trajectory_meta" = "sessions"
+"conversations/*.db#parent_references" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["installation_id", "daemon"]
+"internal logs and request dumps, which can hold secrets and account details" = ["log", "cli.log", "crashes"]
+"configuration, not something an agent did" = [
+  "settings.json", "mcp_config.json", "user_settings.pb", "global_skills", "plugin_data", "sidecar_data",
+  "jetski_state.pbtxt", "antigravity_state.pbtxt",
+]
+"the program itself, and what it downloaded or built" = [
+  "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
+]
+"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
+"the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
+"media and documents a session names by path" = [
+  "media_cas", "brain/*/.user_uploaded", "brain/*/*", ".html_artifacts", "html_artifacts",
+]
+"work files the agent made, as the transcript tells" = ["brain/*/scratch", "scratch", "worktrees", "code_tracker"]
+"what a tool or task printed: the transcript names the file" = [
+  "brain/*/.system_generated/steps", "brain/*/.system_generated/tasks",
+]
+"the database's own bookkeeping" = ["conversations/*.db#executor_metadata", "conversations/*.db#battle_mode_infos"]
+"an index or copy of the sessions cv reads from their own store" = [
+  "conversation_summaries.db#conversations_fts", "conversation_summaries.db#search_schema_version",
+  "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
+  "conversations/*.jsonl",
+]
+"says something about agents, and cv does not read it yet" = [
+  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
+]
+
+[[home]]
+path = "~/.gemini/antigravity"
+[home.read]
+"brain/*/.system_generated/logs" = "sessions"
+"brain/*/.system_generated/subagents" = "show --subagents, lanes"
+"brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"annotations/*.pbtxt" = "the session's title"
+"conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
+"conversations/*.db#steps" = "sessions"
+"conversations/*.db#gen_metadata" = "sessions"
+"conversations/*.db#trajectory_metadata_blob" = "sessions"
+"conversations/*.db#trajectory_meta" = "sessions"
+"conversations/*.db#parent_references" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["installation_id", "daemon"]
+"internal logs and request dumps, which can hold secrets and account details" = ["log", "cli.log", "crashes"]
+"configuration, not something an agent did" = [
+  "settings.json", "mcp_config.json", "user_settings.pb", "global_skills", "plugin_data", "sidecar_data",
+  "jetski_state.pbtxt", "antigravity_state.pbtxt",
+]
+"the program itself, and what it downloaded or built" = [
+  "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
+]
+"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
+"the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
+"media and documents a session names by path" = [
+  "media_cas", "brain/*/.user_uploaded", "brain/*/*", ".html_artifacts", "html_artifacts",
+]
+"work files the agent made, as the transcript tells" = ["brain/*/scratch", "scratch", "worktrees", "code_tracker"]
+"what a tool or task printed: the transcript names the file" = [
+  "brain/*/.system_generated/steps", "brain/*/.system_generated/tasks",
+]
+"the database's own bookkeeping" = ["conversations/*.db#executor_metadata", "conversations/*.db#battle_mode_infos"]
+"an index or copy of the sessions cv reads from their own store" = [
+  "conversation_summaries.db#conversations_fts", "conversation_summaries.db#search_schema_version",
+  "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
+  "conversations/*.jsonl",
+]
+"says something about agents, and cv does not read it yet" = [
+  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
+]
+
+[[home]]
+path = "~/.gemini/antigravity-ide"
+[home.read]
+"brain/*/.system_generated/logs" = "sessions"
+"brain/*/.system_generated/subagents" = "show --subagents, lanes"
+"brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"annotations/*.pbtxt" = "the session's title"
+"conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
+"conversations/*.db#steps" = "sessions"
+"conversations/*.db#gen_metadata" = "sessions"
+"conversations/*.db#trajectory_metadata_blob" = "sessions"
+"conversations/*.db#trajectory_meta" = "sessions"
+"conversations/*.db#parent_references" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["installation_id", "daemon"]
+"internal logs and request dumps, which can hold secrets and account details" = ["log", "cli.log", "crashes"]
+"configuration, not something an agent did" = [
+  "settings.json", "mcp_config.json", "user_settings.pb", "global_skills", "plugin_data", "sidecar_data",
+  "jetski_state.pbtxt", "antigravity_state.pbtxt",
+]
+"the program itself, and what it downloaded or built" = [
+  "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
+]
+"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
+"the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
+"media and documents a session names by path" = [
+  "media_cas", "brain/*/.user_uploaded", "brain/*/*", ".html_artifacts", "html_artifacts",
+]
+"work files the agent made, as the transcript tells" = ["brain/*/scratch", "scratch", "worktrees", "code_tracker"]
+"what a tool or task printed: the transcript names the file" = [
+  "brain/*/.system_generated/steps", "brain/*/.system_generated/tasks",
+]
+"the database's own bookkeeping" = ["conversations/*.db#executor_metadata", "conversations/*.db#battle_mode_infos"]
+"an index or copy of the sessions cv reads from their own store" = [
+  "conversation_summaries.db#conversations_fts", "conversation_summaries.db#search_schema_version",
+  "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
+  "conversations/*.jsonl",
+]
+"says something about agents, and cv does not read it yet" = [
+  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
+]
+
+[[home]]
+path = "~/.gemini/antigravity-backup"
+[home.unread]
+"the app's own backup from before it moved" = ["*"]
+
+[[home]]
+path = "~/.antigravity"
+[home.unread]
+"the program itself, and what it downloaded or built" = ["antigravity", "argv.json", "extensions"]
+
+[[home]]
+path = "~/Library/Application Support/Antigravity"
+electron = true
+[home.unread]
+"credentials and account identity: never opened" = ["credential-user-scope", "app_storage.json"]
+"the program itself, and what it downloaded or built" = ["bin"]
+"locks, sockets and markers: they name a process, never its work" = ["DevToolsActivePort"]
+"the app's window and interface state" = ["window_state.json"]
+"the editor's own state, extensions and settings" = ["User"]

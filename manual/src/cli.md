@@ -1100,6 +1100,7 @@ How much of each harness's on-disk vocabulary cv understands.
 cv formats                         # what real sessions hold, per harness
 cv formats --harness codex         # just one
 cv formats --recent 50 --json
+cv formats --recent 0              # only what each harness keeps on disk, no session parsed
 ```
 
 It counts the record vocabulary in recent sessions, uninterpreted records included (as
@@ -1113,6 +1114,11 @@ It counts the record vocabulary in recent sessions, uninterpreted records includ
 | `generic` | interpreted by a blanket rule, so no per-item literal exists |
 | `carried` | kept verbatim as a carrier under a complete read (`Demand::COMPLETE`), dropped otherwise |
 | `ignored` | known and deliberately skipped (transient, UI-only, or a duplicate) |
+
+Then it accounts for each harness's homes (`homes` in `--json`): every file, directory and database
+table there is **read** (with where cv shows it), **not read** (with the reason), or `NEW`, a store
+no manifest names. Only names, sizes, times and table names are looked at, never contents. Of a
+harness's project and session directories it looks inside the `N` most recently changed.
 
 ### `cv recipes`
 

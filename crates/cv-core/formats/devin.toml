@@ -91,3 +91,59 @@ date = "2026-10-11"
 "extension.subagent/chain_node_id" = { status = "handled", note = "→ extra.subagent" }
 "extension.barista/prompt_cache_footer" = { status = "ignored", note = "prompt-cache hint; no informational content" }
 "ext.subagent/chain_node_id" = { status = "handled", note = "run_subagent result row: the child chain tail when subagent_heads has no row" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.local/share/devin"
+[home.read]
+"cli/sessions.db#sessions" = "sessions"
+"cli/sessions.db#message_nodes" = "sessions"
+"cli/sessions.db#subagent_heads" = "show --subagents"
+[home.unread]
+"credentials and account identity: never opened" = ["credentials.toml", "mcp", "cli/installation_id"]
+"the program itself, and what it downloaded or built" = ["cli/_versions"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "cli/plugins*",
+]
+"the app's window and interface state" = ["cli/app_state.json"]
+"internal logs and request dumps, which can hold secrets and account details" = ["cli/logs"]
+"configuration, not something an agent did" = ["cli/trusted_workspaces.json"]
+"locks, sockets and markers: they name a process, never its work" = ["cli/session_locks", "cli/*.lock"]
+"the database's own bookkeeping" = [
+  "cli/sessions.db#refinery_schema_history", "cli/sessions.db#app_state", "cli/sessions.db#live_row_times",
+  "cli/sessions.db#session_window_tools",
+]
+"an index or copy of the sessions cv reads from their own store" = [
+  "cli/sessions.db#message_search*", "cli/transcripts",
+]
+"the person's typed input history: what reached an agent is in its session" = ["cli/sessions.db#prompt_history"]
+"says something about agents, and cv does not read it yet" = [
+  "memory", "cli/summaries", "cli/sessions.db#tool_call_state", "cli/sessions.db#rendered_commits",
+]
+
+[[home]]
+path = "~/.config/devin"
+[home.unread]
+"configuration, not something an agent did" = ["config.json*", "cli"]
+
+[[home]]
+path = "~/.devin"
+[home.unread]
+"the program itself, and what it downloaded or built" = ["argv.json", "extensions"]
+
+[[home]]
+path = "~/.devin-shared"
+[home.unread]
+"the app's window and interface state" = ["sharedStorage"]
+
+[[home]]
+path = "~/Library/Application Support/Devin"
+electron = true
+[home.unread]
+"locks, sockets and markers: they name a process, never its work" = [
+  "*.sock", "code.lock", ".devin-migration-complete",
+]
+"the program itself, and what it downloaded or built" = ["PartialDownloads"]
+"the editor's own state, extensions and settings" = ["User"]

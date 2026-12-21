@@ -28,3 +28,53 @@ synthetic_reason = { status = "handled", note = "compaction_meta → compaction 
 "file.compaction" = { status = "ignored", note = "compaction/, compaction_checkpoints/, compaction_requests/: the history is rewritten in place" }
 "file.workflows" = { status = "ignored", note = "workflows/wf_<run>/{state.json,journal.jsonl,script.rhai,args.json}" }
 "file.plan" = { status = "ignored", note = "plan.json (todo_write), plan_mode.json, rewind_points.jsonl" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.grok"
+[home.read]
+"sessions/*/*/chat_history.jsonl" = "sessions"
+"sessions/*/*/updates.jsonl" = "sessions"
+"sessions/*/*/summary.json" = "sessions"
+"sessions/*/*/system_prompt.txt" = "sessions"
+"sessions/*/*/subagents" = "show --subagents"
+"sessions/*/*/plan.json" = "show --kind plan"
+"sessions/*/*/rewind_points.jsonl" = "show --kind checkpoint"
+[home.unread]
+"credentials and account identity: never opened" = ["auth.json*", "agent_id"]
+"internal logs and request dumps, which can hold secrets and account details" = [
+  "logs", "memtrace", "sessions/*/*/events.jsonl",
+]
+"configuration, not something an agent did" = [
+  "config.toml", "managed_config.lock", "trusted_folders.toml*", "settings_cache.json", "experiments_remote*",
+  "completions",
+]
+"the program itself, and what it downloaded or built" = [
+  "bin", "bundled", "CHANGELOG*", "docs", "downloads", "README.md", "version.json", "vendor", ".metadata_version",
+  "grove", "projects/*/mcps", "upload_queue",
+]
+"a cache of what a server or the program can give again" = ["models_cache.json*", "marketplace-cache"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "hooks", "installed-plugins", "skills",
+]
+"locks, sockets and markers: they name a process, never its work" = ["*.lock", "relocations", "sessions/*/*/*.lock"]
+"the app's window and interface state" = [
+  "last-copy.txt", "slash-mru.json", "tip_cursor.json", "campaigns_state.json*",
+  "sessions/*/*/announcement_state.json", "sessions/*/*/title_refresh_idx", "sessions/*/*/resume_status.json",
+]
+"the person's typed input history: what reached an agent is in its session" = ["sessions/*/prompt_history.jsonl"]
+"an index or copy of the sessions cv reads from their own store" = [
+  "sessions/session_search.sqlite", "worktrees.db", "sessions/*/*/usage.json", "sessions/*/*/compaction",
+  "sessions/*/*/compaction_checkpoints",
+]
+"what a tool printed, spilled beside the session" = [
+  "projects/*/agent-tools", "projects/*/terminals", "sessions/*/*/terminal", "sessions/*/*/mcp",
+  "sessions/*/*/web_fetch",
+]
+"says something about agents, and cv does not read it yet" = [
+  "active_sessions.json*", "process-records", "memory", "memory-v2", "sessions/*/*/plan_mode.json",
+  "sessions/*/*/prompt_context.json", "sessions/*/*/tool_definitions.json", "sessions/*/*/resources_state.json",
+  "sessions/*/*/signals.json",
+]

@@ -5,7 +5,7 @@
 //! Kimi → `~/.kimi-code`) and the adapters degraded to "old data only" without a single error. The
 //! 2026-09-19 re-verification was a manual census with `jq`; this module makes it a command.
 //!
-//! Three instruments, each cheap and mechanical:
+//! Four instruments, each cheap and mechanical:
 //!
 //! 1. **Manifests** — `formats/<harness>.toml`, embedded at compile time (one per
 //!    [`Harness::ALL`] entry, by the macro that declares the harness list): the upstream commit the
@@ -25,6 +25,8 @@
 //!    format-complete mode and tally message kinds, block types and — the point — the record
 //!    vocabulary the adapter did NOT interpret (carriers), marking anything absent from the
 //!    manifest as **new**. Drift shows up the day it lands on disk.
+//! 4. **[`stores::homes`]** — each harness's home vs manifest: every file, directory and database
+//!    table there is read, known and deliberately not read (with the reason), or new.
 //!
 //! ## Manifest key grammar (the rule `check` implements)
 //!
@@ -57,6 +59,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+pub mod stores;
+pub use stores::{Account, HomeCensus};
 
 /// How an adapter treats one vocabulary item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +131,9 @@ pub struct Manifest {
     /// How the harness continues a session from its store against a caller-chosen provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
+    /// Everything the harness keeps on disk, accounted for by name ([`stores`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home: Vec<stores::Home>,
 }
 
 impl Manifest {
@@ -394,6 +402,8 @@ pub enum FindingKind {
     HandledRestatesArm,
     /// An `ignore_literals` entry no match arm uses any more.
     IgnoreLiteralUnused,
+    /// A `[home.read]` pattern whose file or table name appears nowhere in the adapter source.
+    StoreReadMissingInSource,
     /// The manifest names a source file that does not exist.
     SourceFileMissing,
     /// The manifest itself does not parse (or names another harness).
@@ -406,6 +416,7 @@ impl FindingKind {
             FindingKind::HandledMissingInSource => "handled_missing_in_source",
             FindingKind::HandledRestatesArm => "handled_restates_arm",
             FindingKind::IgnoreLiteralUnused => "ignore_literal_unused",
+            FindingKind::StoreReadMissingInSource => "store_read_missing_in_source",
             FindingKind::SourceFileMissing => "source_file_missing",
             FindingKind::ManifestInvalid => "manifest_invalid",
         }
@@ -588,6 +599,24 @@ pub fn check(m: &Manifest, sources: &[(String, String)]) -> Vec<Divergence> {
             ));
         }
     }
+    // 3. a store said to be read is named by the source that reads it: the pattern's last name
+    //    without a wildcard.
+    for pattern in m.home.iter().flat_map(|home| home.read.keys()) {
+        let named = pattern
+            .split(['/', '#'])
+            .rfind(|name| !name.is_empty() && !name.contains('*'));
+        if named.is_some_and(|name| !contains_word(&all_text, name)) {
+            findings.push(finding(
+                &m.harness,
+                FindingKind::StoreReadMissingInSource,
+                pattern.clone(),
+                format!(
+                    "[home.read] says cv reads it, but {:?} does not name it",
+                    m.source_files
+                ),
+            ));
+        }
+    }
     findings
 }
 
@@ -708,6 +737,9 @@ pub struct HarnessCensus {
     /// Which of the manifest's `carried` types did not show up in these sessions
     /// (informational: either rare, or the sample is small).
     pub unseen_manifest_types: Vec<String>,
+    /// What the harness keeps in each of its homes on this machine.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub homes: Vec<HomeCensus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -729,6 +761,38 @@ impl Census {
         }
         v
     }
+
+    /// Every store the manifests do not name, with its harness and home.
+    pub fn new_stores(&self) -> impl Iterator<Item = (&str, &Path, &stores::NewStore)> {
+        self.harnesses.iter().flat_map(|(h, c)| {
+            c.homes
+                .iter()
+                .flat_map(move |home| home.new.iter().map(move |s| (h.as_str(), home.path.as_path(), s)))
+        })
+    }
+}
+
+/// How many sibling directories (projects, sessions) the home census looks inside when no sample
+/// size is asked for.
+pub const HOME_SAMPLE: usize = 20;
+
+/// The home census alone, for every harness with a home here: no session is parsed.
+pub fn census_homes(harness: Option<Harness>, sample: usize) -> BTreeMap<String, Vec<HomeCensus>> {
+    let of = |h: &Harness| -> Option<(String, Vec<HomeCensus>)> {
+        let homes = stores::homes(&manifest(*h).ok()?, sample);
+        (!homes.is_empty()).then(|| (h.as_str().to_owned(), homes))
+    };
+    let wanted: Vec<Harness> = Harness::ALL
+        .into_iter()
+        .filter(|h| harness.is_none_or(|want| want == *h))
+        .collect();
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        wanted.par_iter().filter_map(of).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    wanted.iter().filter_map(of).collect()
 }
 
 /// The record type a carrier message stands for: `extra[<harness>]["record_type"]` (the v2
@@ -840,7 +904,7 @@ fn unseen_carried_types(manifest: &Manifest, records: &BTreeMap<String, RecordSt
 }
 
 /// Parse the `recent` most recent sessions per harness in format-complete mode and tally what
-/// they hold against the manifests.
+/// they hold against the manifests, then account for everything else in the harness's homes.
 pub fn census(harness: Option<Harness>, recent: usize) -> Census {
     let mut out = Census {
         recent,
@@ -882,6 +946,10 @@ pub fn census(harness: Option<Harness>, recent: usize) -> Census {
             c.unseen_manifest_types = unseen_carried_types(m, &c.records);
         }
         out.harnesses.insert(name.to_string(), c);
+    }
+    let sample = if recent == 0 { HOME_SAMPLE } else { recent };
+    for (name, homes) in census_homes(harness, sample) {
+        out.harnesses.entry(name).or_default().homes = homes;
     }
     out
 }
@@ -1188,6 +1256,7 @@ provider_env = { T_CONFIG = "{\"url\":\"${base_url}/v1\",\"key\":\"${api_key}\"}
             upstream: Upstream::default(),
             types: BTreeMap::new(),
             load: None,
+            home: Vec::new(),
         };
         m.types.insert(
             "record.context.append_message".into(),
@@ -1223,6 +1292,7 @@ provider_env = { T_CONFIG = "{\"url\":\"${base_url}/v1\",\"key\":\"${api_key}\"}
             upstream: Upstream::default(),
             types: BTreeMap::new(),
             load: None,
+            home: Vec::new(),
         };
         m.types.insert(
             "table.transcript_events".into(),
@@ -1283,6 +1353,7 @@ provider_env = { T_CONFIG = "{\"url\":\"${base_url}/v1\",\"key\":\"${api_key}\"}
             upstream: Upstream::default(),
             types: BTreeMap::new(),
             load: None,
+            home: Vec::new(),
         };
         m.types.insert(
             "user".into(),

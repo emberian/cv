@@ -33,3 +33,15 @@ date = "2026-10-11"
 "field.taskType" = { status = "handled", note = "subagent_task | team, kept in extra" }
 "db.sessions" = { status = "ignored", note = "db/sessions.db duplicates the session rows (plus schedules, spawn queue)" }
 "db.teams" = { status = "ignored", note = "db/teams.db: team events, tasks, runs, outcomes" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.cline"
+[home.read]
+"tasks" = "sessions"
+"data/sessions" = "sessions"
+[home.unread]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"configuration, not something an agent did" = ["data/*"]

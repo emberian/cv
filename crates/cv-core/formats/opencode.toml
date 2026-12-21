@@ -47,3 +47,66 @@ date = "2026-10-11"
 "error.ProviderAuthError" = { status = "generic", note = "" }
 "error.ContextOverflowError" = { status = "generic", note = "" }
 "error.MessageAbortedError" = { status = "generic", note = "" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.local/share/opencode"
+[home.read]
+"opencode.db#session" = "sessions"
+"opencode.db#message" = "sessions"
+"opencode.db#part" = "sessions"
+"opencode.db#session_v2" = "sessions"
+"opencode.db#session_message" = "sessions"
+"opencode.db#todo" = "show --kind plan"
+"storage/session" = "sessions"
+"storage/message" = "sessions"
+"storage/part" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = [
+  "auth.json", "opencode.db#credential", "opencode.db#account*", "opencode.db#control_account",
+  "opencode.db#session_share",
+]
+"internal logs and request dumps, which can hold secrets and account details" = ["log"]
+"the program itself, and what it downloaded or built" = ["bin", "repos"]
+"copies of the person's files, for undo" = ["snapshot"]
+"the database's own bookkeeping" = [
+  "opencode.db#__drizzle_migrations", "opencode.db#migration", "opencode.db#event*", "opencode.db#kv",
+  "opencode.db#session_part", "storage/migration",
+]
+"configuration, not something an agent did" = [
+  "opencode.db#project*", "opencode.db#permission", "opencode.db#workspace", "opencode.db#worktree",
+  "opencode.db#instruction_*", "storage/project",
+]
+"media and documents a session names by path" = ["opencode.db#blob*"]
+"superseded: the harness no longer writes it" = ["storage/*"]
+"what a shell printed" = ["shell"]
+"says something about agents, and cv does not read it yet" = [
+  "opencode.db#session_inbox", "opencode.db#job", "opencode.db#schedule",
+]
+
+[[home]]
+path = "~/.local/state/opencode"
+[home.unread]
+"the person's typed input history: what reached an agent is in its session" = ["prompt-*.jsonl"]
+"locks, sockets and markers: they name a process, never its work" = ["locks", "service.json"]
+"the app's window and interface state" = ["model.json"]
+
+[[home]]
+path = "~/.config/opencode"
+[home.unread]
+"credentials and account identity: never opened" = ["antigravity-accounts.json", "service.json"]
+"configuration, not something an agent did" = ["opencode.json", "oh-my-*", ".gitignore"]
+"the program itself, and what it downloaded or built" = ["node_modules", "package.json", "bun.lock"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+
+[[home]]
+path = "~/.cache/opencode"
+[home.unread]
+"the program itself, and what it downloaded or built" = ["*"]
+
+[[home]]
+path = "~/.opencode"
+[home.unread]
+"the program itself, and what it downloaded or built" = ["*"]

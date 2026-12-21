@@ -22,3 +22,19 @@ date = "2026-05-29"
 "block.contentBlock" = { status = "generic", note = "style.type thinking → reasoning" }
 "part.text" = { status = "generic", note = "" }
 "part.file" = { status = "generic", note = "" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.lmstudio"
+[home.read]
+"conversations" = "sessions"
+[home.unread]
+"credentials and account identity: never opened" = ["credentials"]
+"internal logs and request dumps, which can hold secrets and account details" = ["server-logs"]
+"configuration, not something an agent did" = ["config-presets", "mcp.json", "settings.json"]
+"the program itself, and what it downloaded or built" = [".internal", "bin", "extensions", "hub", "models"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"media and documents a session names by path" = ["user-files"]
+"files the agent works in" = ["working-directories", "workspace", "scratchpads", "projects"]

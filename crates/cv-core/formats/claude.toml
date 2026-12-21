@@ -50,6 +50,10 @@ mode = { status = "carried", note = "UI mode" }
 "api-request" = { status = "carried", note = "request ledger (2.1.300+): one per API call — params, base/keep + tail blob hashes, cacheControl, requestDigest" }
 "api-request-shape" = { status = "carried", note = "request ledger: the system prompt + tool schemas one or more requests sent, keyed by shapeHash" }
 "api-request-blob" = { status = "carried", note = "request ledger: one request message keyed by hash; its `message` is a request body, never a turn" }
+"api-request-route" = { status = "carried", note = "request ledger (2.1.35x): which provider and kind of credential answered; account detail, never shown" }
+"call-started" = { status = "carried", note = "written 10-120 ms before the assistant record holding the same tool_use, so it says nothing that block does not (2026-12: 2,893 calls)" }
+"data-flow-records" = { status = "carried", note = "request ledger (2.1.35x): response ids and what was listed or sent with them; meaning not established" }
+"derived-from" = { status = "carried", note = "the sessions this one came from {id, via: resume | subprocess | compact | background, started?} (2.1.35x); not yet lineage" }
 "tools-used" = { status = "carried", note = "tools used in session {tools, sessionId} (2.1.31x+)" }
 "last-prompt" = { status = "carried", note = "loader leaf pointer {leafUuid, lastPrompt, explicit?, rewound?}" }
 "queue-operation" = { status = "carried", note = "input queue" }
@@ -112,6 +116,7 @@ result = { status = "carried", note = "legacy sub-agent telemetry / journal resu
 "attachment.compact_file_reference" = { status = "generic", note = "rendered → injected context" }
 "attachment.thinking_drop" = { status = "generic", note = "rendered → injected context" }
 "attachment.deferred_tools_record" = { status = "generic", note = "rendered → injected context" }
+"attachment.critical_system_reminder" = { status = "generic", note = "rendered → injected context (2.1.35x)" }
 "attachment.hook_cancelled" = { status = "generic", note = "rendered → injected context" }
 "attachment.hook_non_blocking_error" = { status = "generic", note = "rendered → injected context; unrendered → carried" }
 "attachment.hook_system_message" = { status = "generic", note = "rendered → injected context" }
@@ -124,3 +129,82 @@ result = { status = "carried", note = "legacy sub-agent telemetry / journal resu
 "attachment.max_turns_reached" = { status = "generic", note = "--max-turns hit {maxTurns, turnCount, exitCommitted} (2.1.302+); never rendered, so carried only" }
 # Store layout the adapter walks (see `store` above) — path segments, not record types.
 "assistant.synthetic" = { status = "generic", note = "model `<synthetic>` / isApiErrorMessage → System notice or error" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.claude"
+env = "CLAUDE_CONFIG_DIR"
+[home.read]
+"projects/*/*.jsonl" = "sessions"
+"transcripts/*.jsonl" = "sessions"
+"projects/*/*/subagents" = "show --subagents, lanes"
+"projects/*/*/workflows" = "workflow"
+"projects/*/*/tool-results" = "the tool result that names the file"
+"tasks/*/*.json" = "show --kind plan"
+[home.unread]
+"credentials and account identity: never opened" = [
+  "sessions/*.key", "daemon/control.key", ".credentials.json", "mcp-needs-auth-cache.json",
+]
+"internal logs and request dumps, which can hold secrets and account details" = ["debug", "daemon.log", "telemetry"]
+"configuration, not something an agent did" = [
+  "settings*", "keybindings.json", "remote-settings.json*", "CLAUDE*.md", "backups", "state",
+]
+"telemetry, usage and account limits" = ["policy-limits.json*", "stats-cache.json"]
+"the program itself, and what it downloaded or built" = [
+  "chrome", "downloads", "ide", ".last-cleanup", ".last-update-result.json", "daemon/dispatch",
+  "daemon/attach-journal", "daemon/roster.json",
+]
+"snapshots of a shell's environment, which can hold exported secrets: never opened" = [
+  "session-env", "shell-snapshots",
+]
+"a cache of what a server or the program can give again" = ["cache"]
+"locks, sockets and markers: they name a process, never its work" = ["tasks/*/.lock", "tasks/*/.highwatermark"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "skills", "commands", "hooks", "plugins",
+]
+"put there by a person or a script, not by the harness" = [
+  "breadstuffs-usage-report", "postmark-correspondents.md", "fleet-agents.json", "rm-guard", "recovery",
+  "projects/*/readings*",
+]
+"the person's typed input history: what reached an agent is in its session" = ["history.jsonl", "paste-cache"]
+"copies of the person's files, for undo" = ["file-history"]
+"written by a model about a session, later (/insights): an opinion, not a record" = ["usage-data"]
+"written by cv beside the session it reshaped" = ["projects/*/*.flat.jsonl", "projects/*/*.rewind.json"]
+"feedback the person sent the vendor" = ["feedback"]
+"says something about agents, and cv does not read it yet" = [
+  "sessions/*.json", "jobs", "plans", "projects/*/memory",
+]
+
+[[home]]
+path = "~/Library/Application Support/Claude"
+electron = true
+[home.unread]
+"credentials and account identity: never opened" = [
+  "ant-*", "buddy-tokens.json", "ca-bundle.pem", "remote-control-state.json",
+]
+"configuration, not something an agent did" = [
+  "claude_desktop_config.json", "config.json*", "cowork-enabled-cli-ops.json", "extensions-*.json",
+]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = [
+  "Claude Extensions",
+  "Claude Extensions Settings",
+]
+"the program itself, and what it downloaded or built" = [
+  "claude-code", "claude-code-vm", "vm_bundles", "vm-support-probe.json", "fcache", "spaces-present",
+]
+"the app's window and interface state" = ["window-state.json", "git-worktrees.json"]
+"telemetry, usage and account limits" = ["plan-usage-history.json"]
+"copies of the person's files, for undo" = ["git-shadow"]
+"says something about agents, and cv does not read it yet" = ["claude-code-sessions", "local-agent-mode-sessions"]
+
+[[home]]
+path = "~/.local/share/claude"
+[home.unread]
+"the program itself, and what it downloaded or built" = ["versions"]
+
+[[home]]
+path = "~/.local/state/claude"
+[home.unread]
+"locks, sockets and markers: they name a process, never its work" = ["locks"]

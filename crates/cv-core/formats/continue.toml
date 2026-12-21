@@ -23,3 +23,16 @@ date = "2026-10-11"
 "field.contextItems" = { status = "generic", note = "→ File" }
 "field.toolCallStates" = { status = "handled", note = "cn CLI: per-call status + output on the assistant item -> a Tool message" }
 "field.usage" = { status = "handled", note = "cn CLI: OpenAI usage names + model + cost_cents -> Usage" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.continue"
+env = "CONTINUE_GLOBAL_DIR"
+[home.read]
+"sessions" = "sessions"
+[home.unread]
+"internal logs and request dumps, which can hold secrets and account details" = ["logs"]
+"skills, commands, hooks and plugins a person installed: configuration, not something an agent did" = ["skills"]
+"configuration, not something an agent did" = ["config.*", "permissions.yaml"]

@@ -38,3 +38,27 @@ date = "2026-10-11"
 "wire.Notification" = { status = "ignored", note = "" }
 "wire.MCPLoadingBegin" = { status = "ignored", note = "" }
 "wire.MCPLoadingEnd" = { status = "ignored", note = "" }
+
+# ── homes ── everything the harness keeps on disk, by name (cv_core::formats::stores). `read`: where cv shows it;
+# `unread`: why cv does not read it. What neither names is NEW in `cv formats`.
+
+[[home]]
+path = "~/.kimi"
+env = "KIMI_SHARE_DIR"
+[home.read]
+"sessions/*/*/context*.jsonl" = "sessions"
+"sessions/*/*/wire.jsonl" = "sessions"
+"sessions/*/*/state.json" = "show --kind plan,approval"
+"sessions/*/*/subagents" = "show --subagents"
+"kimi.json" = "the session's directory"
+"config.toml" = "the default model"
+[home.unread]
+"credentials and account identity: never opened" = ["credentials", "device_id"]
+"internal logs and request dumps, which can hold secrets and account details" = ["logs", "telemetry"]
+"locks, sockets and markers: they name a process, never its work" = [
+  ".migrated-to-kimi-code", ".migration-nudge", "latest_version.txt", "skipped_version.txt",
+]
+"the person's typed input history: what reached an agent is in its session" = ["user-history"]
+"says something about agents, and cv does not read it yet" = [
+  "plans", "sessions/*/*/tasks", "sessions/*/*/notifications",
+]
