@@ -27,6 +27,10 @@ pub(super) struct Spool {
     waiting: VecDeque<Entry>,
     /// Something in the file is not in `waiting`.
     stale: bool,
+    /// `file` has the name `path` by a rename that a power cut may still undo.
+    unsettled: bool,
+    /// Makes the names in a file's directory last. A test has it fail.
+    pub(super) sync_dir: fn(&Path) -> io::Result<()>,
 }
 
 struct Entry {
@@ -99,11 +103,14 @@ impl Spool {
                 .map(Entry::read)
                 .collect(),
             stale: false,
+            unsettled: false,
+            sync_dir,
         })
     }
 
     /// Keep `request` for good before returning. One already kept is not kept twice.
     pub(super) fn keep(&mut self, mut request: Request) -> io::Result<()> {
+        self.settle()?;
         if self.find(&request.op_id).is_some() {
             return Ok(());
         }
@@ -197,24 +204,40 @@ impl Spool {
             self.file.set_len(0)?;
             self.len = 0;
         } else {
-            let new = self.path.with_extension("new");
-            let _ = std::fs::remove_file(&new);
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&new)?;
             let lines: Vec<u8> = self.waiting.iter().flat_map(|entry| &entry.line).copied().collect();
-            file.write_all(&lines)?;
-            file.sync_all()?;
-            std::fs::rename(&new, &self.path)?;
-            sync_dir(&self.path)?;
-            (self.file, self.len) = (file, lines.len() as u64);
+            // From the rename on this is the file, whatever fails after it.
+            self.file = replace(&self.path, &lines)?;
+            self.len = lines.len() as u64;
+            self.unsettled = true;
         }
         self.stale = false;
+        self.settle()
+    }
+
+    /// Until this succeeds a restart may find the file from before the rename, so nothing is promised.
+    fn settle(&mut self) -> io::Result<()> {
+        if self.unsettled {
+            (self.sync_dir)(&self.path)?;
+            self.unsettled = false;
+        }
         Ok(())
     }
+}
+
+/// Give `path` this content, whole or not at all. The name lasts once its directory is synced.
+fn replace(path: &Path, lines: &[u8]) -> io::Result<File> {
+    let new = path.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)?;
+    file.write_all(lines)?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)?;
+    Ok(file)
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {

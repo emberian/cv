@@ -567,28 +567,61 @@ fn what_was_said_to_one_hub_is_never_delivered_to_another() {
     assert_eq!(first.unread_direct, 2);
 }
 
+/// What ann of database `db` says to everyone, as a place takes it.
+fn said(db: &str, body: &str) -> Request {
+    let actor = Actor {
+        db: db.into(),
+        channel: "c".into(),
+        name: "ann".into(),
+        incarnation: 1,
+    };
+    let bytes = line(Op::Say {
+        actor,
+        to: None,
+        body: body.into(),
+    });
+    match Frame::decode(&bytes).unwrap() {
+        Frame::Request(request) => request,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The rename succeeded and the directory cannot be synced: the old file has no name any more.
+#[test]
+fn a_spool_promises_nothing_while_its_new_file_may_not_last() {
+    let home = Home::new();
+    fs::create_dir(home.bus()).unwrap();
+    let path = home.bus().join("spool.jsonl");
+    let on_disk = || -> Vec<String> {
+        let text = fs::read_to_string(&path).unwrap();
+        let bodies = text.lines().map(|line| match Frame::decode(line.as_bytes()).unwrap() {
+            Frame::Request(request) => request.op.said().unwrap().1.to_owned(),
+            other => panic!("{other:?}"),
+        });
+        bodies.collect()
+    };
+    let mut spool = Spool::open(&path).unwrap();
+    let first = said("h1", "delivered");
+    spool.keep(first.clone()).unwrap();
+    spool.keep(said("h2", "waits")).unwrap();
+    let works = std::mem::replace(&mut spool.sync_dir, |_| Err(std::io::Error::other("the disk is ill")));
+    assert!(spool.delivered(&first.op_id, "h1").is_err());
+    assert_eq!(on_disk(), ["waits"]);
+    let next = said("h1", "next");
+    for _ in 0..2 {
+        assert!(spool.keep(next.clone()).is_err(), "a restart might not find it");
+    }
+    assert_eq!(on_disk(), ["waits"]);
+    spool.sync_dir = works;
+    spool.keep(next).unwrap();
+    assert_eq!(on_disk(), ["waits", "next"], "it is in the file that has the name");
+}
+
 #[test]
 fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
     let home = Home::new();
     fs::create_dir(home.bus()).unwrap();
     let path = home.bus().join("spool.jsonl");
-    let said = |db: &str, body: &str| {
-        let actor = Actor {
-            db: db.into(),
-            channel: "c".into(),
-            name: "ann".into(),
-            incarnation: 1,
-        };
-        let bytes = line(Op::Say {
-            actor,
-            to: None,
-            body: body.into(),
-        });
-        match Frame::decode(&bytes).unwrap() {
-            Frame::Request(request) => request,
-            other => panic!("{other:?}"),
-        }
-    };
     let mut spool = Spool::open(&path).unwrap();
     for (db, body) in [("h1", "a"), ("h2", "b"), ("h1", "c"), ("h1", "d")] {
         spool.keep(said(db, body)).unwrap();

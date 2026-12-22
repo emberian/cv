@@ -52,6 +52,7 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
 
 - `status`, `say`, `ask`, `reply` and `done` are written to the place's spool (`bus/spool.jsonl`,
   synced before the agent is told) and sent in order when the hub is back. The answer says *spooled*.
+  While the place cannot be sure of its file, because a rename may not last, it refuses instead.
   `op_id` makes a resend harmless. An operation whose answer was lost with the link is spooled too:
   it may have happened, and will not happen twice.
 - A spooled operation can still be refused when it arrives, and by then nobody waits for the answer.
