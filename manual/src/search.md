@@ -86,6 +86,10 @@ Bare terms search the title, the exchange and cwd, and all must match. tantivy s
 - **Phrases**: `"formal verification"`.
 - **Booleans**: `lean AND proof`, `rust OR zig`.
 
+A query that is not valid syntax is read as words where its punctuation is prose or code
+(`can't`, `argv[0]`, `std::io::Error`, `--flag`). An unclosed quote or parenthesis, or an operator with
+nothing beside it, is an error.
+
 `--limit` caps rows (default **20**); `--harness` filters before ranking, in both modes.
 
 ### Sub-agents

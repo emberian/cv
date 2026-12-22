@@ -3289,15 +3289,27 @@ fn is_valid_fuzzy_token(body: &str) -> bool {
         && slop.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Rewrite natural-language colons and path tokens (`error: foo:bar`, `~/dev/x:123`,
-/// `std::io::Error`, `path::PathBuf`) into quoted phrase tokens while preserving valid Tantivy
-/// schema field filters (`harness:claude`), boolean operators, parentheses, and existing quotes.
+/// Characters of prose and code that the query grammar takes for its own.
+const GRAMMAR: [char; 12] = [':', '/', '~', '\'', '`', '[', ']', '{', '}', '<', '>', '^'];
+
+/// `foo^2`, or the `^2` after a phrase.
+fn is_boost(tok: &str) -> bool {
+    tok.split_once('^').is_some_and(|(stem, by)| {
+        stem.chars().all(|c| c.is_alphanumeric() || c == '_') && !by.is_empty() && by.parse::<f32>().is_ok()
+    })
+}
+
+/// Rewrite words the grammar would trip over (`can't`, `error: foo:bar`, `~/dev/x:123`,
+/// `std::io::Error`, `argv[0]`) into quoted phrases and drop lone marks (`-`, `->`), while
+/// preserving valid Tantivy schema field filters (`harness:claude`) with their ranges, boosts,
+/// boolean operators, parentheses, and existing quotes.
 fn sanitize_natural_query(query: &str) -> Option<String> {
     let mut out = String::with_capacity(query.len() + 8);
     let mut chars = query.char_indices().peekable();
     let mut in_quotes = false;
     let mut escaped = false;
     let mut changed = false;
+    let mut in_range = false;
 
     while let Some((idx, ch)) = chars.next() {
         if in_quotes {
@@ -3329,12 +3341,18 @@ fn sanitize_natural_query(query: &str) -> Option<String> {
             chars.next();
         }
         let tok = &query[idx..end];
-        if !tok.contains([':', '/', '~']) {
+        if in_range {
+            in_range = !tok.ends_with([']', '}']);
+            out.push_str(tok);
+            continue;
+        }
+        let lone = !tok.contains(|c: char| c.is_alphanumeric() || c == '*') && !matches!(tok, "&&" | "||");
+        if is_boost(tok) || !(lone || tok.contains(GRAMMAR) || tok.starts_with("--")) {
             out.push_str(tok);
             continue;
         }
         let (prefix, body) = match tok.strip_prefix(['+', '-']) {
-            Some(rest) if !rest.is_empty() => (&tok[..1], rest),
+            Some(rest) if !rest.is_empty() && !rest.starts_with('-') => (&tok[..1], rest),
             _ => ("", tok),
         };
         if !body.contains([':', '/']) && is_valid_fuzzy_token(body) {
@@ -3350,7 +3368,9 @@ fn sanitize_natural_query(query: &str) -> Option<String> {
         }
         if is_schema_field_spec(body) {
             let (field, rest) = body.split_once(':').expect("checked above");
-            if rest.starts_with(['[', '{']) || !rest.contains([':', '/', '~', '[', ']', '{', '}', '*', '^']) {
+            let range = rest.starts_with(['[', '{']);
+            if range || !(rest.contains(GRAMMAR) || rest.contains('*')) {
+                in_range = range && !rest.ends_with([']', '}']);
                 out.push_str(tok);
             } else {
                 changed = true;
@@ -6639,6 +6659,7 @@ mod tests {
             chunk.add_text(f.id, id);
             chunk.add_text(f.kind, KIND_BODY);
             chunk.add_i64(f.first_msg, 0);
+            chunk.add_i64(f.created_at, 5);
             chunk.add_text(f.harness, harness);
             chunk.add_text(f.cwd, cwd);
             chunk.add_text(f.title, format!("title {id}"));
@@ -6651,6 +6672,13 @@ mod tests {
             "claude",
             "/Users/ember/dev/allgame",
             "error: foo:bar failed at ~/dev/x:123 with std::io::Error and path::PathBuf",
+        );
+        add(
+            &mut writer,
+            "s-prose",
+            "claude",
+            "/w",
+            "the agent's build: `make --release` can't start it, argv[0] -> Vec<u8>",
         );
         add(
             &mut writer,
@@ -6674,6 +6702,27 @@ mod tests {
             let hits = text_search_indexed(&dir, q, 10).unwrap_or_else(|e| panic!("query {q:?} failed: {e:#}"));
             assert_eq!(hits.len(), 1, "query {q:?} hits={hits:?}");
             assert_eq!(hits[0].id, "s-colon", "query {q:?}");
+        }
+
+        for q in [
+            "it can't start",
+            "agent's build",
+            "argv[0]",
+            "Vec<u8> start",
+            "`make`",
+            "make --release",
+            "argv -> make",
+            "start - build",
+            "build^2 can't",
+            "(can't start) AND make",
+            "created_at:[0 TO 10] can't",
+        ] {
+            let hits = text_search_indexed(&dir, q, 10).unwrap_or_else(|e| panic!("query {q:?} failed: {e:#}"));
+            let ids: Vec<_> = hits.iter().map(|h| h.id.as_str()).collect();
+            assert_eq!(ids, ["s-prose"], "query {q:?}");
+        }
+        for q in ["(can't", "\"can't", "can't AND"] {
+            assert!(text_search_indexed(&dir, q, 10).is_err(), "query {q:?} is unfinished");
         }
 
         // Field filter still narrows: s-colon is claude, not codex.
