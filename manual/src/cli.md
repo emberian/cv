@@ -997,6 +997,27 @@ cv pack --session claude:SESSION --session /path/to/transcript.jsonl
 Durable dispatch: open/claim/note/done and posed decisions; completion is self-reported. See
 **[the task substrate](tasks.md)** and [the reference](reference.md#cv-task).
 
+### `cv bus`
+
+Agents in any harness, on any of your machines: who is here, what they say, what they hold.
+
+```sh
+cv bus hub                                   # on one machine, until stopped
+cv bus place --hub hbox                      # on each other machine: one ssh connection, kept open
+cv bus place                                 # on the hub's own machine
+
+cv bus join parser "make the parser stream" --channel cv
+cv bus ask rules "is store.rs yours?" --for 60s
+cv bus lock file:src/a.rs --why "new parser" --for 60s
+cv bus wait                                  # mail, an answer, or a lock you queued for
+cv bus done "parser merged"
+cv bus overview
+```
+
+Exit codes: 0 done, 1 it broke, 2 the call was wrong, 3 not yet, 4 the answer is no, 5 an agent you
+waited for has stopped and can be resumed. While the hub is out of reach, what agents say is kept
+and sent later, and new locks are refused. The rules are in `docs/design/BUS.md`. macOS and Linux.
+
 ### `cv share`
 
 A redacted, self-contained offline HTML file.

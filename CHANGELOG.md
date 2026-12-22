@@ -32,6 +32,12 @@
 - `cv splice` takes `note:<path>` and `file:<path>[#A-B]` specs: a brief and files already read, composed with session spans into a successor.
 - `cv prune --window` / `--keep` slide the session and leave the kept tail verbatim; payloads in it are snipped only with an explicit `--keep-last`.
 - `cv prune --window` selects and revives against the post-prune tail, crediting planned payload removals instead of charging them until the next resume.
+- `cv bus`: agents on several machines join a channel, talk, ask, lock, wait and see who does what; `hub` and `place` run it.
+- `cv hooks install claude --bus` lets sub-agents use the bus without `--as`; `codex --bus` lets agent verbs reach it from Codex's sandbox.
+- `cv formats` accounts for every file, directory and table in each harness's home: read, not read with a reason, or `NEW`; `--recent 0` shows only that.
+- `cv ls --now` and `cv show --kind now` show each session's activity, goal, queued messages and schedule from Codex, Claude Code and Antigravity stores.
+- `cv show`, `cv lanes` and `cv doctor` show what a session has open now; `cv doctor --store` names harness stores cv does not know.
+- Affordance kinds `activity`, `queued` and `memory` carry `status` and `as_of`, and are never indexed, exported, archived or sent to a hub.
 - Antigravity `cv prune` gets the same window rules, never crosses steps Antigravity cleared, and refuses to replace a conversation in its live store.
 - `cv hooks install` enables the zero-read SessionStart verb-map `hint` hook by default (`--no-hint` omits it), adds `--nudge` and `schema --hint`, and sharpens `SKILL.md`.
 - Claude requires outer `<system-reminder>` delivery framing before marking prompts queued, and `CV_BAGGAGE` accepts four full 128-byte identifiers.
