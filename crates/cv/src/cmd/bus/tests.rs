@@ -263,13 +263,38 @@ fn a_wait_ends_with_the_turn_it_waits_for() {
     };
     hub.meanwhile = vec![release(&a)];
     let woken = hub.wait(&a, Some(&x)).unwrap();
-    assert!(woken.only_turn_over() && woken.granted.is_empty());
+    assert!(woken.only_not_locked() && woken.granted.is_empty());
     assert!(woken.text("cv", "").contains("Not locked: build:x. That turn is over"));
     // The thing is free now, and the old wait still gets nothing.
     hub.ask(release(&b));
     let again = hub.wait(&a, Some(&x)).unwrap();
-    assert!(again.only_turn_over());
+    assert!(again.only_not_locked());
     assert!(overview(&mut hub, None, false).unwrap().leases.is_empty());
+}
+
+/// Two waits for one turn, and before the second looks a part of what the first took has gone.
+#[test]
+fn a_wait_does_not_bring_a_part_of_a_turn_for_the_whole() {
+    let mut hub = Hub::new();
+    let (a, b) = (hub.join("a", 1), hub.join("b", 2));
+    let release = |actor: &Actor, names: &[&str]| Op::Release {
+        actor: actor.clone(),
+        resources: names.iter().map(|n| n.to_string()).collect(),
+    };
+    hub.ask(lock(&b, &["build:x"]));
+    let both = queued(&mut hub, &a, &["build:x", "build:y"]);
+    hub.ask(release(&b, &[]));
+    assert_eq!(hub.wait(&a, Some(&both)).unwrap().granted.len(), 2);
+    hub.ask(release(&a, &["build:y"]));
+    hub.ask(lock(&b, &["build:y"]));
+    let late = hub.wait(&a, Some(&both)).unwrap();
+    assert!(late.only_not_locked() && late.granted.is_empty());
+    let text = late.text("cv", "");
+    assert!(
+        text.starts_with("Not locked: build:x, build:y. ") && text.contains("no longer yours: build:y."),
+        "{text}"
+    );
+    assert_eq!(late.json()["ended"], json!(["build:y"]));
 }
 
 #[test]

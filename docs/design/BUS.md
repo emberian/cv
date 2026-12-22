@@ -176,6 +176,12 @@ not asked for in 60 s it is over for everyone who still waits for it. So a `cv b
 cannot take back what `release` gave up: it ends with exit 4. A `lock` sent again after its answer was
 lost asks for the turn it was given.
 
+A turn that was granted is a promise of everything it asked for, and the hub remembers all of it, each thing
+with its fence, for the 14 days that it remembers any answer. Whoever asks for that turn again is told that it
+is granted while every one of those fences is live. After that the answer is `not_held`, names what has ended,
+and the command exits 4, also when the agent has locked the thing again since: somebody else may have had it
+in between. What else the turn brought stays with the agent.
+
 `release` tells four things apart: what it gave back, the turn it gave up, a lease that had ended (the
 hub remembers that until its holder has been told), and a thing that was neither held nor waited for.
 The last two exit 4.

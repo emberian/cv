@@ -147,6 +147,38 @@ fn a_script_learns_from_the_exit_code_how_things_went() {
     assert!(code == 4 && text.contains("neither held"), "{text}");
 }
 
+/// Two waits for one turn. The second is held up until a part of what the first took is another's.
+#[test]
+fn a_late_wait_for_a_turn_fails_when_a_part_of_it_has_gone() {
+    let m = &Machine::new();
+    m.ok("lead", &["join", "lead", "ship it", "--channel", "cv"]);
+    m.ok("builder", &["join", "builder", "build it", "--channel", "cv"]);
+    m.ok("lead", &["lock", "gpu:one"]);
+    let both = ["lock", "gpu:one", "gpu:two", "--for", "60s"];
+    let late = m
+        .verb("builder", &both)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut late = late.unwrap();
+    let mut says = BufReader::new(late.stderr.take().unwrap()).lines();
+    assert!(says.next().unwrap().unwrap().contains("waiting for"));
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &late.id().to_string()]).status();
+        assert!(sent.unwrap().success());
+    };
+    signal("-STOP");
+    m.ok("lead", &["release", "gpu:one"]);
+    m.ok("builder", &both);
+    m.ok("builder", &["release", "gpu:two"]);
+    m.ok("lead", &["lock", "gpu:two"]);
+    signal("-CONT");
+    let out = late.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(4), "{text}");
+    assert!(text.contains("no longer yours: gpu:two"), "{text}");
+}
+
 /// It says so at once, and does not wait for the time to run out.
 #[test]
 fn asking_an_agent_that_has_stopped_already_ends_as_a_stop() {

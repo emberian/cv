@@ -325,12 +325,16 @@ fn said_no(refusal: &Refusal) -> String {
             with.iter().map(|w| format!("{} in {}", clean(&w.name), clean(&w.channel))).collect::<Vec<_>>().join(", ")
         ),
         Refusal::TurnOver { .. } => TURN_OVER.into(),
-        Refusal::NotHeld { resources } => format!(
-            "no longer yours: {}. Someone else may have written there since. Lock again and read it again before writing",
-            resources.join(", ")
-        ),
+        Refusal::NotHeld { resources } => no_longer_yours(resources),
         other => other.to_string(),
     }
+}
+
+fn no_longer_yours(resources: &[String]) -> String {
+    format!(
+        "no longer yours: {}. Someone else may have written there since. Lock again and read it again before writing",
+        clean(&resources.join(", "))
+    )
 }
 
 /// The hub's reply; `None` when the place has kept the operation to send later.
@@ -847,14 +851,14 @@ impl Session {
         } else {
             self.show(&woken)?;
         }
-        if let Some(queued) = queued.filter(|_| !woken.granted.is_empty() || woken.turn_over.is_some()) {
+        if let Some(queued) = queued.filter(|_| !woken.granted.is_empty() || woken.not_locked.is_some()) {
             self.end_turn(queued.turn)?;
         }
         Ok(match goal {
-            Goal::Anything if woken.only_turn_over() => NO,
+            Goal::Anything if woken.only_not_locked() => NO,
             Goal::Anything if woken.happened() => 0,
             Goal::Lock if !woken.granted.is_empty() => 0,
-            Goal::Lock if woken.turn_over.is_some() => NO,
+            Goal::Lock if woken.not_locked.is_some() => NO,
             Goal::Answer(seq) => {
                 let about = |kind| woken.mail.messages.iter().any(|m| m.re == Some(seq) && m.kind == kind);
                 if about(MessageKind::Reply) {
@@ -1061,19 +1065,26 @@ struct Woken {
     mail: Mail,
     behind: Vec<Blocker>,
     more_behind: usize,
-    /// What the turn was for that this waited for, and which is over: given up, replaced or lapsed.
-    turn_over: Option<Vec<String>>,
+    not_locked: Option<NotLocked>,
     /// Why the last question to the hub failed, when it did.
     unreachable: Option<String>,
 }
 
+/// The turn that this waited for will not come.
+struct NotLocked {
+    /// What it was for, as the agent named it.
+    resources: Vec<String>,
+    /// It came, and these have ended since. Otherwise it was given up, replaced or lapsed.
+    ended: Vec<String>,
+}
+
 impl Woken {
     fn happened(&self) -> bool {
-        self.turn_over.is_some() || !self.granted.is_empty() || !self.mail.messages.is_empty()
+        self.not_locked.is_some() || !self.granted.is_empty() || !self.mail.messages.is_empty()
     }
 
-    fn only_turn_over(&self) -> bool {
-        self.turn_over.is_some() && self.mail.messages.is_empty()
+    fn only_not_locked(&self) -> bool {
+        self.not_locked.is_some() && self.mail.messages.is_empty()
     }
 
     fn json(&self) -> Value {
@@ -1083,15 +1094,25 @@ impl Woken {
             "messages": self.mail.messages,
             "more": self.mail.more,
             "queued_behind": self.behind,
-            "turn_over": self.turn_over,
+            "turn_over": self.not_locked.as_ref().map(|not| &not.resources),
+            "ended": self.not_locked.as_ref().map(|not| &not.ended),
             "unreachable": self.unreachable,
         }))
     }
 
     fn text(&self, channel: &str, suffix: &str) -> String {
         let mut out = String::new();
-        if let Some(resources) = &self.turn_over {
-            out += &format!("Not locked: {}. {TURN_OVER}.\n", clean(&resources.join(", ")));
+        if let Some(NotLocked { resources, ended }) = &self.not_locked {
+            let why = if ended.is_empty() {
+                TURN_OVER.into()
+            } else {
+                format!(
+                    "Another call of yours took that turn, and this is {}. Whatever else it brought is yours until it \
+                     runs out or you release it",
+                    no_longer_yours(ended)
+                )
+            };
+            out += &format!("Not locked: {}. {why}.\n", clean(&resources.join(", ")));
         }
         for lease in &self.granted {
             out += &format!(
@@ -1374,8 +1395,14 @@ fn look(link: &mut dyn Link, actor: &Actor, queued: Option<&Queued>, direct: boo
             Answer::Hub(Outcome::Ok(Reply::Queued { behind, more, .. })) => {
                 (woken.behind, woken.more_behind) = (behind, more);
             }
-            Answer::Hub(Outcome::Refused(Refusal::TurnOver { .. })) => {
-                woken.turn_over = Some(queued.resources.clone());
+            Answer::Hub(Outcome::Refused(refusal @ (Refusal::TurnOver { .. } | Refusal::NotHeld { .. }))) => {
+                woken.not_locked = Some(NotLocked {
+                    resources: queued.resources.clone(),
+                    ended: match refusal {
+                        Refusal::NotHeld { resources } => resources,
+                        _ => Vec::new(),
+                    },
+                });
             }
             Answer::Hub(Outcome::Refused(refusal)) => return Err(Refused(refusal).into()),
             other => bail!("the hub answered something else: {other:?}"),

@@ -388,12 +388,60 @@ fn a_turn_that_was_given_up_is_over_for_everyone_who_waits_for_it() {
     );
     assert_eq!(w.refused(collect(&a, first)), Refusal::TurnOver { turn: first });
     assert_eq!(blockers(&w.ok(collect(&a, second))), [("c", true)]);
-    // What it brought is there for each of its waiters, until it is given back.
+    // What it brought is there for each of its waiters, until some of it is given back.
     w.ok(release(&c, &[]));
     let granted = w.ok(collect(&a, second));
     assert_eq!(w.ok(collect(&a, second)), granted);
     w.ok(release(&a, &[]));
-    assert_eq!(w.refused(collect(&a, second)), Refusal::TurnOver { turn: second });
+    let resources = vec!["y".to_owned()];
+    assert_eq!(w.refused(collect(&a, second)), Refusal::NotHeld { resources });
+}
+
+/// Two waits of one agent for one turn. The second must not take a part of it for the whole.
+#[test]
+fn a_turn_is_collected_whole_or_the_collector_is_told_what_has_ended() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    let not_held = |names: &[&str]| Refusal::NotHeld {
+        resources: names.iter().map(|n| n.to_string()).collect(),
+    };
+    w.lock(&b, &["x"]);
+    let turn = turn_of(&w.send("mac", "once", lock(&a, &["x", "y"])));
+    w.ok(release(&b, &[]));
+    let granted = w.ok(collect(&a, turn));
+    assert_eq!(w.ok(collect(&a, turn)), granted);
+    w.ok(release(&a, &["y"]));
+    fence(&w.lock(&b, &["y"]));
+    assert_eq!(w.refused(collect(&a, turn)), not_held(&["y"]));
+    let again = w.send("mac", "once", lock(&a, &["x", "y"]));
+    assert_eq!(
+        again,
+        Outcome::Refused(not_held(&["y"])),
+        "a lock sent again asks the same"
+    );
+    // Held again it is another grant: somebody may have written in between.
+    w.ok(release(&b, &[]));
+    w.lock(&a, &["y"]);
+    assert_eq!(w.refused(collect(&a, turn)), not_held(&["y"]));
+
+    // x is held for an hour, and y runs out.
+    let mut w = World::new();
+    let a = w.join("mac", "a", 1);
+    let long = Op::Lock {
+        actor: a.clone(),
+        resources: vec!["x".into()],
+        ttl_ms: MAX_TTL_MS,
+        intent: None,
+    };
+    let first = turn_of(&w.at("mac", long));
+    let turn = turn_of(&w.at("mac", lock(&a, &["x", "y"])));
+    w.now += 10_000;
+    assert_eq!(w.refused(collect(&a, turn)), not_held(&["y"]));
+    // The turn that brought x alone brought all it promised, whatever took it up since.
+    assert_eq!(turn_of(&w.at("mac", collect(&a, first))), first);
+    // Nobody else's turn can be asked for, not even by a successor.
+    let next = w.join("mac", "a", 9);
+    assert_eq!(w.refused(collect(&next, first)), Refusal::TurnOver { turn: first });
 }
 
 /// The answer to a lock was lost, its turn was given up, and then the lock is sent again.
@@ -623,8 +671,8 @@ fn an_operation_sent_twice_happens_once() {
     let granted = w.send("mac", "lock-1", lock(&a, &["x"]));
     assert_eq!(w.send("mac", "lock-1", lock(&a, &["x"])), granted);
     w.send("mac", "release-1", release(&a, &["x"]));
-    let over = Outcome::Refused(Refusal::TurnOver {
-        turn: turn_of(&granted),
+    let over = Outcome::Refused(Refusal::NotHeld {
+        resources: vec!["x".into()],
     });
     assert_eq!(w.send("mac", "lock-1", lock(&a, &["x"])), over);
     let again = fence(&w.lock(&a, &["x"]));

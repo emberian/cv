@@ -304,8 +304,13 @@ struct MLease {
     holder: String,
     fence: i64,
     left: i64,
-    /// The turn that brought it.
+}
+/// What a turn brought to one run of an agent: things, each under a fence.
+#[derive(Clone)]
+struct MGrant {
     turn: i64,
+    to: (String, i64),
+    brought: Vec<(String, i64)>,
 }
 #[derive(Clone)]
 struct MTurn {
@@ -356,6 +361,7 @@ struct Model {
     fences: Vec<(String, i64)>,
     /// In the order they were asked.
     turns: Vec<MTurn>,
+    grants: Vec<MGrant>,
     /// How many turns were ever begun.
     begun: i64,
     /// Who once held what, and has not been told that it ran out.
@@ -856,21 +862,32 @@ impl Model {
         Ok(self.serve(me))
     }
 
-    /// BUS.md, *Turns*: only a turn that is still there can be asked for, or what it brought.
+    /// BUS.md, *Turns*: only a turn that is still there can be asked for, or all that it brought.
     fn collect(&mut self, actor: &Actor, turn: i64) -> Result<Reply, Refusal> {
         self.worker(actor)?;
         let me = key(actor);
         if self.turns.iter().any(|t| t.id == turn && t.name == me) {
             return Ok(self.serve(&me));
         }
-        let brought = |l: &&MLease| l.turn == turn && l.holder == me;
-        let brought: Vec<String> = self.leases.iter().filter(brought).map(|l| l.resource.clone()).collect();
-        if brought.is_empty() {
+        let run = (me, actor.incarnation);
+        let Some(grant) = self.grants.iter().find(|g| g.turn == turn && g.to == run) else {
             return Err(Refusal::TurnOver { turn });
+        };
+        let stands = |(thing, fence): &&(String, i64)| self.lease(thing).is_some_and(|l| l.fence == *fence);
+        let ended: Vec<String> = grant
+            .brought
+            .iter()
+            .filter(|b| !stands(b))
+            .map(|b| b.0.clone())
+            .collect();
+        if !ended.is_empty() {
+            let resources = self.all_read(ended);
+            return Err(Refusal::NotHeld { resources });
         }
+        let all: Vec<String> = grant.brought.iter().map(|b| b.0.clone()).collect();
         Ok(Reply::Granted {
             turn,
-            leases: self.shown(&brought),
+            leases: self.shown(&all),
         })
     }
 
@@ -907,7 +924,6 @@ impl Model {
         for r in &mine.wants {
             if let Some(l) = self.leases.iter_mut().find(|l| l.resource == *r) {
                 l.left = l.left.max(mine.ttl);
-                l.turn = mine.id;
                 continue;
             }
             if !self.fences.iter().any(|f| f.0 == *r) {
@@ -921,9 +937,17 @@ impl Model {
                 holder: me.into(),
                 fence,
                 left: mine.ttl,
-                turn: mine.id,
             });
         }
+        self.grants.push(MGrant {
+            turn: mine.id,
+            to: (me.into(), self.agents[self.find(me).unwrap()].incarnation),
+            brought: mine
+                .wants
+                .iter()
+                .map(|r| (r.clone(), self.lease(r).unwrap().fence))
+                .collect(),
+        });
         Reply::Granted {
             turn: mine.id,
             leases: self.shown(&mine.wants),
@@ -1364,6 +1388,9 @@ struct Run {
     sent: Vec<Request>,
     /// Every turn each agent was ever told it has.
     turns: Vec<Vec<i64>>,
+    /// What each turn was asked for, and the first answer that granted it.
+    asked: BTreeMap<i64, Vec<String>>,
+    granted: BTreeMap<i64, Vec<(String, i64)>>,
     /// Mark the next request as spooled.
     spooled: bool,
     trace: String,
@@ -1386,6 +1413,8 @@ impl Run {
                 .collect(),
             handles: vec![Vec::new(); AGENTS.len()],
             turns: vec![Vec::new(); AGENTS.len()],
+            asked: BTreeMap::new(),
+            granted: BTreeMap::new(),
             sent: Vec::new(),
             spooled: false,
             trace: String::new(),
@@ -1446,6 +1475,7 @@ impl Run {
         if got != expected {
             return Err(format!("the model says {expected:?}"));
         }
+        self.a_grant_is_whole(&request, &got)?;
         let look = Request {
             v: PROTOCOL,
             id: 0,
@@ -1470,6 +1500,38 @@ impl Run {
         self.model.nobody_is_left_untold()?;
         self.sent.push(request);
         Ok(got)
+    }
+
+    /// Not by the model's rules but by what a grant is for: whoever is told that a turn has come may act
+    /// on all it asked for, and nobody else has had any of it since the turn came.
+    fn a_grant_is_whole(&mut self, request: &Request, got: &Outcome) -> Result<(), String> {
+        if let (
+            Op::Lock { actor, resources, .. },
+            Outcome::Ok(Reply::Granted { turn, .. } | Reply::Queued { turn, .. }),
+        ) = (&request.op, got)
+        {
+            let things = self.model.things(&request.home, &actor.channel, resources).unwrap();
+            self.asked.entry(*turn).or_insert(things);
+        }
+        let Outcome::Ok(Reply::Granted { turn, leases }) = got else {
+            return Ok(());
+        };
+        if leases.len() != self.asked[turn].len() {
+            return Err(format!("turn {turn} was for {:?}", self.asked[turn]));
+        }
+        let mut fences: Vec<(String, i64)> = Vec::new();
+        for thing in &self.asked[turn] {
+            let name = self.model.read(thing);
+            let Some(lease) = leases.iter().find(|l| l.resource == name) else {
+                return Err(format!("turn {turn} was for {name} too"));
+            };
+            fences.push((thing.clone(), lease.fence));
+        }
+        let first = self.granted.entry(*turn).or_insert_with(|| fences.clone());
+        if *first != fences {
+            return Err(format!("turn {turn} brought {first:?} at first"));
+        }
+        Ok(())
     }
 
     /// `with` must be a real circle: each waits for something the next one holds.

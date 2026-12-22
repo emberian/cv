@@ -177,7 +177,9 @@ pub enum Op {
         intent: Option<String>,
     },
     /// Ask for a queued turn again, which keeps it, and take what it asked for when its time has come.
-    /// It never begins a turn: one that was given up stays so, whoever still asks for it.
+    /// It never begins a turn: one that was given up stays so, whoever still asks for it. One that was
+    /// granted is [`Reply::Granted`] again while all of it is held under the fences it was given, and
+    /// after that [`Refusal::NotHeld`], with what has ended.
     Collect {
         actor: Actor,
         turn: i64,
@@ -364,10 +366,7 @@ pub enum Refusal {
     NotYourAsk { ask: i64 },
     #[error("waiting here would deadlock with {with:?}; release what you hold first")]
     Deadlock { with: Vec<Who> },
-    #[error(
-        "turn {turn} is over: it was given up, replaced by another, or not asked for in 60 s; \
-         or what it brought has ended"
-    )]
+    #[error("turn {turn} is over: it was given up, replaced by another, or not asked for in 60 s")]
     TurnOver { turn: i64 },
     #[error("not held any more: {resources:?}")]
     NotHeld { resources: Vec<String> },

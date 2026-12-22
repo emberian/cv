@@ -37,6 +37,7 @@ CREATE TABLE places (
     id INTEGER PRIMARY KEY, home TEXT NOT NULL UNIQUE, machine TEXT NOT NULL, place TEXT NOT NULL UNIQUE,
     seen_at INTEGER NOT NULL
 );
+-- What was answered to each operation, and under `At::grant_of` what each turn was granted.
 CREATE TABLE ops (op_id TEXT PRIMARY KEY, reply TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX ops_at ON ops(at);
 CREATE TABLE agents (
@@ -78,7 +79,8 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_to ON messages(channel, recipient, seq);
 CREATE INDEX messages_open ON messages(channel, recipient) WHERE ask_state = 'open';
--- One namespace for the whole hub, as `At::stored` names things. `turn` is the turn that brought it.
+-- One namespace for the whole hub, as `At::stored` names things. `turn` is the last turn that asked for
+-- it, which only an older cv on this database reads.
 CREATE TABLE leases (
     resource TEXT PRIMARY KEY, turn INTEGER NOT NULL, channel TEXT NOT NULL, holder TEXT NOT NULL,
     fence INTEGER NOT NULL, expires_at INTEGER NOT NULL, intent TEXT
@@ -124,6 +126,11 @@ impl From<rusqlite::Error> for Stop {
 impl From<serde_json::Error> for Stop {
     fn from(e: serde_json::Error) -> Self {
         Stop::Fault(e.into())
+    }
+}
+impl From<BusError> for Stop {
+    fn from(e: BusError) -> Self {
+        Stop::Fault(e)
     }
 }
 type Step<T> = Result<T, Stop>;
@@ -256,7 +263,7 @@ impl Bus {
         {
             Ok(reply) => {
                 if remembered {
-                    remember(&savepoint, request, &reply, now)?;
+                    remember(&savepoint, &request.op_id, &reply, now)?;
                 }
                 savepoint.commit()?;
                 Outcome::Ok(reply)
@@ -267,7 +274,7 @@ impl Bus {
                     Some((actor, text)) => {
                         let seq = return_to_sender(&tx, request, actor, text, &refusal, now)?;
                         let reply = Reply::Bounced { refusal, seq };
-                        remember(&tx, request, &reply, now)?;
+                        remember(&tx, &request.op_id, &reply, now)?;
                         Outcome::Ok(reply)
                     }
                     None => Outcome::Refused(refusal),
@@ -334,10 +341,10 @@ fn fits_a_line(reply: Reply) -> Step<Reply> {
     Ok(reply)
 }
 
-fn remember(tx: &Connection, request: &Request, reply: &Reply, now: i64) -> Result<(), BusError> {
+fn remember(tx: &Connection, op_id: &str, reply: &Reply, now: i64) -> Result<(), BusError> {
     tx.execute(
         "INSERT INTO ops VALUES (?1, ?2, ?3)",
-        params![request.op_id, serde_json::to_string(reply)?, now],
+        params![op_id, serde_json::to_string(reply)?, now],
     )?;
     tx.execute("DELETE FROM ops WHERE at < ?1", [now - OPS_KEEP_MS])?;
     Ok(())
@@ -579,10 +586,10 @@ impl At<'_> {
                 fence,
             } => {
                 let resource = self.stored(channel.as_deref(), std::slice::from_ref(resource))?;
-                let live = self
-                    .tx
-                    .prepare_cached("SELECT 1 FROM leases WHERE resource = ?1 AND fence = ?2")?
-                    .exists(params![resource.first(), fence])?;
+                let live = match resource.first() {
+                    Some(resource) => self.is_live(resource, *fence)?,
+                    None => false,
+                };
                 Ok(Reply::Checked { live })
             }
             Op::Presence { dead, turns } => {
@@ -1340,7 +1347,7 @@ impl At<'_> {
         if !deadlocked.is_empty() {
             return Err(Refusal::Deadlock { with: deadlocked }.into());
         }
-        self.serve(&me, &queue)
+        self.serve(actor, &queue)
     }
 
     fn collect(&self, actor: &Actor, turn: i64) -> Step<Reply> {
@@ -1348,25 +1355,43 @@ impl At<'_> {
         let me = Who::from(actor);
         let queue = Queue::load(self.tx)?;
         if queue.turns.get(&me).is_some_and(|mine| mine.id == turn) {
-            return self.serve(&me, &queue);
+            return self.serve(actor, &queue);
         }
-        // Someone else who waits for the same turn may have collected it.
-        let brought: Vec<String> = self
-            .tx
-            .prepare_cached("SELECT resource FROM leases WHERE channel = ?1 AND holder = ?2 AND turn = ?3")?
-            .query_map(params![me.channel, me.name, turn], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if brought.is_empty() {
+        // Someone else who waits for the same turn may have collected it. It was a promise of all it asked
+        // for, so it stands only while every one of those fences does.
+        let Some(Reply::Granted { leases: given, .. }) = earlier_answer(self.tx, &Self::grant_of(actor, turn))? else {
             return Err(Refusal::TurnOver { turn }.into());
+        };
+        let (mut held, mut ended) = (Vec::new(), Vec::new());
+        for lease in given {
+            let live = self.is_live(&lease.resource, lease.fence)?;
+            if live { &mut held } else { &mut ended }.push(lease.resource);
+        }
+        if !ended.is_empty() {
+            let resources = self.shown(&ended)?;
+            return Err(Refusal::NotHeld { resources }.into());
         }
         Ok(Reply::Granted {
             turn,
-            leases: self.leases(&brought)?,
+            leases: self.leases(&held)?,
         })
     }
 
-    /// Grant the turn `me` has, or keep it in the queue for another while.
-    fn serve(&self, me: &Who, queue: &Queue) -> Step<Reply> {
+    /// What a turn was granted is remembered as an answer to whoever asks for the turn again, for as long
+    /// as any answer is. No name has a space in it.
+    fn grant_of(actor: &Actor, turn: i64) -> String {
+        format!("turn {turn} {} {} {}", actor.channel, actor.name, actor.incarnation)
+    }
+
+    fn is_live(&self, resource: &str, fence: i64) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached("SELECT 1 FROM leases WHERE resource = ?1 AND fence = ?2")?
+            .exists(params![resource, fence])
+    }
+
+    /// Grant the turn `actor` has, or keep it in the queue for another while.
+    fn serve(&self, actor: &Actor, queue: &Queue) -> Step<Reply> {
+        let me = &Who::from(actor);
         let turn = &queue.turns[me];
         let mut behind = queue.blockers(me);
         if !behind.is_empty() {
@@ -1412,6 +1437,10 @@ impl At<'_> {
             self.heard_of_loss(me, resource)?;
         }
         self.extend(&turn.resources, expires)?;
+        // By the names they are stored under, since a place can be renamed.
+        let leases = self.stored_leases(&turn.resources)?;
+        let grant = Reply::Granted { turn: turn.id, leases };
+        remember(self.tx, &Self::grant_of(actor, turn.id), &grant, self.now)?;
         Ok(Reply::Granted {
             turn: turn.id,
             leases: self.leases(&turn.resources)?,
@@ -1484,15 +1513,20 @@ impl At<'_> {
         Ok(())
     }
 
-    fn leases<'r>(&self, resources: impl IntoIterator<Item = &'r String>) -> rusqlite::Result<Vec<Lease>> {
+    fn stored_leases<'r>(&self, resources: impl IntoIterator<Item = &'r String>) -> rusqlite::Result<Vec<Lease>> {
         let mut find = self
             .tx
             .prepare_cached("SELECT resource, fence, expires_at FROM leases WHERE resource = ?1")?;
-        let mut leases = Vec::new();
-        for resource in resources {
-            let mut lease = find.query_row([resource], lease_from)?;
+        resources
+            .into_iter()
+            .map(|resource| find.query_row([resource], lease_from))
+            .collect()
+    }
+
+    fn leases<'r>(&self, resources: impl IntoIterator<Item = &'r String>) -> rusqlite::Result<Vec<Lease>> {
+        let mut leases = self.stored_leases(resources)?;
+        for lease in &mut leases {
             lease.resource = self.shown_as(&lease.resource)?;
-            leases.push(lease);
         }
         leases.sort_by(|a, b| a.resource.cmp(&b.resource));
         Ok(leases)
