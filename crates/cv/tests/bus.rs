@@ -13,6 +13,8 @@ use cv_core::bus::*;
 /// A cv home of its own, short enough for a socket's path, and the processes that serve it.
 struct Machine {
     home: PathBuf,
+    /// The process its agents live in. Not this one: under an agent, a harness stands above it.
+    harness: u32,
     running: Vec<Child>,
 }
 
@@ -21,9 +23,11 @@ impl Machine {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let home = PathBuf::from("/tmp").join(format!("cvb-{}", &id[..8]));
         std::fs::create_dir(&home).unwrap();
+        let harness = Command::new("sleep").arg("600").spawn().unwrap();
         let mut machine = Self {
             home,
-            running: Vec::new(),
+            harness: harness.id(),
+            running: vec![harness],
         };
         machine.serve(&["bus", "hub"]);
         machine.serve(&["bus", "place", "--name", "here"]);
@@ -49,7 +53,7 @@ impl Machine {
     /// One verb as agent `who`.
     fn verb(&self, who: &str, args: &[&str]) -> Command {
         let mut command = self.command(&["bus"]);
-        command.args(args).args(["--pid", &std::process::id().to_string()]);
+        command.args(args).args(["--pid", &self.harness.to_string()]);
         if args[0] != "join" {
             command.args(["--as", who]);
         }
@@ -174,7 +178,7 @@ fn asking_an_agent_that_has_stopped_already_ends_as_a_stop() {
 fn a_person_sees_what_another_hub_never_got() {
     let mut machine = Machine::new();
     machine.ok("lead", &["join", "lead", "ship it", "--channel", "cv"]);
-    let mut hub = machine.running.remove(0);
+    let mut hub = machine.running.remove(1);
     hub.kill().unwrap();
     hub.wait().unwrap();
     let kept = machine.ok("lead", &["done", "all of it landed"]);
