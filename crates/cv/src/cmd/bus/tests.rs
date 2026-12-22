@@ -365,6 +365,31 @@ fn a_resource_has_one_name() {
         .contains("whole path"));
 }
 
+/// What a person reads after the place was pointed at another hub.
+#[test]
+fn what_cannot_be_delivered_is_shown_with_its_reason() {
+    let kept = Kept {
+        who: Some(Who {
+            channel: "cv".into(),
+            name: "parser".into(),
+        }),
+        said_at: Some(1_800_000_000_000),
+        text: "landed\nall of it".into(),
+        why: "it was said to another hub".into(),
+    };
+    assert_eq!(kept_text(&[], 0, Path::new("/x")), "");
+    let text = kept_text(&[kept], 3, Path::new("/x/spool.jsonl"));
+    for part in [
+        "NOT DELIVERED: 3\n",
+        "parser in cv, ",
+        "landed all of it\n    it was said to another hub\n",
+        "and 2 more",
+        "/x/spool.jsonl",
+    ] {
+        assert!(text.contains(part), "{part:?} is missing:\n{text}");
+    }
+}
+
 #[test]
 fn json_times_are_rfc_3339() {
     let v = rfc3339(json!({ "at": 0, "seq": 5, "messages": [{ "expires_at": 1000, "body": "at" }] }));

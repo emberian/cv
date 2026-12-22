@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use super::model::*;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 /// How long an answered operation can still be resent and recognised.
 const OPS_KEEP_MS: i64 = 14 * DAY_MS;
 const DAY_MS: i64 = 86_400_000;
@@ -23,6 +23,7 @@ const OVERVIEW_BYTES: usize = 900 * 1024;
 const SCHEMA: &str = r#"
 CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
 INSERT INTO clock VALUES (1, 0);
+CREATE TABLE identity (one INTEGER PRIMARY KEY CHECK (one = 1), db TEXT NOT NULL);
 CREATE TABLE places (
     id INTEGER PRIMARY KEY, home TEXT NOT NULL UNIQUE, machine TEXT NOT NULL, place TEXT NOT NULL UNIQUE,
     seen_at INTEGER NOT NULL
@@ -106,6 +107,7 @@ type Step<T> = Result<T, Stop>;
 
 pub struct Bus {
     conn: Connection,
+    db: String,
 }
 
 /// What became of a request.
@@ -139,13 +141,18 @@ impl Bus {
         match tx.pragma_query_value(None, "user_version", |r| r.get(0))? {
             0 => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute(
+                    "INSERT INTO identity VALUES (1, ?1)",
+                    [uuid::Uuid::new_v4().to_string()],
+                )?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
             found => return Err(BusError::Version { found }),
         }
+        let db = tx.query_row("SELECT db FROM identity", [], |r| r.get(0))?;
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self { conn, db })
     }
 
     /// Apply one request. An error means it was not applied. A refusal undoes all that was asked, and
@@ -154,10 +161,10 @@ impl Bus {
     /// answered, whatever changed something survives a power cut.
     pub fn apply(&mut self, request: &Request, wall_ms: i64) -> Result<Applied, BusError> {
         if request.v != PROTOCOL {
-            return Ok(Outcome::Refused(invalid(format!(
-                "this hub speaks protocol {PROTOCOL}, not {}",
-                request.v
-            )))
+            return Ok(Outcome::Refused(Refusal::Version {
+                asked: request.v,
+                speaks: PROTOCOL,
+            })
             .into());
         }
         if request.home.is_empty() {
@@ -216,6 +223,7 @@ impl Bus {
             tx: &savepoint,
             now,
             request,
+            db: &self.db,
         })
         .run(&op)
         {
@@ -240,7 +248,13 @@ impl Bus {
             }
             Err(Stop::Fault(error)) => return Err(error),
         };
-        let told = At { tx: &tx, now, request }.settle()?;
+        let told = At {
+            tx: &tx,
+            now,
+            request,
+            db: &self.db,
+        }
+        .settle()?;
         tx.commit()?;
         Ok(Applied { outcome, told })
     }
@@ -290,7 +304,8 @@ fn remember(tx: &Connection, request: &Request, reply: &Reply, now: i64) -> Resu
     Ok(())
 }
 
-/// Put a refused spooled operation in its sender's inbox, whichever process has the name now.
+/// Put a refused spooled operation in its sender's inbox, whichever process has the name now. Not
+/// where the name is not its sender's at all: that place keeps it.
 fn return_to_sender(
     tx: &Connection,
     request: &Request,
@@ -299,6 +314,9 @@ fn return_to_sender(
     refusal: &Refusal,
     now: i64,
 ) -> rusqlite::Result<Option<i64>> {
+    if matches!(refusal, Refusal::OtherHub { .. } | Refusal::NotYours { .. }) {
+        return Ok(None);
+    }
     let mut body = format!("the hub refused what was spooled here: {refusal}. It was: {text}");
     body.truncate(body.floor_char_boundary(MAX_BODY_BYTES));
     let told = tx.execute(
@@ -376,6 +394,7 @@ struct At<'a> {
     tx: &'a Connection,
     now: i64,
     request: &'a Request,
+    db: &'a str,
 }
 
 impl At<'_> {
@@ -541,7 +560,11 @@ impl At<'_> {
                         })
                     })?
                     .collect::<Result<_, _>>()?;
-                Ok(Reply::Present { processes, changed })
+                Ok(Reply::Present {
+                    db: self.db.to_owned(),
+                    processes,
+                    changed,
+                })
             }
             Op::Overview { channel, ended } => Ok(Reply::Overview(self.overview(channel.as_deref(), *ended)?)),
             Op::Agents { channel, names } => {
@@ -681,6 +704,7 @@ impl At<'_> {
             |r| r.get(0),
         )?;
         let actor = Actor {
+            db: self.db.to_owned(),
             channel: channel.into(),
             name: name.into(),
             incarnation,
@@ -688,9 +712,15 @@ impl At<'_> {
         Ok(Reply::Joined { actor, resumed, unread })
     }
 
-    /// Who is speaking. An agent whose process has ended may still be heard: its last words can
+    /// Who is speaking: from the database it joined, and from the home it joined from. An agent whose process has ended may still be heard: its last words can
     /// arrive after its death, from a place that was cut off.
     fn speaker(&self, actor: &Actor) -> Step<Agent> {
+        if actor.db != self.db {
+            return Err(Refusal::OtherHub {
+                name: actor.name.clone(),
+            }
+            .into());
+        }
         let Some(agent) = self.agent(&actor.channel, &actor.name)? else {
             return Err(Refusal::NotJoined {
                 name: actor.name.clone(),
@@ -699,6 +729,12 @@ impl At<'_> {
         };
         if agent.incarnation != actor.incarnation {
             return Err(Refusal::Superseded {
+                name: actor.name.clone(),
+            }
+            .into());
+        }
+        if agent.home != self.request.home {
+            return Err(Refusal::NotYours {
                 name: actor.name.clone(),
             }
             .into());
@@ -760,8 +796,9 @@ impl At<'_> {
     /// one may have left a `cv bus wait` running, which goes on asking.
     fn turns(&self, turns: &Turns) -> Step<bool> {
         let key = |actor: &'_ Actor| (actor.channel.clone(), actor.name.clone(), actor.incarnation);
-        let working: BTreeSet<_> = turns.working.iter().map(key).collect();
-        let stopped: BTreeSet<_> = turns.stopped.iter().map(key).collect();
+        let ours = |actor: &&Actor| actor.db == self.db;
+        let working: BTreeSet<_> = turns.working.iter().filter(ours).map(key).collect();
+        let stopped: BTreeSet<_> = turns.stopped.iter().filter(ours).map(key).collect();
         let present: Vec<((String, String, i64), String)> = self
             .tx
             .prepare_cached(

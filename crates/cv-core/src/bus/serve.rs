@@ -215,10 +215,13 @@ pub(super) fn refused(id: u64, reason: String) -> Frame {
     })
 }
 
+/// What a server says first, made anew for each connection.
+pub(super) type Hello = Arc<dyn Fn() -> Signal + Send + Sync>;
+
 /// Accept connections for ever, each on threads of its own. `answer` may block.
 pub(super) fn serve(
     listener: UnixListener,
-    hello: Option<Signal>,
+    hello: Option<Hello>,
     ticks: Arc<Ticks>,
     answer: impl Fn(Request) -> Frame + Send + Sync + 'static,
 ) -> ! {
@@ -237,7 +240,7 @@ pub(super) fn serve(
         let (hello, ticks, answer) = (hello.clone(), ticks.clone(), answer.clone());
         let started = thread::Builder::new().spawn(move || {
             let number = CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-            let _ = converse(stream, number, hello, ticks, &*answer);
+            let _ = converse(stream, number, hello.map(|hello| hello()), ticks, &*answer);
         });
         if let Err(error) = started {
             log(format_args!("a connection was dropped: {error}"));

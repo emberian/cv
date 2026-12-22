@@ -107,6 +107,12 @@ enum Step {
         lock: bool,
         spooled: bool,
     },
+    /// Somebody else speaks as this agent: from another home, or meaning another hub's agent.
+    Stranger {
+        who: usize,
+        place: Option<usize>,
+        spooled: bool,
+    },
     /// Send an earlier request again, `op_id` and all.
     Resend {
         back: usize,
@@ -239,6 +245,11 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 spooled: rng.one_in(2),
             },
             25 | 26 => Step::Resend { back: rng.below(12) },
+            29 => Step::Stranger {
+                who,
+                place: (!rng.one_in(3)).then(|| rng.below(PLACES.len())),
+                spooled: rng.one_in(2),
+            },
             // Silence, with something asked meanwhile, and then the place is heard again.
             28 => Step::Outage {
                 who,
@@ -353,6 +364,9 @@ struct Model {
     /// In the order they were first heard.
     homes: Vec<MHome>,
     known: Vec<Known>,
+    /// This hub's database, and the home the request at hand is from.
+    db: String,
+    asking: String,
     /// What the request at hand says about its time, and whether somebody waits for its answer.
     said_at: Option<i64>,
     heard: bool,
@@ -366,6 +380,7 @@ impl Model {
     }
 
     fn answer(&mut self, request: &Request, wall: i64) -> Outcome {
+        self.asking.clone_from(&request.home);
         self.said_at = request.said_at;
         self.heard = !request.spooled;
         let elapsed = (wall - self.wall).max(0);
@@ -448,7 +463,8 @@ impl Model {
                     return Outcome::Refused(refusal);
                 };
                 let name = key(actor);
-                let seq = self.find(&name).map(|_| {
+                let stranger = matches!(refusal, Refusal::OtherHub { .. } | Refusal::NotYours { .. });
+                let seq = self.find(&name).filter(|_| !stranger).map(|_| {
                     self.messages.push(MMessage {
                         channel: actor.channel.clone(),
                         at: self.wall,
@@ -640,11 +656,16 @@ impl Model {
     }
     fn speaker(&self, actor: &Actor) -> Result<usize, Refusal> {
         let name = actor.name.clone();
+        if actor.db != self.db {
+            return Err(Refusal::OtherHub { name });
+        }
         let Some(i) = self.find(&key(actor)) else {
             return Err(Refusal::NotJoined { name });
         };
         if self.agents[i].incarnation != actor.incarnation {
             Err(Refusal::Superseded { name })
+        } else if self.agents[i].home != self.asking {
+            Err(Refusal::NotYours { name })
         } else if self.agents[i].ended == Some(AgentState::Done) {
             Err(Refusal::Finished { name })
         } else {
@@ -931,7 +952,7 @@ impl Model {
                         direct: now,
                         broadcast: now,
                     });
-                    return Ok(joined(channel, short, 1, false, 0));
+                    return Ok(joined(&self.db, channel, short, 1, false, 0));
                 };
                 let old = self.agents[i].clone();
                 let same_one = old.conversation == *conversation;
@@ -963,6 +984,7 @@ impl Model {
                 self.works(name);
                 let unread = self.unread(&agent, false).len() as i64;
                 Ok(joined(
+                    &self.db,
                     channel,
                     short,
                     agent.incarnation,
@@ -1154,7 +1176,11 @@ impl Model {
                     processes.extend(a.process.clone().filter(|p| !processes.contains(p)));
                 }
                 processes.sort_by_key(|p| p.pid);
-                Ok(Reply::Present { processes, changed })
+                Ok(Reply::Present {
+                    db: self.db.clone(),
+                    processes,
+                    changed,
+                })
             }
             Op::Done { actor, .. } => {
                 let i = self.speaker(actor)?;
@@ -1256,9 +1282,10 @@ fn blocker(resource: &str, key: &str, holds: bool) -> Blocker {
         intent: None,
     }
 }
-fn joined(channel: &str, name: &str, incarnation: i64, resumed: bool, unread: i64) -> Reply {
+fn joined(db: &str, channel: &str, name: &str, incarnation: i64, resumed: bool, unread: i64) -> Reply {
     Reply::Joined {
         actor: Actor {
+            db: db.into(),
             channel: channel.into(),
             name: name.into(),
             incarnation,
@@ -1320,9 +1347,14 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
+        let bus = Bus::in_memory().unwrap();
+        let model = Model {
+            db: bus.db.clone(),
+            ..Model::default()
+        };
         Self {
-            bus: Bus::in_memory().unwrap(),
-            model: Model::default(),
+            bus,
+            model,
             wall: 1_700_000_000_000,
             ops: 0,
             names: std::iter::zip(HOMES, PLACES)
@@ -1637,6 +1669,21 @@ impl Run {
                         }
                     };
                     self.spooled = spooled;
+                    self.op(&home, op)?;
+                }
+            }
+            Step::Stranger { who, place, spooled } => {
+                if let Some((mut actor, mut home)) = self.handles[who].last().cloned() {
+                    match place {
+                        Some(place) => home.clone_from(&self.names[place].0),
+                        None => actor.db = "another".into(),
+                    }
+                    self.spooled = spooled;
+                    let op = Op::Say {
+                        actor,
+                        to: None,
+                        body: "strange".into(),
+                    };
                     self.op(&home, op)?;
                 }
             }

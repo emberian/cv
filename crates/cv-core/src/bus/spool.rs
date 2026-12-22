@@ -2,23 +2,74 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
+use serde_json::Value;
 
-use super::wire::Frame;
+use super::wire::{Frame, Kept};
 use super::{Request, PROTOCOL};
 
 const MAX_BYTES: u64 = 64 << 20;
 
-/// The file is only ever appended to, and emptied when everything in it is delivered. After a crash
-/// the delivered part is sent again, and the hub knows each operation by its `op_id`.
+/// The file is appended to, and written anew without what was delivered once nothing more can go to
+/// the hub at hand. After a crash the delivered part is sent again, and the hub knows each operation by
+/// its `op_id`.
+///
+/// Each operation is for the one database its agent joined. One that cannot be delivered there now, for
+/// whatever reason, stays: somebody was told that it is kept.
 pub(super) struct Spool {
+    path: PathBuf,
     file: File,
     len: u64,
-    waiting: VecDeque<Request>,
+    waiting: VecDeque<Entry>,
+    /// Something in the file is not in `waiting`.
+    stale: bool,
+}
+
+struct Entry {
+    /// As it was written, whichever cv wrote it.
+    line: Vec<u8>,
+    /// Or why this cv cannot send it.
+    request: Result<Request, String>,
+    /// The hub at hand would not have it, and there was no inbox to return it to.
+    refused: Option<String>,
+}
+
+impl Entry {
+    fn read(line: &[u8]) -> Self {
+        let v = serde_json::from_slice::<Value>(line)
+            .ok()
+            .and_then(|value| value.get("v")?.as_u64());
+        let request = match (v, Frame::decode(line)) {
+            (Some(v), _) if v != u64::from(PROTOCOL) => {
+                Err(format!("it is of protocol {v}, and this cv speaks {PROTOCOL}"))
+            }
+            (_, Ok(Frame::Request(request))) => Ok(request),
+            (_, Ok(_)) => Err("it is not an operation".into()),
+            (_, Err(unread)) => Err(unread.reason),
+        };
+        Self {
+            line: line.to_vec(),
+            request,
+            refused: None,
+        }
+    }
+
+    /// Why it cannot go to `db`; `None` if it can.
+    fn obstacle(&self, db: Option<&str>) -> Option<String> {
+        let request = match &self.request {
+            Ok(request) => request,
+            Err(why) => return Some(why.clone()),
+        };
+        let its = request.op.actor().map(|actor| actor.db.as_str());
+        match db {
+            Some(db) if its != Some(db) => Some("it was said to another hub".into()),
+            _ => self.refused.clone(),
+        }
+    }
 }
 
 impl Spool {
@@ -34,35 +85,26 @@ impl Spool {
             .truncate(false)
             .mode(0o600)
             .open(path)?;
-        if let Some(dir) = path.parent() {
-            File::open(dir)?.sync_all()?;
-        }
+        sync_dir(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         // A line without its end was being written when the place died, and was promised to nobody.
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
-        let mut waiting = VecDeque::new();
-        for (number, line) in bytes[..whole].split_inclusive(|b| *b == b'\n').enumerate() {
-            match Frame::decode(line) {
-                Ok(Frame::Request(mut request)) => {
-                    // It was read as this protocol's type, whichever cv wrote it.
-                    request.v = PROTOCOL;
-                    waiting.push_back(request);
-                }
-                Ok(_) => bail!("line {} is not an operation", number + 1),
-                Err(unread) => bail!("line {}: {unread}", number + 1),
-            }
-        }
         Ok(Self {
+            path: path.to_owned(),
             file,
             len: whole as u64,
-            waiting,
+            waiting: bytes[..whole]
+                .split_inclusive(|b| *b == b'\n')
+                .map(Entry::read)
+                .collect(),
+            stale: false,
         })
     }
 
     /// Keep `request` for good before returning. One already kept is not kept twice.
     pub(super) fn keep(&mut self, mut request: Request) -> io::Result<()> {
-        if self.waiting.iter().any(|kept| kept.op_id == request.op_id) {
+        if self.find(&request.op_id).is_some() {
             return Ok(());
         }
         request.spooled = true;
@@ -82,25 +124,102 @@ impl Spool {
             return Err(error);
         }
         self.len = end;
-        self.waiting.push_back(request);
+        self.waiting.push_back(Entry {
+            line,
+            request: Ok(request),
+            refused: None,
+        });
         Ok(())
     }
 
-    pub(super) fn first(&self) -> Option<&Request> {
-        self.waiting.front()
+    fn find(&self, op_id: &str) -> Option<usize> {
+        let is = |entry: &Entry| entry.request.as_ref().is_ok_and(|request| request.op_id == op_id);
+        self.waiting.iter().position(is)
+    }
+
+    /// The first operation that can go to `db`.
+    pub(super) fn next(&self, db: &str) -> Option<&Request> {
+        let entry = self.waiting.iter().find(|entry| entry.obstacle(Some(db)).is_none())?;
+        entry.request.as_ref().ok()
     }
 
     pub(super) fn len(&self) -> usize {
         self.waiting.len()
     }
 
-    /// The first operation has the hub's answer.
-    pub(super) fn delivered(&mut self) -> io::Result<()> {
-        self.waiting.pop_front();
+    /// What cannot go to `db`.
+    pub(super) fn kept(&self, db: Option<&str>) -> impl Iterator<Item = Kept> + '_ {
+        let db = db.map(str::to_owned);
+        self.waiting.iter().filter_map(move |entry| {
+            let why = entry.obstacle(db.as_deref())?;
+            let request = entry.request.as_ref().ok();
+            let said = request.and_then(|request| request.op.said());
+            Some(Kept {
+                who: said.map(|(actor, _)| actor.into()),
+                said_at: request.and_then(|request| request.said_at),
+                text: match said {
+                    Some((_, text)) => text.chars().take(200).collect(),
+                    None => String::from_utf8_lossy(&entry.line).chars().take(200).collect(),
+                },
+                why,
+            })
+        })
+    }
+
+    /// A new link: what the hub refused before may be welcome now.
+    pub(super) fn try_again(&mut self) {
+        self.waiting.iter_mut().for_each(|entry| entry.refused = None);
+    }
+
+    /// `op_id` has the answer of the hub that has `db`.
+    pub(super) fn delivered(&mut self, op_id: &str, db: &str) -> io::Result<()> {
+        if let Some(at) = self.find(op_id) {
+            self.waiting.remove(at);
+            self.stale = true;
+        }
+        self.tidy(db)
+    }
+
+    /// The hub that has `db` refused `op_id`, and nobody there can be told.
+    pub(super) fn refused(&mut self, op_id: &str, db: &str, why: String) -> io::Result<()> {
+        if let Some(at) = self.find(op_id) {
+            self.waiting[at].refused = Some(why);
+        }
+        self.tidy(db)
+    }
+
+    /// Take what was delivered out of the file, once, when nothing more can go to `db`.
+    fn tidy(&mut self, db: &str) -> io::Result<()> {
+        if !self.stale || self.next(db).is_some() {
+            return Ok(());
+        }
         if self.waiting.is_empty() {
             self.file.set_len(0)?;
             self.len = 0;
+        } else {
+            let new = self.path.with_extension("new");
+            let _ = std::fs::remove_file(&new);
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&new)?;
+            let lines: Vec<u8> = self.waiting.iter().flat_map(|entry| &entry.line).copied().collect();
+            file.write_all(&lines)?;
+            file.sync_all()?;
+            std::fs::rename(&new, &self.path)?;
+            sync_dir(&self.path)?;
+            (self.file, self.len) = (file, lines.len() as u64);
         }
+        self.stale = false;
         Ok(())
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) => File::open(dir)?.sync_all(),
+        None => Ok(()),
     }
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use super::client::{Answer, Client, NoAnswer};
 use super::place::{process_of, Reach, Timing, TIMING};
 use super::serve::Seat;
+use super::spool::Spool;
 use super::wire::{Frame, Lines, MAX_LINE};
 use super::*;
 use crate::lanes::TurnWatch;
@@ -411,7 +412,7 @@ fn what_was_spooled_survives_the_place_and_arrives_once_in_order() {
     // Something was half written when the power went.
     let spool = home.bus().join("spool.jsonl");
     let mut file = File::options().append(true).open(&spool).unwrap();
-    file.write_all(br#"{"v":1,"id":9,"pla"#).unwrap();
+    file.write_all(br#"{"v":2,"id":9,"pla"#).unwrap();
     let kept = fs::read(&spool).unwrap();
 
     let _hub = home.hub();
@@ -447,6 +448,184 @@ fn a_spooled_message_that_is_refused_comes_back_to_its_sender() {
         mail[0].body.contains("nobody") && mail[0].body.contains("are you there"),
         "{mail:?}"
     );
+}
+
+/// Two hubs that each have an `ann` in channel `c`, and a place that is moved from one to the other.
+#[test]
+fn what_was_said_to_one_hub_is_never_delivered_to_another() {
+    let (first, second, home) = (Home::new(), Home::new(), Home::new());
+    let hub = first.hub();
+    let _other_hub = second.hub();
+    let _far = second.place("far", &second.hub_socket());
+    let mut other = second.joined("ann");
+    let mut place = home.place("p", &first.hub_socket());
+    let mut ann = home.joined("ann");
+    hub.kill();
+    for body in ["one", "two"] {
+        assert_eq!(ann.say("ann", body), Answer::Spooled);
+    }
+    let done = Op::Done {
+        actor: ann.actor(),
+        summary: "three".into(),
+    };
+    assert_eq!(ann.client.call(done.clone()).unwrap(), Answer::Spooled);
+    place.kill();
+
+    place = home.place("p", &second.hub_socket());
+    let mut bob = home.client();
+    until("the place is linked", || bob.reaches_hub());
+    bob.join("bob", process_of(std::process::id().into()).unwrap());
+    // What ann says now is refused at once and not promised.
+    assert!(matches!(
+        bob.client.call(done).unwrap(),
+        Answer::Hub(Outcome::Refused(Refusal::OtherHub { .. }))
+    ));
+    let client = home.client().client;
+    let (kept, count) = client.kept();
+    let texts: Vec<&str> = kept.iter().map(|kept| kept.text.as_str()).collect();
+    assert_eq!((count, texts), (3, vec!["one", "two", "three"]));
+    assert!(kept[0].why.contains("another hub"), "{kept:?}");
+    // And what bob says goes past it, also through an outage of this hub.
+    assert!(matches!(bob.say("ann", "from bob"), Answer::Hub(Outcome::Ok(_))));
+    assert_eq!(other.heard(), ["from bob"]);
+    assert_eq!(other.lock("gpu"), Some(1), "the other ann has not finished");
+
+    place.kill();
+    let _hub = first.hub();
+    let _place = home.place("p", &first.hub_socket());
+    until("the first hub has all of it", || {
+        fs::metadata(home.bus().join("spool.jsonl")).unwrap().len() == 0
+    });
+    let agents = Op::Agents {
+        channel: "c".into(),
+        names: vec!["ann".into()],
+    };
+    let Answer::Hub(Outcome::Ok(Reply::Agents { agents })) = home.client().client.call(agents).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (agents[0].state, agents[0].status.as_deref()),
+        (AgentState::Done, Some("three"))
+    );
+    assert_eq!(agents[0].unread_direct, 2);
+}
+
+#[test]
+fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
+    let home = Home::new();
+    fs::create_dir(home.bus()).unwrap();
+    let path = home.bus().join("spool.jsonl");
+    let said = |db: &str, body: &str| {
+        let actor = Actor {
+            db: db.into(),
+            channel: "c".into(),
+            name: "ann".into(),
+            incarnation: 1,
+        };
+        let bytes = line(Op::Say {
+            actor,
+            to: None,
+            body: body.into(),
+        });
+        match Frame::decode(&bytes).unwrap() {
+            Frame::Request(request) => request,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut spool = Spool::open(&path).unwrap();
+    for (db, body) in [("h1", "a"), ("h2", "b"), ("h1", "c"), ("h1", "d")] {
+        spool.keep(said(db, body)).unwrap();
+    }
+    // One from another version of cv, and one that no cv can read.
+    drop(spool);
+    let mut file = File::options().append(true).open(&path).unwrap();
+    let newer = String::from_utf8(line(Op::Overview {
+        channel: None,
+        ended: false,
+    }))
+    .unwrap();
+    let newer = newer.replacen(&format!("\"v\":{PROTOCOL}"), "\"v\":99", 1);
+    file.write_all(newer.as_bytes()).unwrap();
+    file.write_all(b"noise\n").unwrap();
+
+    let mut spool = Spool::open(&path).unwrap();
+    let mut sent = Vec::new();
+    while let Some(request) = spool.next("h1").cloned() {
+        let (_, text) = request.op.said().unwrap();
+        if text == "c" {
+            spool.refused(&request.op_id, "h1", "nobody there".into()).unwrap();
+        } else {
+            spool.delivered(&request.op_id, "h1").unwrap();
+        }
+        sent.push(text.to_owned());
+    }
+    assert_eq!(sent, ["a", "c", "d"]);
+    let reasons = |spool: &Spool| -> Vec<String> { spool.kept(Some("h1")).map(|kept| kept.why).collect() };
+    let why = reasons(&spool);
+    assert_eq!(why[..2], ["it was said to another hub", "nobody there"]);
+    assert!(why[2].contains("protocol 99") && why.len() == 4, "{why:?}");
+    // The same from disk, byte for byte what was written. Only that a hub refused is asked again.
+    spool.keep(said("h1", "e")).unwrap();
+    drop(spool);
+    let spool = Spool::open(&path).unwrap();
+    assert_eq!(reasons(&spool).len(), 3);
+    assert_eq!(spool.next("h1").unwrap().op.said().unwrap().1, "c");
+    assert_eq!(spool.next("h2").unwrap().op.said().unwrap().1, "b");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&newer) && text.contains("noise\n"), "{text}");
+    assert_eq!(text.lines().count(), 5);
+}
+
+/// Both ways round: a place promises nothing it reads by other rules, and a client asks such a place nothing.
+#[test]
+fn versions_that_differ_say_so_before_anything_is_promised() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let mut ann = home.joined("ann");
+    hub.kill();
+    assert_eq!(ann.say("ann", "first"), Answer::Spooled);
+    let say = Op::Say {
+        actor: ann.actor(),
+        to: Some("ann".into()),
+        body: "by other rules".into(),
+    };
+    let newer = String::from_utf8(line(say)).unwrap();
+    let newer = newer.replacen(&format!("\"v\":{PROTOCOL}"), "\"v\":99", 1);
+    let mut stream = UnixStream::connect(home.bus().join("place.sock")).unwrap();
+    stream.write_all(newer.as_bytes()).unwrap();
+    let mut lines = Lines::new(stream);
+    lines.next_line().unwrap(); // Its hello.
+    let Frame::Response(answer) = Frame::decode(&lines.next_line().unwrap().unwrap()).unwrap() else {
+        panic!()
+    };
+    let refusal = Refusal::Version {
+        asked: 99,
+        speaks: PROTOCOL,
+    };
+    assert_eq!(answer.outcome, Outcome::Refused(refusal));
+    assert_eq!(
+        fs::read_to_string(home.bus().join("spool.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    place.kill();
+
+    let socket = home.bus().join("place.sock");
+    fs::remove_file(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let older = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"{\"hello\":{\"place\":\"p\"}}\n").unwrap();
+        let mut asked = Vec::new();
+        stream.read_to_end(&mut asked).unwrap();
+        asked
+    });
+    let error = Client::connect_in(&home.bus()).err().unwrap().to_string();
+    assert!(error.contains("the same version of cv"), "{error}");
+    assert_eq!(older.join().unwrap(), b"");
 }
 
 #[test]
@@ -738,6 +917,13 @@ fn a_hung_connection_is_replaced() {
     let hung = read()[0];
     // SAFETY: a signal to a process this test started, which its place has not reaped.
     assert_eq!(unsafe { libc::kill(hung, libc::SIGSTOP) }, 0);
+    // The signal has been sent, which is not yet to say that every thread has stopped.
+    until("it hangs", || {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &hung.to_string()])
+            .output();
+        ps.unwrap().stdout.starts_with(b"T")
+    });
     let took = until("the hub answers again", || bob.reaches_hub());
     assert!(took >= QUICK.answer, "{took:?}: it was not hung");
     assert!(read().len() > 1);

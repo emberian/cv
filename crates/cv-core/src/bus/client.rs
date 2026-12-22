@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use super::hub::now_ms;
 use super::serve::bus_dir;
+pub use super::wire::Kept;
 use super::wire::{Frame, Lines, Signal};
 use super::{Op, Outcome, Request, PROTOCOL};
 
@@ -43,6 +44,8 @@ pub struct Client {
 struct Link {
     lines: Lines<UnixStream>,
     place: String,
+    db: Option<String>,
+    kept: (Vec<Kept>, usize),
 }
 
 impl Link {
@@ -57,9 +60,21 @@ impl Link {
         let mut link = Self {
             lines: Lines::new(stream),
             place: String::new(),
+            db: None,
+            kept: (Vec::new(), 0),
         };
         match link.read(Instant::now() + RETURN_MAX)? {
-            Some(Frame::Signal(Signal::Hello { place })) => link.place = place,
+            Some(Frame::Signal(Signal::Hello { v, .. })) if v != PROTOCOL => bail!(
+                "this cv speaks protocol {PROTOCOL} of the bus, and the place on this machine speaks {v}: \
+                 run both, and the hub, from the same version of cv"
+            ),
+            Some(Frame::Signal(Signal::Hello {
+                place,
+                db,
+                kept,
+                kept_count,
+                ..
+            })) => (link.place, link.db, link.kept) = (place, db, (kept, kept_count)),
             Some(other) => bail!("the place began with {other:?}"),
             None => bail!("the place did not say hello within {RETURN_MAX:?}"),
         }
@@ -105,6 +120,21 @@ impl Client {
     /// The name of this machine's place.
     pub fn place(&self) -> &str {
         &self.link.place
+    }
+
+    /// The hub database the place is linked to, or was last. `None` if it has not reached one yet.
+    pub fn db(&self) -> Option<&str> {
+        self.link.db.as_deref()
+    }
+
+    /// What the place keeps and cannot deliver to that hub: the first of it, and how much there is.
+    pub fn kept(&self) -> (&[Kept], usize) {
+        (&self.link.kept.0, self.link.kept.1)
+    }
+
+    /// The file it is in, one line for each.
+    pub fn spool(&self) -> PathBuf {
+        self.dir.join("spool.jsonl")
     }
 
     /// Send one operation under an `op_id` of its own. If the connection is lost on the way it is

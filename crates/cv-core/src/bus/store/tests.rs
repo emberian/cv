@@ -4,6 +4,8 @@ struct World {
     bus: Bus,
     now: i64,
     ops: u64,
+    /// Where each agent joined from, which is where it speaks from.
+    places: BTreeMap<(String, String), String>,
 }
 
 impl World {
@@ -12,6 +14,7 @@ impl World {
             bus: Bus::in_memory().unwrap(),
             now: 1_000_000,
             ops: 0,
+            places: BTreeMap::new(),
         }
     }
     fn request(&self, place: &str, op_id: &str, op: Op) -> Request {
@@ -33,16 +36,29 @@ impl World {
     fn at(&mut self, place: &str, op: Op) -> Outcome {
         self.ops += 1;
         let id = format!("op-{}", self.ops);
-        self.send(place, &id, op)
+        let outcome = self.send(place, &id, op);
+        if let Outcome::Ok(Reply::Joined { actor, .. }) = &outcome {
+            let who = (actor.channel.clone(), actor.name.clone());
+            self.places.insert(who, place.to_owned());
+        }
+        outcome
+    }
+    fn speak(&mut self, op: Op) -> Outcome {
+        let who = op.actor().map(|actor| (actor.channel.clone(), actor.name.clone()));
+        let place = who
+            .and_then(|who| self.places.get(&who))
+            .map_or("mac", String::as_str)
+            .to_owned();
+        self.at(&place, op)
     }
     fn ok(&mut self, op: Op) -> Reply {
-        match self.at("mac", op) {
+        match self.speak(op) {
             Outcome::Ok(reply) => reply,
             Outcome::Refused(refusal) => panic!("refused: {refusal}"),
         }
     }
     fn refused(&mut self, op: Op) -> Refusal {
-        match self.at("mac", op) {
+        match self.speak(op) {
             Outcome::Refused(refusal) => refusal,
             Outcome::Ok(reply) => panic!("allowed: {reply:?}"),
         }
@@ -149,6 +165,64 @@ fn collect(who: &Actor, turn: i64) -> Op {
         turn,
     }
 }
+/// The same name in the same channel, at a hub with another database.
+#[test]
+fn an_agent_of_another_database_is_somebody_else() {
+    let (mut here, mut there) = (World::new(), World::new());
+    let (mine, theirs) = (here.join("mac", "a", 1), there.join("mac", "a", 1));
+    assert_ne!(mine, theirs);
+    there.lock(&theirs, &["x"]);
+    let done = Op::Done {
+        actor: mine.clone(),
+        summary: "landed".into(),
+    };
+    assert_eq!(there.refused(done.clone()), Refusal::OtherHub { name: "a".into() });
+    let mut late = there.request("mac", "late", done);
+    late.spooled = true;
+    let Outcome::Ok(Reply::Bounced { seq: None, .. }) = there.bus.apply(&late, there.now).unwrap().outcome else {
+        panic!("a stranger's words are nobody's mail here")
+    };
+    assert!(there.inbox(&theirs).is_empty());
+    assert_eq!(
+        blockers(&{
+            let b = there.join("mac", "b", 2);
+            there.lock(&b, &["x"])
+        }),
+        [("a", true)]
+    );
+    // A look at the one says nothing of the other.
+    let turns = Some(Turns {
+        working: vec![],
+        stopped: vec![mine],
+    });
+    there.at("mac", Op::Presence { dead: vec![], turns });
+    assert_eq!(there.state("a"), AgentState::Unseen);
+}
+
+#[test]
+fn only_the_home_an_agent_joined_from_speaks_for_it() {
+    let mut w = World::new();
+    let a = w.join("mac", "a", 1);
+    w.lock(&a, &["x"]);
+    let not_yours = Outcome::Refused(Refusal::NotYours { name: "a".into() });
+    for op in [
+        say(&a, None, "hello"),
+        release(&a, &[]),
+        Op::Done {
+            actor: a.clone(),
+            summary: "landed".into(),
+        },
+        Op::Inbox {
+            actor: a.clone(),
+            direct_only: false,
+            limit: 1,
+        },
+    ] {
+        assert_eq!(w.at("hbox", op), not_yours);
+    }
+    w.ok(say(&a, None, "hello"));
+}
+
 fn who(channel: &str, name: &str) -> Who {
     Who {
         channel: channel.into(),
@@ -675,6 +749,7 @@ fn a_restarted_hub_remembers_everything_it_answered() {
         bus: Bus::open(&path).unwrap(),
         now: 1_000_000,
         ops: 0,
+        places: BTreeMap::new(),
     };
     let (a, b) = (w.join("mac", "a", 1), w.join("hbox", "b", 2));
     let held = fence(&w.lock(&a, &["x"]));

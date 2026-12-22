@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Request, Response};
+use super::{Request, Response, Who};
 
 /// The longest line, its newline not counted.
 pub const MAX_LINE: usize = 1 << 20;
@@ -23,7 +23,17 @@ pub enum Frame {
 pub enum Signal {
     /// A place's first line to a client.
     Hello {
+        /// The protocol it speaks. A client of another one asks it nothing.
+        #[serde(default)]
+        v: u32,
         place: String,
+        /// The hub database it is linked to, or was last.
+        db: Option<String>,
+        /// What it has promised to deliver and cannot deliver there: how much, and the first of it.
+        #[serde(default)]
+        kept: Vec<Kept>,
+        #[serde(default)]
+        kept_count: usize,
     },
     /// Answer once the count of run `hub` has passed `after`, or another run counts.
     Watch {
@@ -45,6 +55,16 @@ pub enum Signal {
         id: u64,
         reason: String,
     },
+}
+
+/// An operation that a place keeps and cannot deliver to the hub it is linked to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub who: Option<Who>,
+    pub said_at: Option<i64>,
+    /// The beginning of what was said.
+    pub text: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -164,7 +184,13 @@ mod tests {
                 id: 4,
                 outcome: Outcome::Refused(Refusal::NotYourAsk { ask: 9 }),
             }),
-            Frame::Signal(Signal::Hello { place: "mac".into() }),
+            Frame::Signal(Signal::Hello {
+                v: PROTOCOL,
+                place: "mac".into(),
+                db: None,
+                kept: Vec::new(),
+                kept_count: 0,
+            }),
             Frame::Signal(Signal::Tick {
                 id: 7,
                 at: 42,
@@ -189,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_newer_operation_is_named_by_its_id() {
-        let unread = Frame::decode(br#"{"v":2,"id":8,"place":"p","op_id":"x","op":{"op":"dance"}}"#).unwrap_err();
+        let unread = Frame::decode(br#"{"v":9,"id":8,"place":"p","op_id":"x","op":{"op":"dance"}}"#).unwrap_err();
         assert_eq!(unread.id, Some(8));
         assert!(unread.reason.contains("dance"), "{unread}");
         assert_eq!(Frame::decode(b"Welcome to hbox!").unwrap_err().id, None);

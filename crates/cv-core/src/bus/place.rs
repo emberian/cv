@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
-use super::serve::{bus_dir, log, refused, serve, survive_broken_pipes, Seat, Ticks};
+use super::serve::{bus_dir, log, refused, serve, survive_broken_pipes, Hello, Seat, Ticks};
 use super::spool::Spool;
-use super::wire::{Frame, Lines, Signal};
-use super::{joined, Op, Outcome, Process, Refusal, Reply, Request, Response, Turns, PROTOCOL};
+use super::wire::{Frame, Kept, Lines, Signal};
+use super::{joined, Actor, Op, Outcome, Process, Refusal, Reply, Request, Response, Turns, PROTOCOL};
 use crate::lanes::current_boot_id;
 use crate::state::tables::proc_start_time_of;
 
@@ -49,6 +49,8 @@ pub(super) const TIMING: Timing = Timing {
 };
 
 const NAME_MAX: usize = 128;
+/// How much of what it keeps a place names to each client.
+const KEPT_SHOWN: usize = 10;
 
 /// How to reach the hub.
 #[derive(Debug, Clone)]
@@ -183,17 +185,16 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
             fault: None,
             waiting: BTreeMap::new(),
             last_id: 0,
+            db: None,
             processes: HashSet::new(),
         }),
     });
     let listener = seat.listen()?;
     log(format_args!("place: {name} ready in {}, {kept} spooled", dir.display()));
 
-    let hello = Signal::Hello {
-        place: place.name.clone(),
-    };
     let mut parts: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-    let (at, ticks) = (place.clone(), place.ticks.clone());
+    let (at, ticks, greeter) = (place.clone(), place.ticks.clone(), place.clone());
+    let hello: Hello = Arc::new(move || greeter.hello());
     parts.push(Box::new(move || {
         serve(listener, Some(hello), ticks, move |request| at.submit(request))
     }));
@@ -231,6 +232,8 @@ struct State {
     /// Operations on their way, in the order they were taken.
     waiting: BTreeMap<u64, Waiting>,
     last_id: u64,
+    /// The hub database this place is linked to, or was last.
+    db: Option<String>,
     /// Where the live agents of this place run, as the hub last told it.
     processes: HashSet<Process>,
 }
@@ -275,9 +278,32 @@ impl Place {
         self.state.lock().unwrap()
     }
 
+    fn hello(&self) -> Signal {
+        let state = self.state();
+        let db = state.db.clone();
+        let kept: Vec<Kept> = state.spool.kept(db.as_deref()).collect();
+        Signal::Hello {
+            v: PROTOCOL,
+            place: self.name.clone(),
+            db,
+            kept_count: kept.len(),
+            kept: kept.into_iter().take(KEPT_SHOWN).collect(),
+        }
+    }
+
     /// Take one operation from an agent and wait for its answer.
     fn submit(&self, mut request: Request) -> Frame {
         let id = request.id;
+        // Before anything is promised: what this place cannot read as it was meant, it cannot keep.
+        if request.v != PROTOCOL {
+            return Frame::Response(Response {
+                id,
+                outcome: Outcome::Refused(Refusal::Version {
+                    asked: request.v,
+                    speaks: PROTOCOL,
+                }),
+            });
+        }
         // Checked at its longest, since a line the hub will not read would block the spool. It may be
         // sent under a longer name than this one.
         request.id = u64::MAX;
@@ -433,7 +459,10 @@ impl Place {
             }
             Asker::Beat => {
                 match outcome? {
-                    Outcome::Ok(Reply::Present { processes, .. }) => state.processes = processes.into_iter().collect(),
+                    Outcome::Ok(Reply::Present { db, processes, .. }) => {
+                        state.processes = processes.into_iter().collect();
+                        state.db = Some(db);
+                    }
                     Outcome::Refused(refusal) => {
                         if matches!(refusal, Refusal::PlaceTaken { .. }) {
                             let _ = self.stop.send(refusal.to_string());
@@ -447,16 +476,14 @@ impl Place {
                 }
             }
             Asker::Spool => {
+                let db = state.db.clone().unwrap_or_default();
                 match outcome? {
                     Outcome::Ok(Reply::Bounced { refusal, seq: None }) | Outcome::Refused(refusal) => {
-                        log(format_args!(
-                            "place: refused and nobody to tell: {refusal}: {:?}",
-                            request.op
-                        ));
+                        state.spool.refused(&request.op_id, &db, refusal.to_string())
                     }
-                    Outcome::Ok(_) => {}
+                    Outcome::Ok(_) => state.spool.delivered(&request.op_id, &db),
                 }
-                state.spool.delivered().map_err(|error| format!("the spool: {error}"))?;
+                .map_err(|error| format!("the spool: {error}"))?;
             }
         }
         state.go_on(self);
@@ -471,8 +498,14 @@ impl Place {
             thread::sleep(self.timing.look);
             let known: Vec<Process> = self.state().processes.iter().cloned().collect();
             let dead: Vec<Process> = known.into_iter().filter(has_ended).collect();
-            let (joining, turns) = look.look(bus).unzip();
+            let (joining, mut turns) = look.look(bus).unzip();
             let mut state = self.state();
+            if let Some(turns) = &mut turns {
+                // Agents that joined at another hub are none of this one's.
+                let ours = |actor: &Actor| Some(&actor.db) == state.db.as_ref();
+                turns.working.retain(ours);
+                turns.stopped.retain(ours);
+            }
             if let Some(why) = state.overdue(&self.timing) {
                 state.drop_link(why);
                 continue;
@@ -566,6 +599,7 @@ impl State {
             told: None,
             dropped: None,
         });
+        self.spool.try_again();
         self.beat(place, Vec::new(), None);
     }
 
@@ -575,7 +609,8 @@ impl State {
         if !open.greeted {
             return;
         }
-        if let Some(first) = self.spool.first() {
+        let db = self.db.clone().unwrap_or_default();
+        if let Some(first) = self.spool.next(&db) {
             if !self.waiting.values().any(|w| matches!(w.asker, Asker::Spool)) {
                 let mut first = first.clone();
                 // Taken, perhaps, before the place was given another name.
@@ -589,7 +624,10 @@ impl State {
         if !open.up {
             open.up = true;
             self.fault = None;
-            log(format_args!("place: linked to the hub"));
+            log(format_args!("place: linked to the hub, database {db}"));
+            for kept in self.spool.kept(Some(&db)) {
+                log(format_args!("place: kept, and not delivered: {kept:?}"));
+            }
         }
         if !open.watching {
             open.watching = true;

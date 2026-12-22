@@ -373,9 +373,21 @@ impl Caller {
         }))
     }
 
-    /// The agent this call is from.
-    pub fn who(&self, who: &WhoArgs) -> Result<Joined> {
-        pick(&self.read()?, who, self.known.as_ref())
+    /// The agent this call is from, at the hub whose database is `db`. A place that has not reached a hub
+    /// yet names none.
+    pub fn who(&self, who: &WhoArgs, db: Option<&str>) -> Result<Joined> {
+        let all = self.read()?;
+        let latest = all.iter().max_by_key(|me| me.joined_at).map(|me| me.actor.db.clone());
+        let db = db.map(str::to_owned).or(latest);
+        let here: Vec<Joined> = all
+            .iter()
+            .filter(|me| Some(&me.actor.db) == db.as_ref())
+            .cloned()
+            .collect();
+        if here.is_empty() && !all.is_empty() {
+            return usage(format!("{ELSEWHERE}. First: {JOIN}"));
+        }
+        pick(&here, who, self.known.as_ref())
     }
 
     fn file(&self) -> PathBuf {
@@ -388,9 +400,12 @@ impl Caller {
 
     /// Record a join under a lock, so that two sub-agents cannot take one name at the same time.
     /// `ask` puts it to the hub.
-    pub fn join(&self, channel: &str, name: &str, ask: impl FnOnce() -> Result<Actor>) -> Result<()> {
+    pub fn join(&self, db: Option<&str>, channel: &str, name: &str, ask: impl FnOnce() -> Result<Actor>) -> Result<()> {
         joined::change(&self.bus, &self.file(), |all| {
-            let same = |other: &Joined| other.actor.channel == channel && other.actor.name == name;
+            // A name at another hub is another agent, and that record is still good there.
+            let same = |other: &Joined| {
+                other.actor.channel == channel && other.actor.name == name && db.is_none_or(|db| db == other.actor.db)
+            };
             if let Some(old) = all.iter().find(|other| same(other)) {
                 if !self.known.as_ref().is_some_and(|me| me.is(old)) {
                     return usage(format!(
@@ -403,7 +418,7 @@ impl Caller {
             }
             let watch = self.watch();
             let actor = ask()?;
-            all.retain(|other| !same(other));
+            all.retain(|other| !(same(other) && other.actor.db == actor.db));
             all.push(Joined {
                 actor,
                 session: self.session.clone(),
@@ -531,6 +546,12 @@ pub(super) fn bus_dir() -> Result<PathBuf> {
     Ok(home.join("bus"))
 }
 
+const JOIN: &str = "cv bus join <name> \"<your goal>\" --channel <project>";
+
+/// Why a record of an earlier join does not count.
+pub(super) const ELSEWHERE: &str = "you joined the bus at another hub, and this machine's place is linked to a hub \
+                                    with another database, where nobody knows you";
+
 fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joined> {
     let in_channel = |me: &&Joined| who.channel.as_ref().is_none_or(|c| *c == me.actor.channel);
     let names = |of: &[&Joined]| {
@@ -540,7 +561,6 @@ fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joine
             .collect();
         names.join(", ")
     };
-    const JOIN: &str = "cv bus join <name> \"<your goal>\" --channel <project>";
     let all: Vec<&Joined> = joined.iter().collect();
     if joined.is_empty() {
         return usage(format!("you have not joined the bus. First: {JOIN}"));
@@ -706,6 +726,7 @@ mod tests {
     fn me(name: &str, channel: &str, session: Option<&str>) -> Joined {
         Joined {
             actor: Actor {
+                db: "db".into(),
                 channel: channel.into(),
                 name: name.into(),
                 incarnation: 1,

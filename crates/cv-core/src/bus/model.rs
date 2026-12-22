@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: u32 = 1;
+/// Rises with every change that an older or newer cv would read otherwise. Nobody accepts an operation
+/// of another protocol, so whoever raises this also says what becomes of the old lines in a spool.
+pub const PROTOCOL: u32 = 2;
 pub const MAX_TTL_MS: i64 = 3_600_000;
 /// A queued lock request keeps its turn for this long after it last asked.
 pub const QUEUE_KEEP_MS: i64 = 60_000;
@@ -49,6 +51,8 @@ pub enum Outcome {
 /// operation from the previous one is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Actor {
+    /// The hub database it joined. The same name in another database is somebody else.
+    pub db: String,
     pub channel: String,
     pub name: String,
     pub incarnation: i64,
@@ -226,6 +230,23 @@ impl Op {
             _ => None,
         }
     }
+    /// Who asks. A join has nobody yet, and a check may come from any script.
+    pub fn actor(&self) -> Option<&Actor> {
+        match self {
+            Op::Status { actor, .. }
+            | Op::Done { actor, .. }
+            | Op::Say { actor, .. }
+            | Op::Ask { actor, .. }
+            | Op::Reply { actor, .. }
+            | Op::Inbox { actor, .. }
+            | Op::Ack { actor, .. }
+            | Op::Lock { actor, .. }
+            | Op::Collect { actor, .. }
+            | Op::Renew { actor, .. }
+            | Op::Release { actor, .. } => Some(actor),
+            Op::Join { .. } | Op::Check { .. } | Op::Presence { .. } | Op::Overview { .. } | Op::Agents { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +297,8 @@ pub enum Reply {
     },
     /// Where the live agents of the place that asked are running, so it knows whom to look for.
     Present {
+        /// The database this hub has. It is made once and outlives every run of the hub.
+        db: String,
         processes: Vec<Process>,
         /// Whether this told the hub anything an agent could notice.
         changed: bool,
@@ -314,6 +337,12 @@ pub enum Refusal {
     NotJoined { name: String },
     #[error("a newer process has taken up {name}")]
     Superseded { name: String },
+    #[error("{name} joined at another hub, whose database is not the one of this hub")]
+    OtherHub { name: String },
+    #[error("{name} did not join from this machine and cv home")]
+    NotYours { name: String },
+    #[error("this was asked in protocol {asked}, and the cv it reached speaks {speaks}; nothing was done")]
+    Version { asked: u32, speaks: u32 },
     #[error("{name} has finished; join again to continue")]
     Finished { name: String },
     #[error("no agent {name} has ever joined this channel")]

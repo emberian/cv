@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
-use cv_core::bus::client::{Answer, Client, NoAnswer};
+use cv_core::bus::client::{Answer, Client, Kept, NoAnswer};
 use cv_core::bus::*;
 use cv_core::ir::truncate;
 use cv_core::sanitize::{sanitize_line, strip_ansi_into};
@@ -298,6 +298,14 @@ fn said_no(refusal: &Refusal) -> String {
         Refusal::Superseded { name } => format!(
             "another process has joined as {name} since you did. What you held is no longer yours. Join under another name"
         ),
+        Refusal::OtherHub { .. } => format!("{}. Run cv bus join again", caller::ELSEWHERE),
+        Refusal::NotYours { name } => {
+            format!("{name} joined from another machine or cv home, and only that one speaks for it")
+        }
+        Refusal::Version { asked, speaks } => format!(
+            "this cv speaks protocol {asked} of the bus, and the one it reached speaks {speaks}. Nothing was done. Run \
+             the hub, every place and every agent's cv from the same version"
+        ),
         Refusal::Finished { name } => format!("{name} has finished. Run cv bus join again to go on"),
         Refusal::NoSuchRecipient { name } => {
             format!("no agent {name} has joined this channel. cv bus overview lists who has")
@@ -392,11 +400,16 @@ fn run(action: BusCmd) -> Result<i32> {
             wide,
             json,
         } => {
-            let overview = overview(&mut connect()?, channel, all)?;
+            let mut link = connect()?;
+            let overview = overview(&mut link, channel, all)?;
+            let (kept, count) = link.kept();
             if json {
-                print_json(&overview)?;
+                let mut shown = json!(overview);
+                shown["kept_here"] = json!({ "count": count, "first": kept, "file": link.spool() });
+                print_json(&shown)?;
             } else {
                 print!("{}", render_overview(&overview, all, wide));
+                print!("{}", kept_text(kept, count, &link.spool()));
             }
         }
         BusCmd::Join {
@@ -594,7 +607,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let channel = match (&who.channel, &who.as_) {
                 (None, None) if !resource.starts_with("concept:") => None,
                 (Some(channel), None) => Some(channel.clone()),
-                _ => Some(Caller::find(who.pid)?.who(&who)?.actor.channel),
+                _ => Some(Caller::find(who.pid)?.who(&who, link.db())?.actor.channel),
             };
             let resource = qualify(&resource)?;
             let op = Op::Check {
@@ -651,13 +664,14 @@ struct Session {
 impl Session {
     fn open(who: &WhoArgs, json: bool) -> Result<Self> {
         let caller = Caller::find(who.pid)?;
-        let me = caller.who(who)?;
+        let link = connect()?;
+        let me = caller.who(who, link.db())?;
         let mut suffix = String::new();
         if let Some(name) = &who.as_ {
             suffix = format!(" --as {name}");
         }
         Ok(Self {
-            link: connect()?,
+            link,
             caller,
             me,
             suffix,
@@ -905,7 +919,8 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
     let caller = Caller::find(pid)?;
     let mut link = connect()?;
     let mut reply = None;
-    let joined = caller.join(&channel, &name, || {
+    let db = link.db().map(str::to_owned);
+    let joined = caller.join(db.as_deref(), &channel, &name, || {
         let op = Op::Join {
             channel: channel.clone(),
             name: name.clone(),
@@ -1601,6 +1616,34 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
         out += &format!("\n{} more ended over a day ago: cv bus overview --all\n", o.hidden);
     }
     out
+}
+
+/// What this machine promised to deliver and cannot.
+fn kept_text(kept: &[Kept], count: usize, file: &Path) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = format!("\nKept on this machine, NOT DELIVERED: {count}\n");
+    for k in kept {
+        let who = match &k.who {
+            Some(who) => format!("{} in {}", clean(&who.name), clean(&who.channel)),
+            None => "?".into(),
+        };
+        let when = k.said_at.map(|at| format!(", {}", clock(at))).unwrap_or_default();
+        out += &format!(
+            "  {who}{when}: {}\n    {}\n",
+            truncate(&clean(&k.text), 110),
+            clean(&k.why)
+        );
+    }
+    if kept.len() < count {
+        out += &format!("  and {} more\n", count - kept.len());
+    }
+    out + &format!(
+        "  What was said to another hub goes when this machine's place is linked to that one again. All of it is in {}, one \
+         line each: to drop some, stop the place and delete those lines.\n",
+        file.display()
+    )
 }
 
 fn how_to_resume(conversation: &Conversation) -> String {
