@@ -1696,3 +1696,47 @@ fn an_answer_that_will_never_come_wakes_a_stopped_asker_through_its_own_parent()
     });
     assert_eq!(ended_at(&mut w), ended);
 }
+
+/// Every request settles the whole hub, so what a stopped agent costs must not grow with its mail or with
+/// its siblings. The bound is far above what it takes, and far below what reading all of that would.
+#[test]
+fn many_stopped_agents_with_long_histories_do_not_slow_a_request() {
+    let mut w = World::new();
+    let (main, other) = (
+        conversation(&mut w, "main", Conversation::Main),
+        w.join("hbox", "other", 9),
+    );
+    let children: Vec<Actor> = (0..200).map(|n| sub(&mut w, &format!("child-{n}"))).collect();
+    let tx = w.bus.conn.unchecked_transaction().unwrap();
+    for n in 0..200_000 {
+        tx.prepare_cached(
+            "INSERT INTO messages (at, channel, kind, sender, recipient, body) VALUES (1, 'c', 'say', 'other', ?1, 'x')",
+        )
+        .unwrap()
+        .execute([&children[n % children.len()].name])
+        .unwrap();
+    }
+    tx.execute("UPDATE agents SET direct_cursor = (SELECT max(seq) FROM messages)", [])
+        .unwrap();
+    tx.commit().unwrap();
+    turns(&mut w, &[&main, &other], &children.iter().collect::<Vec<_>>());
+    let quickest = |w: &mut World| {
+        let status = Op::Status {
+            actor: other.clone(),
+            text: "at work".into(),
+        };
+        let took = (0..10).map(|_| {
+            let began = std::time::Instant::now();
+            w.ok(status.clone());
+            began.elapsed()
+        });
+        took.min().unwrap()
+    };
+    let limit = std::time::Duration::from_millis(20);
+    let idle = quickest(&mut w);
+    for child in &children {
+        w.ok(say(&other, Some(&child.name), "go on"));
+    }
+    let waited_for = quickest(&mut w);
+    assert!(idle < limit && waited_for < limit, "{idle:?} {waited_for:?}");
+}

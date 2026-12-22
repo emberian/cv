@@ -32,6 +32,12 @@ const REASON_BYTES: usize = 200;
 /// An overview over this many bytes of JSON has its long texts cut, for the same reason.
 const OVERVIEW_BYTES: usize = 900 * 1024;
 
+/// What makes answers fast and changes none. An older cv on the same database keeps them up unawares, so
+/// they are added wherever they are missing and need no new version.
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS agents_main ON agents(home, pid) WHERE ended_at IS NULL AND conversation = 'main';
+";
+
 const SCHEMA: &str = r#"
 CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
 INSERT INTO clock VALUES (1, 0);
@@ -185,6 +191,7 @@ impl Bus {
             SCHEMA_VERSION => {}
             found => return Err(BusError::Version { found }),
         }
+        tx.execute_batch(INDEXES)?;
         let db = tx.query_row("SELECT db FROM identity", [], |r| r.get(0))?;
         tx.commit()?;
         Ok(Self { conn, db })
@@ -436,6 +443,34 @@ struct Agent {
     state: AgentState,
     direct_cursor: i64,
     broadcast_cursor: i64,
+}
+
+/// Who was told that something waits for an agent `a`, and when that was said, while it still waits.
+type Told = Option<(String, i64)>;
+const TOLD: &str = "a.waker_told, (SELECT m.at FROM messages m WHERE m.seq = a.waker_told_of
+    AND m.channel = a.channel AND m.recipient = a.name AND (m.ask_state = 'open' OR m.seq > a.direct_cursor))";
+
+fn told_from(r: &Row<'_>, at: usize) -> rusqlite::Result<Told> {
+    let (who, when): (Option<String>, Option<i64>) = (r.get(at)?, r.get(at + 1)?);
+    Ok(who.zip(when))
+}
+
+/// What the conversations of one process and session share: home, pid, start, boot and session. Without a
+/// process it is nobody's family.
+type Family = (String, Option<i64>, Option<i64>, Option<String>, Option<String>);
+/// Which conversation an agent `a` is, and its family.
+type Stopped = (Conversation, Family);
+const STOPPED: &str = "a.conversation, a.home, a.pid, a.started, a.boot, a.session";
+
+fn stopped_from(r: &Row<'_>, at: usize) -> rusqlite::Result<Stopped> {
+    let family = (
+        r.get(at + 1)?,
+        r.get(at + 2)?,
+        r.get(at + 3)?,
+        r.get(at + 4)?,
+        r.get(at + 5)?,
+    );
+    Ok((conversation_from(r.get(at)?), family))
 }
 
 struct Turn {
@@ -1039,30 +1074,56 @@ impl At<'_> {
 
     /// Whoever can resume a stopped agent hears that something waits for it: once until it works again.
     fn tell_wakers(&self) -> rusqlite::Result<usize> {
-        let stopped: Vec<(String, String, Option<String>, Option<i64>)> = self
+        let stopped: Vec<(String, String, Told, Stopped)> = self
             .tx
-            .prepare_cached(
-                "SELECT channel, name, waker_told, waker_told_of FROM agents a JOIN places p USING (home)
-                 WHERE a.state = 'stopped' AND a.conversation LIKE 'sub:%' AND p.seen_at >= ?1 ORDER BY channel, name",
-            )?
+            .prepare_cached(&format!(
+                // Two questions, each with its index. With `OR` in one, SQLite would read all the mail that
+                // each of them ever had.
+                "SELECT channel, name, {TOLD}, {STOPPED} FROM agents a JOIN places p USING (home)
+                 WHERE a.state = 'stopped' AND a.conversation LIKE 'sub:%' AND p.seen_at >= ?1
+                   AND (EXISTS (SELECT 1 FROM messages m WHERE m.channel = a.channel AND m.recipient = a.name
+                                AND m.seq > a.direct_cursor)
+                        OR EXISTS (SELECT 1 FROM messages m INDEXED BY messages_open
+                                   WHERE m.channel = a.channel AND m.recipient = a.name AND m.ask_state = 'open'))
+                 ORDER BY channel, name"
+            ))?
             .query_map([self.now - PLACE_SILENT_MS], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, told_from(r, 2)?, stopped_from(r, 4)?))
             })?
             .collect::<Result<_, _>>()?;
+        // Hundreds of them may have one parent, which is looked up once.
+        let mut mains = BTreeMap::new();
         let mut told = 0;
-        for (channel, name, before, told_of) in stopped {
-            let Some((waker, run)) = self.waker(&channel, &name)? else {
+        for (channel, name, before, (conversation, family)) in stopped {
+            let key = (channel, family);
+            if !mains.contains_key(&key) {
+                let main = self.main_of(&key.0, &key.1)?;
+                mains.insert(key.clone(), main);
+            }
+            let (Some((main, state, run)), Conversation::Sub(agent)) = (&mains[&key], conversation) else {
                 continue;
             };
-            if self.knows(&channel, &name, &waker, run, before.as_deref().zip(told_of))? {
+            let channel = key.0;
+            let (waker, run) = (
+                Waker {
+                    name: main.clone(),
+                    state: *state,
+                    agent,
+                },
+                *run,
+            );
+            if self.knows(&waker, run, &before) {
                 continue;
             }
             let waiting: Option<i64> = self
                 .tx
                 .prepare_cached(
-                    "SELECT min(seq) FROM messages WHERE channel = ?1 AND recipient = ?2
-                       AND (ask_state = 'open'
-                            OR seq > (SELECT direct_cursor FROM agents WHERE channel = ?1 AND name = ?2))",
+                    "SELECT min(seq) FROM (
+                        SELECT min(seq) AS seq FROM messages INDEXED BY messages_open
+                        WHERE channel = ?1 AND recipient = ?2 AND ask_state = 'open'
+                        UNION ALL
+                        SELECT min(seq) FROM messages WHERE channel = ?1 AND recipient = ?2
+                           AND seq > (SELECT direct_cursor FROM agents WHERE channel = ?1 AND name = ?2))",
                 )?
                 .query_row([&channel, &name], |r| r.get(0))?;
             let Some(seq) = waiting else { continue };
@@ -1083,31 +1144,11 @@ impl At<'_> {
         Ok(())
     }
 
-    /// Whether `run` of `waker` knows that something waits for the stopped `name`, or an answer that says
-    /// so is on its way to it. `before` is what is noted: who, and of which message, which must still wait.
-    fn knows(
-        &self,
-        channel: &str,
-        name: &str,
-        waker: &Waker,
-        run: i64,
-        before: Option<(&str, i64)>,
-    ) -> rusqlite::Result<bool> {
-        let Some((who, of)) = before else { return Ok(false) };
-        let since = if who == as_told(waker, run) {
-            i64::MIN
-        } else if who == as_told(waker, -run) {
-            self.now - ON_ITS_WAY_MS
-        } else {
-            return Ok(false); // Another run, whose knowledge went with it.
-        };
-        self.tx
-            .prepare_cached(
-                "SELECT 1 FROM messages m JOIN agents a ON a.channel = m.channel AND a.name = m.recipient
-                 WHERE m.seq = ?1 AND a.channel = ?2 AND a.name = ?3
-                   AND (m.ask_state = 'open' OR m.seq > a.direct_cursor) AND m.at > ?4",
-            )?
-            .exists(params![of, channel, name, since])
+    /// Whether `run` of `waker` knows that something waits for a stopped agent, or an answer that says so is
+    /// on its way to it. `before` is what is noted of that agent.
+    fn knows(&self, waker: &Waker, run: i64, before: &Told) -> bool {
+        let Some((who, at)) = before else { return false };
+        *who == as_told(waker, run) || (*who == as_told(waker, -run) && *at > self.now - ON_ITS_WAY_MS)
     }
 
     /// The answer about message `seq` said that its recipient had stopped, and `actor` has read it.
@@ -1146,37 +1187,39 @@ impl At<'_> {
     /// The main conversation that can resume `name`, if `name` is a sub-agent that has stopped, and which
     /// run that is.
     fn waker(&self, channel: &str, name: &str) -> rusqlite::Result<Option<(Waker, i64)>> {
-        let Some(stopped) = self.agent(channel, name)?.filter(|a| a.state == AgentState::Stopped) else {
-            return Ok(None);
-        };
-        let (Conversation::Sub(agent), Some(process)) = (stopped.conversation, stopped.process) else {
-            return Ok(None);
-        };
-        // A process that went on to another session has two main conversations: its own comes first.
-        let main: Option<String> = self
+        let stopped: Option<Stopped> = self
             .tx
-            .prepare_cached(
-                "SELECT name FROM agents WHERE home = ?1 AND pid = ?2 AND started = ?3 AND boot = ?4
-                   AND ended_at IS NULL AND channel = ?5 AND conversation = 'main'
-                 ORDER BY session IS NOT ?6, name LIMIT 1",
-            )?
-            .query_row(
-                params![
-                    stopped.home,
-                    process.pid,
-                    process.started,
-                    process.boot,
-                    channel,
-                    stopped.session
-                ],
-                |r| r.get(0),
-            )
+            .prepare_cached(&format!(
+                "SELECT {STOPPED} FROM agents a JOIN places p USING (home)
+                 WHERE a.channel = ?1 AND a.name = ?2 AND a.state = 'stopped' AND p.seen_at >= ?3"
+            ))?
+            .query_row(params![channel, name, self.now - PLACE_SILENT_MS], |r| {
+                stopped_from(r, 0)
+            })
             .optional()?;
-        let Some(name) = main else { return Ok(None) };
-        Ok(self.agent(channel, &name)?.map(|main| {
-            let state = main.state;
-            (Waker { name, state, agent }, main.incarnation)
-        }))
+        let Some((Conversation::Sub(agent), family)) = stopped else {
+            return Ok(None);
+        };
+        let main = self.main_of(channel, &family)?;
+        Ok(main.map(|(name, state, run)| (Waker { name, state, agent }, run)))
+    }
+
+    /// The main conversation of a process: its name, state and run.
+    fn main_of(&self, channel: &str, family: &Family) -> rusqlite::Result<Option<(String, AgentState, i64)>> {
+        let (home, pid, started, boot, session) = family;
+        // A process that went on to another session has two main conversations: its own comes first.
+        self.tx
+            .prepare_cached(
+                "SELECT a.name, a.state, p.seen_at, a.incarnation FROM agents a JOIN places p USING (home)
+                 WHERE a.home = ?1 AND a.pid = ?2 AND a.started = ?3 AND a.boot = ?4
+                   AND a.ended_at IS NULL AND a.channel = ?5 AND a.conversation = 'main'
+                 ORDER BY a.session IS NOT ?6, a.name LIMIT 1",
+            )?
+            .query_row(params![home, pid, started, boot, channel, session], |r| {
+                let state = self.state_of(&r.get::<_, String>(1)?, r.get(2)?);
+                Ok((r.get(0)?, state, r.get(3)?))
+            })
+            .optional()
     }
 
     /// The answer to a sender, once `seq` is in place.
@@ -1194,12 +1237,12 @@ impl At<'_> {
         };
         // To the one that can resume the recipient the answer says that too, if anybody reads it.
         if waker.name == actor.name && !self.request.spooled {
-            let before: (Option<String>, Option<i64>) = self.tx.query_row(
-                "SELECT waker_told, waker_told_of FROM agents WHERE channel = ?1 AND name = ?2",
+            let before = self.tx.query_row(
+                &format!("SELECT {TOLD} FROM agents a WHERE channel = ?1 AND name = ?2"),
                 [&actor.channel, to],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| told_from(r, 0),
             )?;
-            if !self.knows(&actor.channel, to, &waker, run, before.0.as_deref().zip(before.1))? {
+            if !self.knows(&waker, run, &before) {
                 self.note_waker_told(&actor.channel, to, &as_told(&waker, -run), seq)?;
             }
         }
