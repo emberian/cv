@@ -366,6 +366,9 @@ struct Model {
     /// In the order they were first heard.
     homes: Vec<MHome>,
     known: Vec<Known>,
+    /// The question of each notice that went to its asker as such. One to a parent is another matter: it
+    /// hears again each time its child has worked and stopped.
+    askers_told: Vec<i64>,
     /// This hub's database, and the home the request at hand is from.
     db: String,
     asking: String,
@@ -580,6 +583,7 @@ impl Model {
                     self.waker_knows(to, &in_channel_of(to, &waker.name), *seq);
                     // The one notice says both.
                 }
+                self.askers_told.push(*seq);
                 self.hub_writes(MessageKind::Notice, to, asker, *seq);
                 return true;
             }
@@ -631,9 +635,6 @@ impl Model {
                 let by = |t: &&MMessage| t.kind == kind && t.re == Some(seq) && t.to.as_ref() == Some(&m.from);
                 self.messages.iter().filter(by).count()
             };
-            // A parent hears again of what waits for its child each time the child has worked and stopped.
-            let of = |name: &str| &self.agents[self.find(name).unwrap()];
-            let parent = of(&m.from).conversation == Conversation::Main && of(&m.from).home == of(to).home;
             let answered = self.known.contains(&Known::Stop { seq });
             if m.ask == Some("open") && matches!(state, AgentState::Gone | AgentState::Done) {
                 return Err(format!("#{seq} is open and {to} has ended"));
@@ -644,7 +645,7 @@ impl Model {
                     m.from
                 ));
             }
-            if told(MessageKind::Bounce) > 1 || (told(MessageKind::Notice) > 1 && !parent) {
+            if told(MessageKind::Bounce) > 1 || self.askers_told.iter().filter(|told| **told == seq).count() > 1 {
                 return Err(format!("{} was told twice of #{seq}", m.from));
             }
         }
