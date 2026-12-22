@@ -86,6 +86,7 @@ jobs:
             --accept commands.search.args.semantic \
             --accept commands.search.args.query.required \
             --accept commands.index.args.semantic \
+            --accept commands.index.args.subagents \
             --accept commands.pack.args.context_bytes \
             --accept commands.pack.args.task.required \
             --accept commands.prune.args.id.required \
