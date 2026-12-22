@@ -15,6 +15,8 @@ const RESOURCES: [&str; 5] = ["p", "file:/x", "concept:k", "q", "file:mac:/x"];
 const PLACES: [&str; 3] = ["mac", "hbox", "bb2"];
 const HOMES: [&str; 3] = ["m1:/one", "m2:/one", "m1:/two"];
 const DAY: i64 = 86_400_000;
+/// BUS.md: an answer that has not said by then that it arrived counts as lost.
+const ON_ITS_WAY: i64 = 10_000;
 
 /// SplitMix64.
 struct Rng(u64);
@@ -113,6 +115,10 @@ enum Step {
         place: Option<usize>,
         spooled: bool,
     },
+    /// What becomes of the answer to the next thing that is said.
+    Next(Fate),
+    /// Each place sends again what it kept, and whoever was slow to say that an answer arrived says so.
+    CatchUp,
     /// Send an earlier request again, `op_id` and all.
     Resend {
         back: usize,
@@ -131,6 +137,17 @@ enum Step {
     },
     /// The hub's wall clock is set, while no time passes.
     SetClock(i64),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum Fate {
+    /// It is read, and its reader says so.
+    #[default]
+    Heard,
+    /// It is read, and that is said later or never.
+    Slow,
+    /// The link broke first. The place has kept what was said.
+    Lost,
 }
 
 fn steps(rng: &mut Rng) -> Vec<Step> {
@@ -159,9 +176,9 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
         let kind = if only_locks {
             rng.below(12)
         } else if mostly_turns && rng.one_in(2) {
-            30 + rng.below(6)
+            30 + rng.below(8)
         } else {
-            rng.below(36)
+            rng.below(38)
         };
         out.push(match kind {
             0..=4 => Step::Lock {
@@ -181,7 +198,7 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 who,
                 set: if rng.one_in(3) { 0 } else { set(rng) },
             },
-            10 => Step::Wait([1, 900, 6_000, 31_000, 61_000, DAY][rng.below(if only_locks { 5 } else { 6 })]),
+            10 => Step::Wait([1, 900, 6_000, 11_000, 31_000, 61_000, DAY][rng.below(if only_locks { 6 } else { 7 })]),
             11 if clock_moves => Step::SetClock([-3_600_000, -5_000, -1, 7_000, 365 * DAY, -365 * DAY][rng.below(6)]),
             11 => Step::Poll { who, back: 0 },
             12 => Step::Renew {
@@ -268,6 +285,8 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                     stopped: rng.below(1 << agents) & !working,
                 }
             }
+            36 => Step::Next(if rng.one_in(2) { Fate::Lost } else { Fate::Slow }),
+            37 => Step::CatchUp,
             _ => Step::Check {
                 what: rng.below(things),
                 back: rng.below(2) as i64,
@@ -297,6 +316,10 @@ struct MAgent {
     turn: AgentState,
     direct: i64,
     broadcast: i64,
+    /// What this run found unread begins after this message.
+    began: i64,
+    /// How many messages there were when it was last seen to work.
+    worked: i64,
 }
 #[derive(Clone)]
 struct MLease {
@@ -333,17 +356,27 @@ struct MMessage {
     said_at: Option<i64>,
     ask: Option<&'static str>,
 }
-/// Something the hub has made known to somebody.
+/// One run of an agent.
+type MRun = (String, i64);
+/// Something that one run of an agent has been told.
+#[derive(Clone)]
+struct Known {
+    run: MRun,
+    fact: Fact,
+    /// It was said in an answer, and this much time is left for word that the answer arrived.
+    arriving: Option<i64>,
+}
 #[derive(Clone, PartialEq)]
-enum Known {
-    /// Whoever sent this message knows that its recipient had stopped.
+enum Fact {
+    /// The recipient of its question `seq` had stopped.
     Stop { seq: i64 },
-    /// This waker, by name and incarnation, knows that message `seq` waits for the stopped `agent`.
-    Waits {
-        agent: String,
-        waker: (String, i64),
-        seq: i64,
-    },
+    /// The first message it learned of that waits for the stopped `agent`, whom it can resume.
+    Waits { agent: String, seq: i64 },
+}
+impl Known {
+    fn stands(&self) -> bool {
+        self.arriving.is_none_or(|left| left > 0)
+    }
 }
 #[derive(Clone)]
 struct MHome {
@@ -372,9 +405,9 @@ struct Model {
     /// In the order they were first heard.
     homes: Vec<MHome>,
     known: Vec<Known>,
-    /// The question of each notice that went to its asker as such. One to a parent is another matter: it
-    /// hears again each time its child has worked and stopped.
-    askers_told: Vec<i64>,
+    /// The question of each notice that went to its asker as such, and which run that was. One to a parent
+    /// is another matter: it hears again each time its child has worked and stopped.
+    askers_told: Vec<(i64, MRun)>,
     /// This hub's database, and the home the request at hand is from.
     db: String,
     asking: String,
@@ -395,6 +428,12 @@ impl Model {
         self.said_at = request.said_at;
         self.heard = !request.spooled;
         let elapsed = (wall - self.wall).max(0);
+        if wall < self.wall {
+            self.known.retain(|k| k.arriving.is_none());
+        }
+        for k in &mut self.known {
+            k.arriving = k.arriving.map(|left| left - elapsed);
+        }
         self.wall = wall;
         self.leases.iter_mut().for_each(|l| l.left -= elapsed);
         self.turns.iter_mut().for_each(|t| t.left -= elapsed);
@@ -537,8 +576,16 @@ impl Model {
     }
     /// It works, so what was said of its last stop is over.
     fn works(&mut self, name: &str) {
+        self.forget_stop(name);
+        let i = self.find(name).unwrap();
+        self.agents[i].worked = self.messages.len() as i64;
+    }
+    fn forget_stop(&mut self, name: &str) {
         self.known
-            .retain(|k| !matches!(k, Known::Waits { agent, .. } if agent == name));
+            .retain(|k| !matches!(&k.fact, Fact::Waits { agent, .. } if agent == name));
+    }
+    fn run_of(&self, name: &str) -> MRun {
+        (name.into(), self.agents[self.find(name).unwrap()].incarnation)
     }
     fn hub_writes(&mut self, kind: MessageKind, about: &str, to: &str, re: i64) {
         self.messages.push(MMessage {
@@ -582,14 +629,19 @@ impl Model {
             }
         }
         for (seq, asker, to, state) in &open {
-            let stop = Known::Stop { seq: *seq };
-            if *state == AgentState::Stopped && !self.known.contains(&stop) {
-                self.known.push(stop);
-                if let Some(waker) = self.waker(to).filter(|w| in_channel_of(to, &w.name) == *asker) {
-                    self.waker_knows(to, &in_channel_of(to, &waker.name), *seq);
+            let (run, fact) = (self.run_of(asker), Fact::Stop { seq: *seq });
+            let knows = |k: &Known| k.run == run && k.fact == fact && k.stands();
+            if *state == AgentState::Stopped && !self.known.iter().any(knows) {
+                self.known.push(Known {
+                    run: run.clone(),
+                    fact,
+                    arriving: None,
+                });
+                if self.waker(to).is_some_and(|w| in_channel_of(to, &w.name) == *asker) {
+                    self.learns(to, run.clone(), *seq, None);
                     // The one notice says both.
                 }
-                self.askers_told.push(*seq);
+                self.askers_told.push((*seq, run));
                 self.hub_writes(MessageKind::Notice, to, asker, *seq);
                 return true;
             }
@@ -600,68 +652,65 @@ impl Model {
             let Some(waker) = self.waker(&name).map(|w| in_channel_of(&name, &w.name)) else {
                 continue;
             };
-            let waiting = self.waiting(&name);
-            let who = (waker.clone(), self.agents[self.find(&waker).unwrap()].incarnation);
-            let knows = |k: &Known| {
-                matches!(k, Known::Waits { agent, waker, seq }
-                    if *agent == name && *waker == who && waiting.contains(seq))
-            };
-            if self.known.iter().any(knows) {
+            let run = self.run_of(&waker);
+            if self.knows_who_waits(&run, &name) {
                 continue;
             }
-            let news = waiting.iter().find(|seq| {
-                let own = self.messages[**seq as usize - 1].from == waker;
-                !(own && self.known.contains(&Known::Stop { seq: **seq }))
-            });
-            if let Some(seq) = news.copied() {
-                self.waker_knows(&name, &waker, seq);
+            if let Some(seq) = self.waiting(&name).first().copied() {
+                self.learns(&name, run, seq, None);
                 self.hub_writes(MessageKind::Notice, &name, &waker, seq);
                 return true;
             }
         }
         false
     }
-    fn waker_knows(&mut self, agent: &str, waker: &str, seq: i64) {
-        self.works(agent);
-        let incarnation = self.agents[self.find(waker).unwrap()].incarnation;
-        self.known.push(Known::Waits {
-            agent: agent.into(),
-            waker: (waker.into(), incarnation),
-            seq,
+    fn knows_who_waits(&self, run: &MRun, name: &str) -> bool {
+        let waiting = self.waiting(name);
+        let is = |fact: &Fact| matches!(fact, Fact::Waits { agent, seq } if agent == name && waiting.contains(seq));
+        self.known.iter().any(|k| k.run == *run && is(&k.fact) && k.stands())
+    }
+    fn learns(&mut self, name: &str, run: MRun, seq: i64, arriving: Option<i64>) {
+        self.forget_stop(name);
+        let agent = name.into();
+        self.known.push(Known {
+            run,
+            fact: Fact::Waits { agent, seq },
+            arriving,
         });
     }
-    /// Not by the rules above but by what they are for: nobody waits for a stopped agent unawares, or
-    /// is told of it twice.
-    fn nobody_is_left_untold(&self) -> Result<(), String> {
-        for (i, m) in self.messages.iter().enumerate().filter(|(_, m)| m.ask.is_some()) {
-            let seq = i as i64 + 1;
-            let to = m.to.as_deref().unwrap();
-            let state = self.recipient(to).unwrap();
-            let told = |kind| {
-                let by = |t: &&MMessage| t.kind == kind && t.re == Some(seq) && t.to.as_ref() == Some(&m.from);
-                self.messages.iter().filter(by).count()
+    /// The answer about message `about` has reached the run that sent it.
+    fn arrived(&mut self, run: &MRun, about: i64) {
+        let of = usize::try_from(about - 1).ok().and_then(|n| self.messages.get(n));
+        let Some(to) = of.filter(|m| m.from == run.0).map(|m| m.to.clone()) else {
+            return;
+        };
+        for k in self.known.iter_mut().filter(|k| k.run == *run) {
+            let says_so = match &k.fact {
+                Fact::Stop { seq } => *seq == about,
+                // Whichever answer it was since the first that said so.
+                Fact::Waits { agent, seq } => Some(agent) == to.as_ref() && *seq <= about,
             };
-            let answered = self.known.contains(&Known::Stop { seq });
-            if m.ask == Some("open") && matches!(state, AgentState::Gone | AgentState::Done) {
-                return Err(format!("#{seq} is open and {to} has ended"));
-            }
-            if m.ask == Some("open") && state == AgentState::Stopped && told(MessageKind::Notice) == 0 && !answered {
-                return Err(format!(
-                    "{} was not told that {to} stopped without answering #{seq}",
-                    m.from
-                ));
-            }
-            if told(MessageKind::Bounce) > 1 || self.askers_told.iter().filter(|told| **told == seq).count() > 1 {
-                return Err(format!("{} was told twice of #{seq}", m.from));
-            }
+            k.arriving = k.arriving.filter(|_| !says_so);
         }
-        Ok(())
     }
+    /// The answer says how the recipient stands. Whether it arrives is another matter.
     fn sent(&mut self, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Reply {
-        if recipient == Some(AgentState::Stopped) && self.heard {
-            self.known.push(Known::Stop { seq });
-        }
         let waker = to.and_then(|to| self.waker(to));
+        if let (true, Some(to), Some(AgentState::Stopped)) = (self.heard, to, recipient) {
+            let message = &self.messages[seq as usize - 1];
+            let (run, asks) = (self.run_of(&message.from), message.ask.is_some());
+            if asks {
+                self.known.push(Known {
+                    run: run.clone(),
+                    fact: Fact::Stop { seq },
+                    arriving: Some(ON_ITS_WAY),
+                });
+            }
+            let can_resume = waker.as_ref().is_some_and(|w| in_channel_of(to, &w.name) == run.0);
+            if can_resume && !self.knows_who_waits(&run, to) {
+                self.learns(to, run, seq, Some(ON_ITS_WAY));
+            }
+        }
         Reply::Sent { seq, recipient, waker }
     }
     fn speaker(&self, actor: &Actor) -> Result<usize, Refusal> {
@@ -983,6 +1032,8 @@ impl Model {
                         turn: AgentState::Live,
                         direct: now,
                         broadcast: now,
+                        began: now,
+                        worked: now,
                     });
                     return Ok(joined(&self.db, channel, short, 1, false, 0));
                 };
@@ -1008,7 +1059,10 @@ impl Model {
                     });
                 }
                 let agent = &mut self.agents[i];
-                agent.incarnation += i64::from(!still_running);
+                if !still_running {
+                    agent.incarnation += 1;
+                    agent.began = agent.direct;
+                }
                 agent.home = home.into();
                 agent.process = process.clone();
                 agent.ended = None;
@@ -1079,8 +1133,12 @@ impl Model {
                 actor,
                 through,
                 direct_only,
+                heard,
             } => {
                 let i = self.speaker(actor)?;
+                if let Some(about) = heard {
+                    self.arrived(&(key(actor), actor.incarnation), *about);
+                }
                 let through = (*through).clamp(0, self.messages.len() as i64);
                 let agent = &mut self.agents[i];
                 agent.direct = agent.direct.max(through);
@@ -1393,6 +1451,15 @@ struct Run {
     granted: BTreeMap<i64, Vec<(String, i64)>>,
     /// Mark the next request as spooled.
     spooled: bool,
+    /// What becomes of the next answer to something said.
+    fate: Fate,
+    /// What the places keep to send again, and the answers nobody has yet said they read.
+    kept: Vec<Request>,
+    slow: Vec<(Actor, String, i64)>,
+    /// The answers that somebody was stopped: to which run, about which message, and when. And of these,
+    /// what was read.
+    answers: Vec<(MRun, i64, i64)>,
+    read: Vec<(MRun, i64)>,
     trace: String,
 }
 
@@ -1417,6 +1484,11 @@ impl Run {
             granted: BTreeMap::new(),
             sent: Vec::new(),
             spooled: false,
+            fate: Fate::Heard,
+            kept: Vec::new(),
+            slow: Vec::new(),
+            answers: Vec::new(),
+            read: Vec::new(),
             trace: String::new(),
         }
     }
@@ -1440,6 +1512,14 @@ impl Run {
             let who = AGENTS.iter().position(|a| *a == (&actor.channel, &actor.name)).unwrap();
             if !self.turns[who].contains(turn) {
                 self.turns[who].push(*turn);
+            }
+        }
+        if let (Some(actor), false, Outcome::Ok(Reply::Sent { seq, recipient, .. })) =
+            (request.op.actor(), request.spooled, &got)
+        {
+            let first = !self.answers.iter().any(|(_, about, _)| about == seq);
+            if first && *recipient == Some(AgentState::Stopped) {
+                self.answers.push(((key(actor), actor.incarnation), *seq, self.wall));
             }
         }
         let turns_before = self.model.turns.clone();
@@ -1497,9 +1577,71 @@ impl Run {
         if seen != expected {
             return Err(format!("the overview is\n{seen}and the model says\n{expected}"));
         }
-        self.model.nobody_is_left_untold()?;
+        self.nobody_is_left_untold()?;
         self.sent.push(request);
         Ok(got)
+    }
+
+    /// Not by the model's rules but by what they are for, and only by words that arrived: a run knows what
+    /// is in the mail it found or got, and the answers it read. Nobody waits for a stopped agent unawares
+    /// for longer than an answer may be on its way, and nobody is told of it twice.
+    fn nobody_is_left_untold(&self) -> Result<(), String> {
+        let model = &self.model;
+        let answered = |run: &MRun, seq: i64| {
+            let on_its_way =
+                |(to, about, at): &(MRun, i64, i64)| to == run && *about == seq && self.wall - at < ON_ITS_WAY;
+            self.read.contains(&(run.clone(), seq)) || self.answers.iter().any(on_its_way)
+        };
+        // Who wrote each notice to `name` since message `after`, and what it is about.
+        let notices = |name: &str, after: i64| -> Vec<(String, i64)> {
+            let all = model.messages.iter().enumerate();
+            all.filter(|(i, m)| *i as i64 >= after && m.kind == MessageKind::Notice && m.to.as_deref() == Some(name))
+                .map(|(_, m)| (m.from.clone(), m.re.unwrap()))
+                .collect()
+        };
+        for (i, m) in model.messages.iter().enumerate().filter(|(_, m)| m.ask.is_some()) {
+            let seq = i as i64 + 1;
+            let to = m.to.as_deref().unwrap();
+            let state = model.recipient(to).unwrap();
+            if m.ask == Some("open") && matches!(state, AgentState::Gone | AgentState::Done) {
+                return Err(format!("#{seq} is open and {to} has ended"));
+            }
+            let (asker, began) = (model.run_of(&m.from), model.agents[model.find(&m.from).unwrap()].began);
+            let noticed = notices(&m.from, began).iter().any(|(_, re)| *re == seq);
+            if m.ask == Some("open") && state == AgentState::Stopped && !noticed && !answered(&asker, seq) {
+                return Err(format!(
+                    "{asker:?} does not know that {to} stopped without answering #{seq}"
+                ));
+            }
+            let bounces = |b: &&MMessage| b.kind == MessageKind::Bounce && b.re == Some(seq);
+            let mut told: Vec<&(i64, MRun)> = model.askers_told.iter().filter(|(of, _)| *of == seq).collect();
+            let times = told.len();
+            told.sort();
+            told.dedup();
+            if model.messages.iter().filter(bounces).count() > 1 || told.len() < times {
+                return Err(format!("{asker:?} was told twice of #{seq}"));
+            }
+        }
+        for agent in &model.agents {
+            let Some(waker) = model
+                .waker(&agent.name)
+                .filter(|_| !model.waiting(&agent.name).is_empty())
+            else {
+                continue;
+            };
+            let run = model.run_of(&in_channel_of(&agent.name, &waker.name));
+            let began = model.agents[model.find(&run.0).unwrap()].began;
+            let noticed = notices(&run.0, began.max(agent.worked));
+            let own = |seq: &i64| {
+                let m = &model.messages[*seq as usize - 1];
+                m.from == run.0 && m.to.as_ref() == Some(&agent.name) && answered(&run, *seq)
+            };
+            let since = agent.worked + 1..=model.messages.len() as i64;
+            if !noticed.iter().any(|(from, _)| *from == agent.name) && !since.into_iter().any(|seq| own(&seq)) {
+                return Err(format!("{run:?} does not know that something waits for {}", agent.name));
+            }
+        }
+        Ok(())
     }
 
     /// Not by the model's rules but by what a grant is for: whoever is told that a turn has come may act
@@ -1567,7 +1709,7 @@ impl Run {
     fn op(&mut self, home: &str, op: Op) -> Result<Outcome, String> {
         self.ops += 1;
         let spooled = std::mem::take(&mut self.spooled);
-        self.send(Request {
+        let request = Request {
             v: PROTOCOL,
             id: 0,
             place: self.called(home),
@@ -1576,7 +1718,42 @@ impl Run {
             spooled,
             said_at: Some(self.ops as i64),
             op,
-        })
+        };
+        let outcome = self.send(request.clone())?;
+        if spooled || request.op.said().is_none() {
+            return Ok(outcome);
+        }
+        let actor = request.op.actor().unwrap().clone();
+        let fate = std::mem::take(&mut self.fate);
+        if let Outcome::Ok(Reply::Sent {
+            seq,
+            recipient: Some(AgentState::Stopped),
+            ..
+        }) = outcome
+        {
+            match fate {
+                Fate::Heard => self.says_it_arrived(actor, home, seq)?,
+                Fate::Slow => self.slow.push((actor, home.into(), seq)),
+                Fate::Lost => {}
+            }
+        }
+        if let Fate::Lost = fate {
+            self.kept.push(Request {
+                spooled: true,
+                ..request
+            });
+        }
+        Ok(outcome)
+    }
+    fn says_it_arrived(&mut self, actor: Actor, home: &str, seq: i64) -> Result<(), String> {
+        self.read.push(((key(&actor), actor.incarnation), seq));
+        let ack = Op::Ack {
+            actor,
+            through: 0,
+            direct_only: true,
+            heard: Some(seq),
+        };
+        self.op(home, ack).map(|_| ())
     }
     fn called(&self, home: &str) -> String {
         self.names.iter().find(|n| n.0 == home).unwrap().1.clone()
@@ -1720,6 +1897,7 @@ impl Run {
                     actor,
                     through,
                     direct_only,
+                    heard: None,
                 })?;
             }
             Step::Done { who } => {
@@ -1776,6 +1954,16 @@ impl Run {
                         body: "strange".into(),
                     };
                     self.op(&home, op)?;
+                }
+            }
+            Step::Next(fate) => self.fate = fate,
+            Step::CatchUp => {
+                for mut request in std::mem::take(&mut self.kept) {
+                    request.place = self.called(&request.home);
+                    self.send(request)?;
+                }
+                for (actor, home, seq) in std::mem::take(&mut self.slow) {
+                    self.says_it_arrived(actor, &home, seq)?;
                 }
             }
             Step::Resend { back } => {

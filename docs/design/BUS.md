@@ -124,15 +124,19 @@ resumed, so it is neither gone nor working. How an agent stands:
   changed, and writes what is owed and has not been said. So a stop that was never seen as a change, such
   as one before a silence with the question asked during it, is told like any other.
   - An open question to an agent that has ended goes back to its asker as a `bounce`.
-  - The asker of an open question to a stopped agent gets a `notice`, once for that question. One who was
-    told in the answer to `ask` has been told; `ask --for` then exits 5 at once.
+  - The asker of an open question to a stopped agent gets a `notice`, once for that question.
   - The main conversation of the same process and channel, which alone can resume a sub-agent, gets a
     `notice` when anything waits for a stopped one: an open question or unread direct mail. It names the
     id to resume. It comes once until the agent works again, or has dealt with that message out of sight
-    and another waits. A conversation that has joined since is told too. What it said itself to an agent
-    it knew had stopped is no news. `say`, `ask` and `reply` also answer with that waker and its state,
-    since it may have stopped itself.
-- **After an outage** nothing is told again: `bus.db` keeps who was told of what. The agents of a place
+    and another waits.
+- **What counts as told.** Knowledge belongs to one run of an agent, and only words that arrived bring it. A
+  notice is mail, and stays until it is read. The answer to `say`, `ask` and `reply` also says that the
+  recipient has stopped, and who can resume it in what state, since that one may have stopped too; `ask --for`
+  then exits 5 at once. An answer can be lost with the link, or with the command that asked, so `cv bus` tells
+  the hub when it has printed one (`heard` in an `ack`). Without that word the reader is owed a notice after
+  10 s, like anybody else. So is a successor, whatever its predecessor under that name had read. An older
+  `cv bus` never says that word, and its agent is told twice.
+- **After an outage** nothing is told again: `bus.db` keeps which run was told of what. The agents of a place
   that was silent are `unseen` until it has looked, and then what is owed is told, late as it is. Agents
   whose processes ended meanwhile are reported dead in the same message, so they bring bounces and no
   notices.

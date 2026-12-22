@@ -135,6 +135,7 @@ fn a_wait_returns_with_what_happened() {
         actor: a.clone(),
         through,
         direct_only: false,
+        heard: None,
     });
     assert!(!hub.wait(&a, None).unwrap().happened());
 }
@@ -383,6 +384,7 @@ fn long_mail_is_given_in_parts() {
         actor: a.clone(),
         through: first.messages[0].seq,
         direct_only: false,
+        heard: None,
     });
     let second = unread(&mut hub, &a, false).unwrap();
     assert_eq!(

@@ -203,6 +203,9 @@ fn asking_an_agent_that_has_stopped_already_ends_as_a_stop() {
     let (code, text) = m.cv("lead", &["ask", "sleeper", "are you there?", "--for", "25s"]);
     assert!(code == 5 && text.contains("sleeper has stopped"), "{text}");
     assert!(began.elapsed() < Duration::from_secs(20));
+    // Nor is it told again, by a notice, once an answer that was not read would count as lost.
+    std::thread::sleep(Duration::from_secs(11));
+    assert!(m.ok("lead", &["inbox"]).contains("Nothing unread"));
 }
 
 /// The hub's database is replaced under a place that has something to deliver.

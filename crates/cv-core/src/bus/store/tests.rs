@@ -706,6 +706,7 @@ fn a_question_stays_open_until_its_answer() {
         actor: b.clone(),
         through: seq,
         direct_only: false,
+        heard: None,
     });
     w.ok(say(&b, Some("a"), "one moment"));
     assert_eq!(open(&mut w), 1);
@@ -739,6 +740,7 @@ fn mail_is_read_until_acknowledged_and_broadcasts_can_be_left_for_later() {
         actor: b.clone(),
         through: seq,
         direct_only: true,
+        heard: None,
     });
     let left: Vec<String> = w.inbox(&b).into_iter().map(|m| m.body).collect();
     assert_eq!(left, ["to all"]);
@@ -747,6 +749,7 @@ fn mail_is_read_until_acknowledged_and_broadcasts_can_be_left_for_later() {
         actor: b.clone(),
         through: i64::MAX,
         direct_only: false,
+        heard: None,
     });
     w.ok(say(&a, Some("b"), "later"));
     assert_eq!(w.inbox(&b).len(), 1);
@@ -1003,6 +1006,7 @@ fn a_full_inbox_is_read_in_pages_that_fit_a_line() {
             actor: b.clone(),
             through: messages.last().unwrap().seq,
             direct_only: false,
+            heard: None,
         });
         if !more {
             break;
@@ -1298,6 +1302,7 @@ fn a_stop_is_told_once_to_the_asker_and_once_to_whoever_can_resume_it() {
         actor: child.clone(),
         through: i64::MAX,
         direct_only: false,
+        heard: None,
     });
     w.ok(Op::Reply {
         actor: child.clone(),
@@ -1306,8 +1311,98 @@ fn a_stop_is_told_once_to_the_asker_and_once_to_whoever_can_resume_it() {
     });
     turns(&mut w, &[&main], &[&child]);
     assert_eq!(notices(&mut w, &main).len(), 2, "nothing waits for it");
-    w.ok(say(&main, Some("child"), "go on"));
+    let sent = w.ok(say(&main, Some("child"), "go on"));
+    w.ok(arrived(&main, &sent));
+    w.now += ON_ITS_WAY_MS;
     assert_eq!(notices(&mut w, &main).len(), 2);
+    // Until it has worked, and stopped again without reading them.
+    turns(&mut w, &[&main, &child], &[]);
+    turns(&mut w, &[&main], &[&child]);
+    assert_eq!(notices(&mut w, &main).len(), 3);
+}
+
+/// What `cv bus` says once it has printed an answer that somebody has stopped.
+fn arrived(who: &Actor, sent: &Reply) -> Op {
+    let Reply::Sent {
+        seq,
+        recipient: Some(AgentState::Stopped),
+        ..
+    } = sent
+    else {
+        panic!("{sent:?}")
+    };
+    Op::Ack {
+        actor: who.clone(),
+        through: 0,
+        direct_only: true,
+        heard: Some(*seq),
+    }
+}
+
+/// The link broke before the answer arrived, or whoever asked was killed before it could print it.
+#[test]
+fn an_answer_that_was_lost_has_told_nobody() {
+    for resent in [true, false] {
+        let mut w = World::new();
+        let main = conversation(&mut w, "main", Conversation::Main);
+        let (child, other) = (sub(&mut w, "child"), sub(&mut w, "other"));
+        turns(&mut w, &[&main], &[&child, &other]);
+        w.send("mac", "asked", ask(&main, "child"));
+        w.send("mac", "said", say(&main, Some("other"), "go on"));
+        assert_eq!(notices(&mut w, &main).len(), 0, "the answers may be on their way");
+        if resent {
+            for (id, op) in [
+                ("asked", ask(&main, "child")),
+                ("said", say(&main, Some("other"), "go on")),
+            ] {
+                let mut late = w.request("mac", id, op);
+                late.spooled = true;
+                w.bus.apply(&late, w.now).unwrap();
+            }
+        }
+        w.now += ON_ITS_WAY_MS;
+        assert!(!turns(&mut w, &[&main], &[&child, &other]));
+        let told = notices(&mut w, &main);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("SendMessage to id-of-child") && told[1].contains("SendMessage to id-of-other"));
+        w.now += ON_ITS_WAY_MS;
+        assert_eq!(notices(&mut w, &main).len(), 2);
+    }
+}
+
+/// The first was told how to resume its children, and finished without doing so.
+#[test]
+fn a_successor_does_not_know_what_its_predecessor_was_told() {
+    let mut w = World::new();
+    let main = conversation(&mut w, "main", Conversation::Main);
+    let (child, other) = (sub(&mut w, "child"), sub(&mut w, "other"));
+    let mut asker = w.join("mac", "asker", 9);
+    turns(&mut w, &[&main, &asker], &[&child, &other]);
+    let sent = w.ok(say(&main, Some("child"), "go on"));
+    w.ok(arrived(&main, &sent));
+    let sent = w.ok(ask(&asker, "other"));
+    w.ok(arrived(&asker, &sent));
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (0, 1));
+    w.ok(Op::Ack {
+        actor: main.clone(),
+        through: i64::MAX,
+        direct_only: false,
+        heard: None,
+    });
+    w.ok(Op::Done {
+        actor: main.clone(),
+        summary: "landed".into(),
+    });
+    let next = conversation(&mut w, "main", Conversation::Main);
+    assert_eq!(next.incarnation, 2);
+    let told = notices(&mut w, &next);
+    assert!(
+        told.len() == 2 && told[0].contains("id-of-child") && told[1].contains("id-of-other"),
+        "{told:?}"
+    );
+    // The asker goes on in another process: its question is still open, and it was not there either.
+    asker = w.join("mac", "asker", 10);
+    assert_eq!(notices(&mut w, &asker).len(), 1);
 }
 
 /// It stopped before the silence and was asked during it, so no change of state shows the stop.
@@ -1336,13 +1431,15 @@ fn a_question_asked_during_a_silence_is_told_of_when_the_place_is_back() {
         actor: child.clone(),
         through: i64::MAX,
         direct_only: false,
+        heard: None,
     });
     w.at("hbox", ask(&asker, "child"));
     turns(&mut w, &[&main], &[&child]);
     assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (2, 2));
 }
 
-/// The answer to a question says that its recipient has stopped. One that was spooled has no reader.
+/// The answer to a question says that its recipient has stopped, once it has arrived. One that was
+/// spooled has no reader.
 #[test]
 fn a_question_to_a_stopped_agent_is_told_of_in_its_answer_or_by_a_notice() {
     let mut w = World::new();
@@ -1352,13 +1449,9 @@ fn a_question_to_a_stopped_agent_is_told_of_in_its_answer_or_by_a_notice() {
     );
     let child = sub(&mut w, "child");
     turns(&mut w, &[&main, &asker], &[&child]);
-    assert!(matches!(
-        w.ok(ask(&asker, "child")),
-        Reply::Sent {
-            recipient: Some(AgentState::Stopped),
-            ..
-        }
-    ));
+    let sent = w.ok(ask(&asker, "child"));
+    w.ok(arrived(&asker, &sent));
+    w.now += ON_ITS_WAY_MS;
     assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (0, 1));
     let mut late = w.request("mac", "late", ask(&asker, "child"));
     late.spooled = true;

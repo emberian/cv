@@ -472,11 +472,11 @@ fn run(action: BusCmd) -> Result<i32> {
                     if let Some(caution) = caution(&s.me.actor.name, &to, recipient, waker.as_ref()) {
                         eprintln!("cv bus: {caution}");
                     }
-                    // This is how it is told. A notice comes only for a stop that nobody has mentioned yet.
                     if recipient == Some(AgentState::Stopped) {
                         if json {
                             print_json(&reply)?;
                         }
+                        s.heard(seq);
                         return Ok(STOPPED);
                     }
                     s.wait(Goal::Answer(seq), within, true)
@@ -730,7 +730,7 @@ impl Session {
         }
     }
 
-    fn sent(&self, reply: &Option<Reply>, to: &str, is_question: bool) -> Result<()> {
+    fn sent(&mut self, reply: &Option<Reply>, to: &str, is_question: bool) -> Result<()> {
         let Some(Reply::Sent { seq, recipient, waker }) = reply else {
             return if reply.is_none() {
                 self.plain(reply, "")
@@ -746,7 +746,22 @@ impl Session {
         if is_question && !matches!(recipient, Some(AgentState::Done | AgentState::Gone)) {
             after += &format!(" The answer comes to your inbox: cv bus wait{}", self.suffix);
         }
-        self.plain(reply, &format!("{kind}#{seq} sent to {to}.{after}"))
+        self.plain(reply, &format!("{kind}#{seq} sent to {to}.{after}"))?;
+        if *recipient == Some(AgentState::Stopped) {
+            self.heard(*seq);
+        }
+        Ok(())
+    }
+
+    /// The answer about message `seq` said that its recipient has stopped, and it is printed. If this does
+    /// not reach the hub, the hub says it again by a notice.
+    fn heard(&mut self, seq: i64) {
+        let _ = self.call(Op::Ack {
+            actor: self.actor(),
+            through: 0,
+            direct_only: true,
+            heard: Some(seq),
+        });
     }
 
     /// One line on stderr when mail waits: agents that never look at their inbox still see it.
@@ -932,6 +947,7 @@ impl Session {
                 actor: self.actor(),
                 through: last.seq,
                 direct_only: mail.direct,
+                heard: None,
             };
             if let Err(e) = self.call(ack) {
                 eprintln!("These could not be marked read and will be shown again: {e:#}");

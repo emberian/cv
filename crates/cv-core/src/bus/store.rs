@@ -13,6 +13,9 @@ const SCHEMA_VERSION: i64 = 2;
 /// How long an answered operation can still be resent and recognised.
 const OPS_KEEP_MS: i64 = 14 * DAY_MS;
 const DAY_MS: i64 = 86_400_000;
+/// An answer that says that somebody has stopped counts for this long as on its way. Unless its reader has
+/// said by then that it arrived, they are owed a notice.
+const ON_ITS_WAY_MS: i64 = 10_000;
 /// An inbox answer stops growing here, as JSON, so that it fits one line of the wire.
 const PAGE_BYTES: usize = 512 * 1024;
 /// No answer is longer: a line of the wire, less what goes around the answer.
@@ -47,8 +50,9 @@ CREATE TABLE agents (
     state TEXT NOT NULL CHECK (state IN ('live', 'stopped', 'unseen', 'gone', 'done')),
     -- Null for as long as its process runs.
     ended_at INTEGER CHECK ((ended_at IS NULL) = (state NOT IN ('gone', 'done'))),
-    -- Who was told that something waits for it, `<name> <incarnation>`, and which message that was.
-    -- It holds until this agent is seen working, and only while that message still waits.
+    -- Which run knows that something waits for it, `<name> <incarnation>`, and which message that was.
+    -- It holds until this agent is seen working, and only while that message still waits. The number is
+    -- negative while it was said in an answer that may not have arrived.
     waker_told TEXT, waker_told_of INTEGER,
     goal TEXT, status TEXT, status_at INTEGER,
     direct_cursor INTEGER NOT NULL, broadcast_cursor INTEGER NOT NULL,
@@ -74,7 +78,8 @@ CREATE TABLE messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, channel TEXT NOT NULL, kind TEXT NOT NULL,
     sender TEXT NOT NULL, recipient TEXT, re INTEGER REFERENCES messages(seq), body TEXT NOT NULL, session TEXT,
     said_at INTEGER, ask_state TEXT CHECK (ask_state IN ('open', 'answered', 'bounced', 'moot')),
-    -- Its sender was told that the recipient had stopped: once, however often it stops.
+    -- Which run of its sender knows that the recipient had stopped: once, however often it stops.
+    -- Negative while it was said in an answer that may not have arrived.
     stop_told INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX messages_to ON messages(channel, recipient, seq);
@@ -312,6 +317,12 @@ fn set_clock(tx: &Connection, now: i64) -> rusqlite::Result<()> {
         tx.execute("UPDATE agents SET ended_at = ?1 WHERE ended_at > ?1", [now])?;
         tx.execute("UPDATE earlier SET ended_at = ?1 WHERE ended_at > ?1", [now])?;
         tx.execute("UPDATE ops SET at = ?1 WHERE at > ?1", [now])?;
+        // How long an answer has been on its way can no longer be told.
+        tx.execute(
+            "UPDATE messages SET stop_told = 0 WHERE ask_state = 'open' AND stop_told < 0",
+            [],
+        )?;
+        tx.execute("UPDATE agents SET waker_told = NULL WHERE waker_told LIKE '% -%'", [])?;
     } else if step > DAY_MS {
         // Nobody could resend anything meanwhile, so that time does not age an answer.
         tx.execute("UPDATE ops SET at = at + ?1", [step])?;
@@ -536,8 +547,12 @@ impl At<'_> {
                 actor,
                 through,
                 direct_only,
+                heard,
             } => {
                 self.speaker(actor)?;
+                if let Some(seq) = heard {
+                    self.answer_arrived(actor, *seq)?;
+                }
                 let last: i64 = self
                     .tx
                     .query_row("SELECT ifnull(max(seq), 0) FROM messages", [], |r| r.get(0))?;
@@ -975,7 +990,7 @@ impl At<'_> {
         Ok(questions.len())
     }
 
-    /// Whoever asked an agent that has stopped hears of it, once for each question.
+    /// Whoever asked an agent that has stopped hears of it: each run once for each question.
     fn tell_askers(&self) -> rusqlite::Result<usize> {
         let questions: Vec<(i64, String, String, String)> = self
             .tx
@@ -983,22 +998,27 @@ impl At<'_> {
                 "SELECT m.seq, m.channel, m.sender, a.name
                  FROM messages m JOIN agents a ON a.channel = m.channel AND a.name = m.recipient
                                  JOIN places p USING (home)
-                 WHERE m.ask_state = 'open' AND NOT m.stop_told AND a.state = 'stopped' AND p.seen_at >= ?1
+                                 JOIN agents s ON s.channel = m.channel AND s.name = m.sender
+                 WHERE m.ask_state = 'open' AND a.state = 'stopped' AND p.seen_at >= ?1
+                   AND m.stop_told <> s.incarnation AND NOT (m.stop_told = -s.incarnation AND m.at > ?2)
                  ORDER BY +m.seq",
             )?
-            .query_map([self.now - PLACE_SILENT_MS], |r| {
+            .query_map([self.now - PLACE_SILENT_MS, self.now - ON_ITS_WAY_MS], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
         for (seq, channel, asker, name) in &questions {
-            self.tx
-                .execute("UPDATE messages SET stop_told = 1 WHERE seq = ?1", [seq])?;
+            self.tx.execute(
+                "UPDATE messages SET stop_told = (SELECT incarnation FROM agents WHERE channel = ?2 AND name = ?3)
+                 WHERE seq = ?1",
+                params![seq, channel, asker],
+            )?;
             let next = match self.waker(channel, name)? {
-                Some(waker) if waker.name == *asker => {
-                    self.note_waker_told(channel, name, &waker.name, *seq)?;
+                Some((waker, run)) if waker.name == *asker => {
+                    self.note_waker_told(channel, name, &as_told(&waker, run), *seq)?;
                     resume_with(&waker.agent)
                 }
-                Some(waker) => format!("{} can resume it and has been told", waker.name),
+                Some((waker, _)) => format!("{} can resume it and has been told", waker.name),
                 None => "nobody on the bus can resume it".into(),
             };
             let body = format!("{name} has stopped without answering #{seq}, which stays open; {next}");
@@ -1007,8 +1027,7 @@ impl At<'_> {
         Ok(questions.len())
     }
 
-    /// Whoever can resume a stopped agent hears that something waits for it: once until it works again,
-    /// and not of what they said themselves to an agent they were told had stopped.
+    /// Whoever can resume a stopped agent hears that something waits for it: once until it works again.
     fn tell_wakers(&self) -> rusqlite::Result<usize> {
         let stopped: Vec<(String, String, Option<String>, Option<i64>)> = self
             .tx
@@ -1022,26 +1041,22 @@ impl At<'_> {
             .collect::<Result<_, _>>()?;
         let mut told = 0;
         for (channel, name, before, told_of) in stopped {
-            let Some(waker) = self.waker(&channel, &name)? else {
+            let Some((waker, run)) = self.waker(&channel, &name)? else {
                 continue;
             };
-            // The first message that waits, and whether the one told of is among them.
-            let (waiting, still): (Option<i64>, bool) = self
+            if self.knows(&channel, &name, &waker, run, before.as_deref().zip(told_of))? {
+                continue;
+            }
+            let waiting: Option<i64> = self
                 .tx
                 .prepare_cached(
-                    "SELECT min(seq) FILTER (WHERE NOT (sender = ?3 AND stop_told)), ifnull(max(seq = ?4), 0)
-                     FROM messages WHERE channel = ?1 AND recipient = ?2
+                    "SELECT min(seq) FROM messages WHERE channel = ?1 AND recipient = ?2
                        AND (ask_state = 'open'
                             OR seq > (SELECT direct_cursor FROM agents WHERE channel = ?1 AND name = ?2))",
                 )?
-                .query_row(params![channel, name, waker.name, told_of], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-            if still && before == self.as_told(&channel, &waker.name)? {
-                continue;
-            }
+                .query_row([&channel, &name], |r| r.get(0))?;
             let Some(seq) = waiting else { continue };
-            self.note_waker_told(&channel, &name, &waker.name, seq)?;
+            self.note_waker_told(&channel, &name, &as_told(&waker, run), seq)?;
             let next = resume_with(&waker.agent);
             let body = format!("{name} has stopped, and #{seq} waits for it; {next}");
             self.write(MessageKind::Notice, &channel, &name, &waker.name, seq, &body)?;
@@ -1050,20 +1065,55 @@ impl At<'_> {
         Ok(told)
     }
 
-    fn note_waker_told(&self, channel: &str, name: &str, waker: &str, of: i64) -> rusqlite::Result<()> {
+    fn note_waker_told(&self, channel: &str, name: &str, told: &str, of: i64) -> rusqlite::Result<()> {
         self.tx.execute(
             "UPDATE agents SET waker_told = ?3, waker_told_of = ?4 WHERE channel = ?1 AND name = ?2",
-            params![channel, name, self.as_told(channel, waker)?, of],
+            params![channel, name, told, of],
         )?;
         Ok(())
     }
 
-    /// Who has `waker`'s name now: a successor was not told what its predecessor was.
-    fn as_told(&self, channel: &str, waker: &str) -> rusqlite::Result<Option<String>> {
+    /// Whether `run` of `waker` knows that something waits for the stopped `name`, or an answer that says
+    /// so is on its way to it. `before` is what is noted: who, and of which message, which must still wait.
+    fn knows(
+        &self,
+        channel: &str,
+        name: &str,
+        waker: &Waker,
+        run: i64,
+        before: Option<(&str, i64)>,
+    ) -> rusqlite::Result<bool> {
+        let Some((who, of)) = before else { return Ok(false) };
+        let since = if who == as_told(waker, run) {
+            i64::MIN
+        } else if who == as_told(waker, -run) {
+            self.now - ON_ITS_WAY_MS
+        } else {
+            return Ok(false); // Another run, whose knowledge went with it.
+        };
         self.tx
-            .prepare_cached("SELECT name || ' ' || incarnation FROM agents WHERE channel = ?1 AND name = ?2")?
-            .query_row([channel, waker], |r| r.get(0))
-            .optional()
+            .prepare_cached(
+                "SELECT 1 FROM messages m JOIN agents a ON a.channel = m.channel AND a.name = m.recipient
+                 WHERE m.seq = ?1 AND a.channel = ?2 AND a.name = ?3
+                   AND (m.ask_state = 'open' OR m.seq > a.direct_cursor) AND m.at > ?4",
+            )?
+            .exists(params![of, channel, name, since])
+    }
+
+    /// The answer about message `seq` said that its recipient had stopped, and `actor` has read it.
+    fn answer_arrived(&self, actor: &Actor, seq: i64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE messages SET stop_told = ?4 WHERE seq = ?1 AND channel = ?2 AND sender = ?3 AND stop_told = -?4",
+            params![seq, actor.channel, actor.name, actor.incarnation],
+        )?;
+        // Any answer since the first will do: they all say who has stopped and how to resume it.
+        self.tx.execute(
+            "UPDATE agents SET waker_told = ?3 || ' ' || ?4
+             WHERE channel = ?2 AND waker_told = ?3 || ' ' || -?4 AND waker_told_of <= ?1
+               AND name = (SELECT recipient FROM messages WHERE seq = ?1 AND channel = ?2 AND sender = ?3)",
+            params![seq, actor.channel, actor.name, actor.incarnation],
+        )?;
+        Ok(())
     }
 
     /// From the hub to one agent, about another.
@@ -1083,8 +1133,9 @@ impl At<'_> {
         Ok(())
     }
 
-    /// The main conversation that can resume `name`, if `name` is a sub-agent that has stopped.
-    fn waker(&self, channel: &str, name: &str) -> rusqlite::Result<Option<Waker>> {
+    /// The main conversation that can resume `name`, if `name` is a sub-agent that has stopped, and which
+    /// run that is.
+    fn waker(&self, channel: &str, name: &str) -> rusqlite::Result<Option<(Waker, i64)>> {
         let Some(stopped) = self.agent(channel, name)?.filter(|a| a.state == AgentState::Stopped) else {
             return Ok(None);
         };
@@ -1112,17 +1163,41 @@ impl At<'_> {
             )
             .optional()?;
         let Some(name) = main else { return Ok(None) };
-        let state = self.agent(channel, &name)?.map_or(AgentState::Gone, |main| main.state);
-        Ok(Some(Waker { name, state, agent }))
+        Ok(self.agent(channel, &name)?.map(|main| {
+            let state = main.state;
+            (Waker { name, state, agent }, main.incarnation)
+        }))
     }
 
     /// The answer to a sender, once `seq` is in place.
     fn sent(&self, actor: &Actor, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Step<Reply> {
-        let waker = match to {
-            Some(to) => self.waker(&actor.channel, to)?,
-            None => None,
+        let Some((to, (waker, run))) = to
+            .map(|to| Ok::<_, rusqlite::Error>(Some(to).zip(self.waker(&actor.channel, to)?)))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(Reply::Sent {
+                seq,
+                recipient,
+                waker: None,
+            });
         };
-        Ok(Reply::Sent { seq, recipient, waker })
+        // To the one that can resume the recipient the answer says that too, if anybody reads it.
+        if waker.name == actor.name && !self.request.spooled {
+            let before: (Option<String>, Option<i64>) = self.tx.query_row(
+                "SELECT waker_told, waker_told_of FROM agents WHERE channel = ?1 AND name = ?2",
+                [&actor.channel, to],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !self.knows(&actor.channel, to, &waker, run, before.0.as_deref().zip(before.1))? {
+                self.note_waker_told(&actor.channel, to, &as_told(&waker, -run), seq)?;
+            }
+        }
+        Ok(Reply::Sent {
+            seq,
+            recipient,
+            waker: Some(waker),
+        })
     }
 
     // Messages.
@@ -1138,8 +1213,8 @@ impl At<'_> {
         body: &str,
         recipient: Option<AgentState>,
     ) -> Step<i64> {
-        // The answer tells the sender how the recipient stands. Nobody waits for that of a spooled one.
-        let told = recipient == Some(AgentState::Stopped) && !self.request.spooled;
+        // The answer tells an asker how the recipient stands. Nobody waits for that of a spooled one.
+        let is_told = kind == MessageKind::Ask && recipient == Some(AgentState::Stopped) && !self.request.spooled;
         self.tx.execute(
             "INSERT INTO messages (at, channel, kind, sender, recipient, re, body, session, said_at, ask_state, stop_told)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -1154,7 +1229,7 @@ impl At<'_> {
                 sender.session,
                 self.request.said_at,
                 (kind == MessageKind::Ask).then_some("open"),
-                told
+                if is_told { -actor.incarnation } else { 0 }
             ],
         )?;
         Ok(self.tx.last_insert_rowid())
@@ -1887,6 +1962,11 @@ fn conversation_from(stored: String) -> Conversation {
         None if stored == "main" => Conversation::Main,
         None => Conversation::Unknown,
     }
+}
+
+/// As `agents.waker_told` has it.
+fn as_told(waker: &Waker, run: i64) -> String {
+    format!("{} {run}", waker.name)
 }
 
 fn resume_with(agent: &str) -> String {

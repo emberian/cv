@@ -385,6 +385,59 @@ fn a_message_whose_answer_was_lost_arrives_once() {
     assert_eq!(heard[0], "one");
 }
 
+/// The answer said it, and nobody read the answer.
+#[test]
+fn a_stop_that_was_said_in_a_lost_answer_is_told_by_a_notice() {
+    let home = Home::new();
+    let _hub = home.hub();
+    let (proxy, cuts) = cutting_proxy(&home, |op| matches!(op, Op::Ask { .. }));
+    let _place = home.place("p", &proxy);
+    let mut ann = home.joined("ann");
+    let elsewhere = |op: Op| {
+        let Frame::Request(mut request) = Frame::decode(&line(op)).unwrap() else {
+            panic!()
+        };
+        (request.place, request.home) = ("far".into(), "another-machine:/x".into());
+        let mut hub = UnixStream::connect(home.bus().join("hub.sock")).unwrap();
+        hub.write_all(&Frame::Request(request).encode().unwrap()).unwrap();
+        match Frame::decode(&Lines::new(hub).next_line().unwrap().unwrap()).unwrap() {
+            Frame::Response(Response {
+                outcome: Outcome::Ok(reply),
+                ..
+            }) => reply,
+            other => panic!("{other:?}"),
+        }
+    };
+    let Reply::Joined { actor, .. } = elsewhere(Op::Join {
+        channel: "c".into(),
+        name: "bob".into(),
+        session: Some("s".into()),
+        process: None,
+        goal: None,
+        conversation: Conversation::Main,
+    }) else {
+        panic!()
+    };
+    let turns = Some(Turns {
+        working: vec![],
+        stopped: vec![actor],
+    });
+    elsewhere(Op::Presence { dead: vec![], turns });
+    let ask = Op::Ask {
+        actor: ann.actor(),
+        to: "bob".into(),
+        body: "which one?".into(),
+    };
+    assert_eq!(ann.client.call(ask).unwrap(), Answer::Spooled);
+    assert_eq!(cuts.load(Ordering::SeqCst), 1);
+    until("ann is told", || !ann.mail().is_empty());
+    let mail = ann.mail();
+    assert_eq!(
+        (mail.len(), mail[0].kind, mail[0].re),
+        (1, MessageKind::Notice, Some(1))
+    );
+}
+
 #[test]
 fn a_lock_whose_answer_was_lost_is_granted_once() {
     let home = Home::new();

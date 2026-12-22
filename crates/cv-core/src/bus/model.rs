@@ -158,11 +158,15 @@ pub enum Op {
         direct_only: bool,
         limit: u32,
     },
-    /// `direct_only` leaves broadcasts up to `through` unread.
+    /// What has reached the agent: its mail up to `through`, of which `direct_only` leaves broadcasts
+    /// unread, and the answer about message `heard`, which said that its recipient had stopped. Without
+    /// this an agent counts as not told, and gets a notice.
     Ack {
         actor: Actor,
         through: i64,
         direct_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heard: Option<i64>,
     },
     /// All of `resources` or none, first come first served; but an agent holding what an earlier one
     /// waits for goes before it. An agent has one turn: asking for other things gives up the first.
@@ -329,8 +333,8 @@ pub enum Reply {
     },
 }
 
-/// The main conversation that started a stopped sub-agent. It has a [`MessageKind::Notice`], unless
-/// it is the one that sent the message.
+/// The main conversation that started a stopped sub-agent. It has a [`MessageKind::Notice`], or gets one
+/// if it is the one that sent the message and does not say that this answer has reached it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waker {
     pub name: String,
