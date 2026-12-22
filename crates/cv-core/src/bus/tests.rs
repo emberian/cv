@@ -451,11 +451,39 @@ fn without_a_hub_a_lock_fails_and_the_client_can_ask_again() {
     let _place = home.place("p", &home.hub_socket());
     let mut ann = home.joined("ann");
     hub.kill();
-    let error = ann.try_lock("gpu").unwrap_err();
-    assert!(error.is::<NoAnswer>(), "{error:#}");
-    assert!(error.to_string().contains("cv bus hub"), "{error:#}");
+    // The reason is that of the last attempt. The first may have been under way when the hub ended.
+    until("the error names the command", || {
+        let error = ann.try_lock("gpu").unwrap_err();
+        assert!(error.is::<NoAnswer>(), "{error:#}");
+        assert!(error.to_string().contains("nothing was done"), "{error:#}");
+        error.to_string().contains("cv bus hub")
+    });
     let _hub = home.hub();
     until("the lock is granted", || ann.try_lock("gpu").is_ok());
+}
+
+/// A hub that ends while a place is still being greeted closes that link, which was never up. Linux
+/// calls it reset.
+#[test]
+fn a_link_that_ended_before_it_was_up_is_the_reason_until_the_next_attempt() {
+    let home = Home::new();
+    let hub = home.0.join("ending");
+    let listener = UnixListener::bind(&hub).unwrap();
+    let _place = home.place("p", hub.to_str().unwrap());
+    let (mut link, _) = listener.accept().unwrap();
+    link.read_exact(&mut [0]).unwrap(); // The rest of the greeting stays unread, so closing resets it.
+    fs::remove_file(&hub).unwrap();
+    drop((listener, link));
+    let mut client = home.client().client;
+    until("the error names the command", || {
+        let look = Op::Overview {
+            channel: None,
+            ended: false,
+        };
+        let error = client.call(look).unwrap_err();
+        assert!(error.is::<NoAnswer>(), "{error:#}");
+        error.to_string().contains("cv bus hub")
+    });
 }
 
 #[test]
