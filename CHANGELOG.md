@@ -32,6 +32,7 @@
 - `cv splice` takes `note:<path>` and `file:<path>[#A-B]` specs: a brief and files already read, composed with session spans into a successor.
 - `cv prune --window` / `--keep` slide the session and leave the kept tail verbatim; payloads in it are snipped only with an explicit `--keep-last`.
 - `cv prune --window` selects and revives against the post-prune tail, crediting planned payload removals instead of charging them until the next resume.
+- Hooks that can refuse a call wait for late or large input, where they refused it after 8 ms or past 256 KiB.
 - `cv bus`: agents on several machines join a channel, talk, ask, lock, wait and see who does what; `hub` and `place` run it.
 - `cv hooks install claude --bus` lets sub-agents use the bus without `--as`; `codex --bus` lets agent verbs reach it from Codex's sandbox.
 - `cv formats` accounts for every file, directory and table in each harness's home: read, not read with a reason, or `NEW`; `--recent 0` shows only that.
