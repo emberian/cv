@@ -152,7 +152,7 @@ fn a_wait_for_an_agent_ends_with_its_work_and_with_nothing_else() {
     hub.meanwhile = vec![say(&c, Some("a"), "unrelated"), say(&b, Some("a"), "halfway")];
     let still = hub.wait_for_end(&a, &["b", "d"]);
     assert_eq!(still.code, NOT_YET);
-    let text = still.text(Duration::from_secs(5));
+    let text = still.text(Duration::from_secs(5), "");
     assert!(
         text.starts_with("b@1 has not finished.\nd has not joined yet.\nTime ran out after"),
         "{text}"
@@ -162,7 +162,7 @@ fn a_wait_for_an_agent_ends_with_its_work_and_with_nothing_else() {
     hub.meanwhile = vec![say(&c, None, "a pause"), done(&b, "it is in")];
     let first = hub.wait_for_end(&a, &["b"]);
     assert_eq!(first.code, 0);
-    assert!(first.text(WHILE).contains("b@1 finished at ") && first.text(WHILE).contains(": it is in\n"));
+    assert!(first.text(WHILE, "").contains("b@1 finished at ") && first.text(WHILE, "").contains(": it is in\n"));
     let second = hub.join("b", 4);
     let runs = vec![Run {
         name: "b".into(),
@@ -179,13 +179,41 @@ fn a_wait_for_an_agent_ends_with_its_work_and_with_nothing_else() {
     // All of them, not one; and an end without a word is no success.
     hub.meanwhile = vec![done(&second, "again")];
     assert_eq!(hub.wait_for_end(&a, &["b", "c"]).code, NOT_YET);
+    // Now b is over, and the wait begins after that. Whoever means that run says so.
+    let over = hub.wait_for_end(&a, &["b", "c"]);
+    assert_eq!((over.code, &over.json()["over_before"]), (NO, &json!(["b@2"])));
+    let text = over.text(WHILE, " --as a");
+    for line in [
+        "Not waited for: b@2 was over before",
+        "mean that run.\n  If you do: cv bus wait b@2 c@1 --as a\n",
+        "cv bus wait b@3 c@1 --as a\n",
+    ] {
+        assert!(text.contains(line), "{line:?} is missing:\n{text}");
+    }
+    assert_eq!(hub.wait_for_end(&a, &["b@2"]).code, 0);
+    // One that joins and finishes between two looks was not over before.
+    let quick = hub.join("quick", 7);
+    hub.ask(done(&quick, "in a moment"));
+    hub.meanwhile = vec![
+        Op::Join {
+            channel: "cv".into(),
+            name: "late".into(),
+            session: None,
+            process: Some(process(8)),
+            goal: None,
+            conversation: Conversation::Main,
+        },
+        say(&c, None, "a pause"),
+    ];
+    let late = hub.wait_for_end(&a, &["quick@1", "late"]);
+    assert_eq!((late.code, late.over_before.len()), (NOT_YET, 0));
     hub.meanwhile = vec![Op::Presence {
         dead: vec![process(3)],
         turns: None,
     }];
-    let gone = hub.wait_for_end(&a, &["b", "c"]);
+    let gone = hub.wait_for_end(&a, &["b@2", "c"]);
     assert_eq!(gone.code, NO);
-    assert!(gone.text(WHILE).contains("c@1 is gone: it ended without `done`."));
+    assert!(gone.text(WHILE, "").contains("c@1 is gone: it ended without `done`."));
     // A run that has not begun is waited for.
     assert_eq!(hub.wait_for_end(&a, &["b@3"]).code, NOT_YET);
     assert!(run_named("b@x").is_err());
@@ -203,6 +231,7 @@ fn a_wait_for_many_reads_all_of_their_long_results() {
         let summary = format!("{n} {}", "x".repeat(MAX_BODY_BYTES - 10));
         hub.ask(Op::Done { actor, summary });
     }
+    let names: Vec<String> = names.iter().map(|name| format!("{name}@1")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let ended = hub.wait_for_end(&a, &names);
     assert_eq!((ended.code, ended.runs.len()), (0, 17));
@@ -222,7 +251,7 @@ fn a_question_from_the_agent_waited_for_is_brought_at_once() {
     }];
     let asked = hub.wait_for_end(&a, &["b"]);
     assert_eq!(asked.code, NOT_YET);
-    assert!(!asked.text(WHILE).contains("Time ran out"));
+    assert!(!asked.text(WHILE, "").contains("Time ran out"));
     assert_eq!(asked.json()["messages"][0]["body"], "which one?");
 }
 
@@ -365,7 +394,7 @@ fn a_hub_out_of_reach_is_said_when_the_time_runs_out() {
     assert!(text.contains("something may have, unseen: no link"), "{text}");
     let ended = hub.wait_for_end(&a, &["b"]);
     assert_eq!(ended.code, NOT_YET);
-    let text = ended.text(WHILE);
+    let text = ended.text(WHILE, "");
     assert!(text.contains("is not known: no link"), "{text}");
 }
 
@@ -597,7 +626,7 @@ fn a_stop_is_shown_from_every_side() {
     hub.meanwhile = vec![turns(&[&main, &bob], &[&child])];
     let woken = hub.wait_for_end(&bob, &["child"]);
     assert_eq!(woken.code, STOPPED);
-    let text = woken.text(WHILE);
+    let text = woken.text(WHILE, "");
     assert!(
         text.contains("child@1 has stopped without `done`") && text.contains("SendMessage to a17"),
         "{text}"
@@ -647,5 +676,5 @@ fn a_stop_is_shown_from_every_side() {
         "{later}"
     );
     assert!(!later.contains("child"), "{later}");
-    assert_eq!(hub.wait_for_end(&bob, &["child"]).code, NO);
+    assert_eq!(hub.wait_for_end(&bob, &["child@1"]).code, NO);
 }

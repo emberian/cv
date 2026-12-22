@@ -135,8 +135,11 @@ pub(crate) enum BusCmd {
     /// With names it exits 0 when every one of them has said `done`; 4 when one has ended without saying
     /// so; 5 when one has stopped, which is not finished, and can be resumed; 3 when the time runs out,
     /// or one of them asks you something, which is printed. It waits for the agent that has the name when
-    /// it first looks, and a successor under that name does not count. To mean one run and no other, add
-    /// its number, as the overview and this command print it: `builder@2`.
+    /// it first looks, or the first to take it, and a successor under that name does not count.
+    ///
+    /// A name alone never means work that was over before the wait began: that may be yesterday's, with
+    /// today's builder yet to join. It exits 4 at once and says which run that was. To mean one run and no
+    /// other, finished or not yet begun, add its number: `builder@2`.
     Wait {
         /// Agents whose work to wait for.
         agents: Vec<String>,
@@ -931,7 +934,7 @@ impl Session {
         if self.json {
             print_json(&ended.json())?;
         } else {
-            print!("{}", ended.text(within));
+            print!("{}", ended.text(within, &self.suffix));
         }
         if let Some(mail) = ended.asked {
             if self.json {
@@ -1226,6 +1229,8 @@ struct Ended {
     code: i32,
     /// Each run as it stood last, and its row once it has joined.
     runs: Vec<(Run, Option<AgentRow>)>,
+    /// Named without a number, and over before the wait began. Whether these were meant is not known.
+    over_before: Vec<Run>,
     /// One of them asked the waiter something, and may be waiting for the answer.
     asked: Option<Mail>,
     unreachable: Option<String>,
@@ -1237,15 +1242,37 @@ impl Ended {
         rfc3339(json!({
             "finished": self.code == 0,
             "agents": runs,
+            "over_before": self.over_before.iter().map(run_name).collect::<Vec<_>>(),
             "messages": self.asked.as_ref().map_or(&[][..], |mail| &mail.messages),
             "unreachable": self.unreachable,
         }))
     }
 
-    fn text(&self, within: Duration) -> String {
+    fn text(&self, within: Duration, suffix: &str) -> String {
         let mut out = String::new();
         for (run, row) in &self.runs {
             out += &format!("{}\n", standing(run, row.as_ref()));
+        }
+        if !self.over_before.is_empty() {
+            let over: Vec<String> = self.over_before.iter().map(run_name).collect();
+            let next = |run: &Run| Run {
+                incarnation: run.incarnation.map(|number| number + 1),
+                ..run.clone()
+            };
+            let again = |as_meant: &dyn Fn(&Run) -> Run| {
+                let names = self.runs.iter().map(|(run, _)| match self.over_before.contains(run) {
+                    true => run_name(&as_meant(run)),
+                    false => run_name(run),
+                });
+                names.collect::<Vec<_>>().join(" ")
+            };
+            out += &format!(
+                "Not waited for: {} was over before this wait began, and a name alone does not say that you mean \
+                 that run.\n  If you do: cv bus wait {}{suffix}\n  If you mean the next to take the name: cv bus wait {}{suffix}\n",
+                over.join(" and "),
+                again(&Run::clone),
+                again(&next)
+            );
         }
         if self.code == NOT_YET && self.asked.is_none() {
             out += &format!("Time ran out after {}.", fmt_duration(within.as_millis() as u64));
@@ -1309,11 +1336,23 @@ fn run_name(run: &Run) -> String {
 }
 
 /// Wait until every run is over, or one of them will not come to its end by waiting. Nothing else ends
-/// it: not other mail, and not what a successor under the same name does.
+/// it: not other mail, and not what a successor under the same name does. A name whose run was over at the
+/// first look ends it at once, and not as a success.
 fn wait_for_end(link: &mut dyn Link, actor: &Actor, mut runs: Vec<Run>, deadline: Instant) -> Result<Ended> {
     let mut rows = vec![None; runs.len()];
+    // Those named without a number, until the first look.
+    let mut bare: Vec<bool> = runs.iter().map(|run| run.incarnation.is_none()).collect();
     loop {
         let looked = look_at(link, actor, &mut runs, &mut rows);
+        let mut over_before = Vec::new();
+        if looked.is_ok() {
+            let is_over = |row: &Option<AgentRow>| row.as_ref().is_some_and(|row| row.ended_at.is_some());
+            for ((run, row), bare) in runs.iter().zip(&rows).zip(&mut bare) {
+                if std::mem::take(bare) && is_over(row) {
+                    over_before.push(run.clone());
+                }
+            }
+        }
         let unreachable = match &looked {
             Err(e) if e.is::<NoAnswer>() => Some(format!("{e:#}")),
             _ => None,
@@ -1324,7 +1363,7 @@ fn wait_for_end(link: &mut dyn Link, actor: &Actor, mut runs: Vec<Run>, deadline
         };
         let is = |row: &Option<AgentRow>, state| row.as_ref().is_some_and(|row| row.state == state);
         let left = deadline.saturating_duration_since(Instant::now());
-        let code = if rows.iter().any(|row| is(row, AgentState::Gone)) {
+        let code = if !over_before.is_empty() || rows.iter().any(|row| is(row, AgentState::Gone)) {
             Some(NO)
         } else if rows.iter().any(|row| is(row, AgentState::Stopped)) {
             Some(STOPPED)
@@ -1337,6 +1376,7 @@ fn wait_for_end(link: &mut dyn Link, actor: &Actor, mut runs: Vec<Run>, deadline
             return Ok(Ended {
                 code,
                 runs: runs.into_iter().zip(rows).collect(),
+                over_before,
                 asked: asked.filter(|_| code == NOT_YET),
                 unreachable,
             });

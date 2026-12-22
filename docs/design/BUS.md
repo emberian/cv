@@ -340,9 +340,14 @@ printed.
 `wait` is two things. Without names it returns for whatever happens: mail, an answer, the lock. With
 names, `cv bus wait builder && publish`, it returns only for the work of those agents: 0 when every one has
 said `done`, 4 when one ended without saying so, 5 when one has stopped, 3 when the time runs out or one of
-them asks the waiter something, which it prints. It holds to the run that has the name at its first
-look, which may be one that finished long ago, and says which it was. `builder@2` names one run, also one
-that has not begun.
+them asks the waiter something, which it prints. It holds to the run that has the name at its first look,
+or to the first one after that.
+
+A name whose latest run was over at that first look may mean yesterday's builder, or today's that has not
+joined yet. Nothing here can tell, so the wait exits 4 at once, names the run, and gives the command for
+either: `builder@6` names one run, finished or not yet begun. A builder that finished before anybody waited
+for it costs its coordinator that second command, and publishing the wrong work would cost more. A script that
+starts an agent should wait for it by number.
 
 ## Resources
 
