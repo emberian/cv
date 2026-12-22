@@ -225,7 +225,7 @@ impl World {
     }
 
     /// The variables that make a process see this world.
-    pub fn env(&self) -> [(&'static str, PathBuf); 9] {
+    pub fn env(&self) -> [(&'static str, PathBuf); 10] {
         world_env(&self.home, &self.cv_home)
     }
 
@@ -351,8 +351,10 @@ impl Drop for World {
     }
 }
 
-fn world_env(home: &Path, cv_home: &Path) -> [(&'static str, PathBuf); 9] {
+fn world_env(home: &Path, cv_home: &Path) -> [(&'static str, PathBuf); 10] {
     [
+        // A refresh started by a search or a hook would outlive the world it writes to.
+        ("CV_NO_REFRESH", "1".into()),
         ("HOME", home.to_path_buf()),
         ("USERPROFILE", home.to_path_buf()),
         ("APPDATA", home.join(".config")),
@@ -367,7 +369,7 @@ fn world_env(home: &Path, cv_home: &Path) -> [(&'static str, PathBuf); 9] {
 }
 
 /// The inherited environment less [`CLEARED_ENV`], with `env` set: what [`World::command`] gives.
-fn inherited_with(env: [(&'static str, PathBuf); 9]) -> Vars {
+fn inherited_with(env: [(&'static str, PathBuf); 10]) -> Vars {
     let mut vars: Vars = std::env::vars_os()
         .filter(|(k, _)| {
             !CLEARED_ENV.iter().any(|c| k == OsStr::new(c)) && !env.iter().any(|(e, _)| k == OsStr::new(e))

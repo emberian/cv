@@ -1,7 +1,7 @@
 //! The unindexed suffix: what a full-text search reads live beside the index.
 //!
 //! The index is a cache and the transcripts are the truth. A search therefore answers from the
-//! index plus a live read of every session the index has not seen as it is now: the
+//! index plus a live read of the sessions the index has not seen, as far as [`LiveRead`] lets it: the
 //! same freshness judgment `cv index` plans with ([`Freshness`]) names them, and each is read
 //! through the same chunking the index writes ([`index_session`]) into a private in-memory
 //! index on disk, from the session's resume mark when it grew (its unread suffix) and whole otherwise:
@@ -21,8 +21,10 @@
 //! counted in its statistics. A session's score is its best chunk on either side, so merging the
 //! two top-`limit` lists is exact.
 //!
-//! **Budget.** By default every stale session is read ([`LiveRead::All`]). A budget bounds the
-//! read ([`LiveRead::Within`]): `--live-bytes` (`live_bytes=`), else `$CV_LIVE_BYTES` (`all` for
+//! **Budget.** By default a search looks for [`QUICK_TIME`] and else answers from the index alone
+//! ([`LiveRead::Quick`]); the refresh ([`crate::refresh`]) is what keeps a large store fresh. A budget
+//! reads without a time limit ([`LiveRead::Within`]): `--live-bytes` (`live_bytes=`), else
+//! `$CV_LIVE_BYTES` (`all` for
 //! none), else `[search] live_bytes` in the config, and the footer names which. It is charged in
 //! source bytes: a file-backed session costs what lies
 //! past its mark (its length when read whole), known before reading, and is skipped when it does
@@ -36,8 +38,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// How much of what the index has not seen a search reads live.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LiveRead {
-    /// Every stale session: the complete answer, and the default.
+    /// What can be found and read in [`QUICK_TIME`], the default. A small store is always answered
+    /// whole. In a large one only looking for what changed takes longer than that: then the index
+    /// answers as it stands and the footer says how far it covers ([`Coverage`]).
     #[default]
+    Quick,
+    /// Every stale session: the complete answer.
     All,
     /// At most this many bytes of source, newest sessions first; the footer names the budget,
     /// where it was set, and what it left out.
@@ -45,6 +51,13 @@ pub enum LiveRead {
     /// Nothing (`--frozen`): the index alone answers.
     Frozen,
 }
+
+/// How long a search looks beside the index before the index alone answers, and the most it reads.
+pub(super) const QUICK_TIME: std::time::Duration = std::time::Duration::from_millis(800);
+const QUICK_BYTES: u64 = 32 << 20;
+
+/// Above this many sessions no search tries: it would only take the time and the processor.
+const QUICK_SESSIONS: usize = 4000;
 
 /// Where a live-read budget was set, as the footer names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +68,8 @@ pub enum Budget {
     Env,
     /// `[search] live_bytes` in the config file.
     Config,
+    /// Nobody: [`LiveRead::Quick`].
+    Quick,
 }
 
 impl Budget {
@@ -63,6 +78,7 @@ impl Budget {
             Self::Flag => "--live-bytes",
             Self::Env => "CV_LIVE_BYTES",
             Self::Config => "config search.live_bytes",
+            Self::Quick => "quick-read",
         }
     }
 }
@@ -85,7 +101,7 @@ impl std::error::Error for BadLiveBytes {}
 impl LiveRead {
     /// The read a search makes: none under `--frozen`; else within `live_bytes` when given; else
     /// as `$CV_LIVE_BYTES` says (bytes, or `all`); else within `[search] live_bytes` from the
-    /// config; else all of it. A `$CV_LIVE_BYTES` that is neither is a [`BadLiveBytes`] error.
+    /// config; else [`Self::Quick`]. A `$CV_LIVE_BYTES` that is neither is a [`BadLiveBytes`] error.
     pub fn of(live_bytes: Option<u64>) -> Result<Self> {
         if cv_core::env::frozen() {
             return Ok(Self::Frozen);
@@ -107,7 +123,21 @@ impl LiveRead {
         Ok(cv_core::config::load()
             .search
             .live_bytes
-            .map_or(Self::All, |n| Self::Within(n, Budget::Config)))
+            .map_or(Self::Quick, |n| Self::Within(n, Budget::Config)))
+    }
+
+    /// The same for an answer that must not leave a session out (`NOT text:x` is every session an
+    /// incomplete one missed): all of it unless a budget was set.
+    pub fn complete(live_bytes: Option<u64>) -> Result<Self> {
+        Ok(match Self::of(live_bytes)? {
+            Self::Quick => Self::All,
+            set => set,
+        })
+    }
+
+    /// Whether the search reads any source beside the index.
+    pub fn reads(self) -> bool {
+        !matches!(self, Self::Quick | Self::Frozen | Self::Within(0, _))
     }
 }
 
@@ -133,6 +163,8 @@ pub struct Suffix {
     pub failed: usize,
     /// The gap between the index's newest stamp and the newest session file, ns.
     pub behind_ns: i64,
+    /// How far the index covers its sources, when it alone answers ([`LiveRead::Quick`]).
+    pub coverage: Option<Coverage>,
 }
 
 impl Suffix {
@@ -152,8 +184,9 @@ impl Suffix {
                 String::new()
             };
             let of = match self.live {
+                LiveRead::Within(_, Budget::Quick) => String::new(),
                 LiveRead::Within(budget, from) => format!(" of the {} {} budget", bytes(budget), from.name()),
-                LiveRead::All | LiveRead::Frozen => String::new(),
+                LiveRead::All | LiveRead::Quick | LiveRead::Frozen => String::new(),
             };
             format!(
                 "{what} {} session(s) the index has not seen live ({}{of}{resumed})",
@@ -165,6 +198,18 @@ impl Suffix {
 
     /// The footer line for what was left unread; `None` when every stale session was read.
     pub fn unread_line(&self) -> Option<String> {
+        if self.live == LiveRead::Quick {
+            // The index alone answered.
+            return Some(match &self.coverage {
+                Some(coverage) if !self.no_index => coverage.line(),
+                Some(Coverage { stopped: Some(why), .. }) => {
+                    format!("there is no index yet, so nothing was searched; building one stopped: {why}")
+                }
+                _ => "there is no index yet, so nothing was searched; one is built in the background, \
+                      or `--scan` reads every transcript now"
+                    .to_owned(),
+            });
+        }
         let unread = self.unread();
         if unread == 0 {
             return None;
@@ -179,7 +224,7 @@ impl Suffix {
         if self.cut > 0 {
             let from = match self.live {
                 LiveRead::Within(_, from) => from.name(),
-                LiveRead::All | LiveRead::Frozen => "live-read",
+                LiveRead::All | LiveRead::Quick | LiveRead::Frozen => "live-read",
             };
             why.push(format!(
                 "{} over the {from} budget ({})",
@@ -265,6 +310,34 @@ pub(super) struct Indexed<'a> {
     pub(super) f: &'a Fields,
 }
 
+/// [`LiveRead::Quick`]: [`read`] on a thread of its own, which is left behind when it takes too
+/// long (it writes nothing outside the process but the catalog, by transactions). `None`: the index
+/// alone answers.
+pub(super) fn quick<R: AsRef<[cv_core::SessionRef]>>(
+    indexed: Option<(tantivy::Searcher, Fields)>,
+    coverage: Option<&Coverage>,
+    discover: impl FnOnce() -> Result<R> + Send + 'static,
+) -> Result<Option<(Option<Live>, Suffix, usize)>> {
+    if coverage.is_some_and(|c| c.sessions > QUICK_SESSIONS) {
+        return Ok(None);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(cv_core::env::carry(move || {
+        let _sources = cv_core::source::read_scope();
+        let found = discover().and_then(|refs| {
+            let indexed = indexed.as_ref().map(|(searcher, f)| Indexed { searcher, f });
+            let (live, suffix) = read(indexed, refs.as_ref(), LiveRead::Within(QUICK_BYTES, Budget::Quick))?;
+            Ok((live, suffix, refs.as_ref().len()))
+        });
+        let _ = tx.send(found);
+    }));
+    match rx.recv_timeout(QUICK_TIME) {
+        Ok(found) => found.map(Some),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("reading beside the index panicked"),
+    }
+}
+
 /// Plan the stale sessions of `refs` against the index (absent: every session is unindexed),
 /// and, unless frozen, read them live. `refs` are top-level sessions; a folded sub-agent the
 /// index holds is answered by the index as `cv index --subagents` last saw it.
@@ -331,7 +404,7 @@ pub(super) fn read(
         return Ok((None, suffix));
     }
     let budget = match live {
-        LiveRead::Frozen => 0,
+        LiveRead::Quick | LiveRead::Frozen => 0,
         LiveRead::All => u64::MAX,
         LiveRead::Within(budget, _) => budget,
     };
@@ -397,11 +470,13 @@ pub(super) fn read(
     if admitted.is_empty() && admitted_archived.is_empty() {
         return Ok((None, suffix));
     }
-    let ram = if live == LiveRead::Frozen {
+    // A quick read may be left behind, and must leave no temporary directory.
+    let ram = if matches!(live, LiveRead::Frozen | LiveRead::Within(_, Budget::Quick)) {
         Index::create_in_ram(build_schema())
     } else {
         Index::create_from_tempdir(build_schema()).context("creating the live suffix's index")?
     };
+    let ram = with_tokenizer(ram);
     let f = fields_of(&ram.schema())?;
     let mut writer = open_writer(&ram, 50_000_000)?;
     // Metered reads draw on what the known costs left; known costs were reserved above.

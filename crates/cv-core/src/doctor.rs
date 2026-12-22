@@ -1173,6 +1173,13 @@ fn inspect_index_dir(dir: Option<std::path::PathBuf>) -> IndexDirHealth {
     }
 }
 
+/// The bytes free on the disk holding `path` and the bytes it has; `None` where that cannot be asked.
+#[cfg(feature = "sqlite")]
+pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    let (free, total) = statvfs_space(path);
+    free.zip(total)
+}
+
 #[cfg(feature = "sqlite")]
 #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
 fn statvfs_space(path: &std::path::Path) -> (Option<u64>, Option<u64>) {

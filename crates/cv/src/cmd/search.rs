@@ -176,13 +176,13 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
             limit,
         );
     }
-    let live_allowed = !cv_core::env::frozen() && live_bytes != Some(0);
+    let live = cv_search::LiveRead::of(live_bytes).or_else(|e| crate::util::usage(format!("{e:#}")))?;
     let auth_envelope = crate::cmd::place::evaluate_cli_authority(
         &authority,
         cwd.as_deref(),
         Some(query),
         false,
-        !scan && !live_allowed && authority.as_of.is_none(),
+        !scan && !live.reads() && authority.as_of.is_none(),
     )?;
 
     if let Some(gen) = authority.as_of {
@@ -221,7 +221,6 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
         cwd: cwd.as_deref(),
         scope,
     };
-    let live_allowed = !cv_core::env::frozen() && live_bytes != Some(0);
     let fetch_limit = cv_search::chain_fetch_limit(limit, all);
     // The index (+ live suffix of unindexed changes) answers full-text search: an empty result
     // means "no match", and an unusable index is an error naming the cause and the fix, never a
@@ -262,7 +261,9 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
                 Source::Live => Err(e),
             },
         };
-    cv_search::collapse_found_hits(&mut found, limit, all, live_allowed);
+    cv_search::collapse_found_hits(&mut found, limit, all, live);
+    // The answer above is the index as it stands; the next one finds it fresher.
+    crate::util::refresh_if_due();
     render(found, work, query, json, stats, auth_envelope.as_ref())
 }
 
@@ -440,7 +441,7 @@ fn render(
         return Ok(());
     }
     if hits.is_empty() && source != Source::Live {
-        println!("no matches for {query:?} (index; try `cv index` to refresh)");
+        println!("no matches for {query:?} in the index");
         // The likely reasons a recent conversation isn't findable: the index has fallen behind, or
         // the wanted text lives in a *sub-agent* transcript the default index doesn't fold in.
         for note in &notes {

@@ -1368,7 +1368,11 @@ fn search(params: &Query, searcher: &cv_search::Searcher, prepared_index: &Resid
     }
 
     let tantivy_dir = cv_search::default_tantivy_dir();
-    let live_allowed = !index_only && live_bytes != Some(0);
+    let live = match cv_search::LiveRead::of(live_bytes) {
+        _ if index_only => cv_search::LiveRead::Frozen,
+        Ok(live) => live,
+        Err(error) => return bad(500, &format!("{error:#}")),
+    };
     let fetch_limit = if resolved_as_of_gen.is_some() {
         limit
     } else {
@@ -1428,7 +1432,8 @@ fn search(params: &Query, searcher: &cv_search::Searcher, prepared_index: &Resid
         }
     };
     if resolved_as_of_gen.is_none() {
-        cv_search::collapse_found_hits(&mut found, limit, all, live_allowed);
+        cv_search::collapse_found_hits(&mut found, limit, all, live);
+        crate::util::refresh_if_due();
     }
     let context = cv_core::rows::SearchRowContext::new();
     let rows: Vec<Value> = found.hits.iter().map(|h| cv_search::row(h, &context)).collect();

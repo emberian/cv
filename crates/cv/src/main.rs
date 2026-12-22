@@ -309,10 +309,8 @@ enum Cmd {
         limit: usize,
         /// Stream every top-level transcript live (case-insensitive substring match across each
         /// session's whole searchable exchange) instead of reading the full-text index: slow, skips
-        /// folded-in sub-agent lanes, and is never taken unasked. Without `--scan`, `cv search`
-        /// reads the Tantivy index plus the live suffix of sessions changed since `cv index` (even
-        /// when no index exists yet, unless `--live-bytes 0` or `--frozen`), and errors if an
-        /// existing index is unusable.
+        /// folded-in sub-agent lanes, and is never taken unasked. Without it `cv search` answers
+        /// from the index, which refreshes itself in the background, and says how far it covers.
         #[arg(long)]
         scan: bool,
         /// Match a literal substring with the trigram index and revision-verified source text.
@@ -324,12 +322,11 @@ enum Cmd {
         /// `all`. Context repeats across sessions, so it is matched only when asked for.
         #[arg(long, value_name = "exchange|context|all", conflicts_with = "scan")]
         kind: Option<String>,
-        /// The index answers plus a live read of the sessions it has not seen as they are now
-        /// (grown, rewritten, new since `cv index`), from where the index stopped: all of them by
-        /// default; with this, at most BYTES of source, newest sessions first, and the footer
-        /// names what the budget left out. 0 (or global --frozen) answers from the index alone.
-        /// Without it, `$CV_LIVE_BYTES` (bytes, or `all`) and then the config's
-        /// `[search] live_bytes` set the budget.
+        /// Also find the sessions that changed since the index read them (slow: it looks at every
+        /// session) and read them live from where the index stopped, newest first, at most BYTES
+        /// of source; the footer names what the budget left out. 0 only counts them. Without this,
+        /// `$CV_LIVE_BYTES` (bytes, or `all`) and then the config's `[search] live_bytes` decide,
+        /// and with neither the index alone answers.
         #[arg(long, value_name = "BYTES", conflicts_with = "scan")]
         live_bytes: Option<u64>,
         /// Emit `{"hits": [...], "total": M}` instead of the table — the same hits in the same
@@ -1287,6 +1284,10 @@ enum Cmd {
         /// [{id, harness, reason}]}`.
         #[arg(long)]
         json: bool,
+        /// What a search or a hook starts by itself when the index is due: one at a time, on two
+        /// threads, silent; `cv search` reports how far it has come.
+        #[arg(long, hide = true, conflicts_with_all = ["rebuild", "exact", "if_changed", "strict", "threads", "json"])]
+        background: bool,
     },
     /// View the user config (`~/.config/clustervision/config.toml`) and manage the export-source index.
     /// With no flag, prints the config path + registered export sources. Account data exports
@@ -1714,6 +1715,11 @@ fn run() -> Result<()> {
             json,
         ),
         Cmd::Index {
+            background: true,
+            subagents,
+            ..
+        } => cv_search::refresh::run(subagents),
+        Cmd::Index {
             rebuild,
             exact,
             subagents,
@@ -1721,6 +1727,7 @@ fn run() -> Result<()> {
             strict,
             threads,
             json,
+            background: false,
         } => search::cmd_index(rebuild, subagents, if_changed, strict, threads, json, exact),
         Cmd::Events {
             id,

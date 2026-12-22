@@ -376,9 +376,9 @@ claude    da9174f4  2026-05-28  the flux inference refactor
 1 of 1 matches
 ```
 
-The index (BM25) plus a live read of everything it has not seen (`--live-bytes N` bounds it,
-else `$CV_LIVE_BYTES` or the config's `[search] live_bytes`, newest first, and the footer says
-what was left out; none under `--frozen`). An unopenable index
+The index (BM25), which refreshes itself in the background, plus what a short look finds changed since;
+the footer says how far that covers ([how it resolves](search.md#how-cv-search-resolves)).
+`--live-bytes N` looks at every session and reads the changed ones live, newest first, up to N bytes. An unopenable index
 fails naming [`cv index`](#cv-index); `--scan` is a slow live scan of every session that names what it could
 not read; `--exact` matches literal substrings through the trigram accelerator and revision-verified
 source text. It matches the exchange; `--kind context` matches injected context, `--kind all` both;
@@ -1038,7 +1038,8 @@ cv's own state and reference.
 
 ### `cv index`
 
-Prepays the live read search would do; run it whenever convenient.
+Refreshes the index now, at full speed. Searches and hooks start the same in the background by
+themselves ([building the index](search.md#building-the-index)).
 
 ```sh
 cv index                # full-text (tantivy) index (top-level sessions)
@@ -1076,7 +1077,7 @@ cv config --rm-export ~/Downloads      # unregister
 ```
 
 Plain TOML (`exports = [...]`); `$CV_EXPORTS` (`:`-separated) adds more per run. A bad config warns
-once. `[search] live_bytes = N` bounds the live read of every search that names no budget
+once. `[search] live_bytes = N` makes every search that names no budget read what the index has not seen, up to N bytes
 (`--live-bytes`, then `$CV_LIVE_BYTES`, override it; `CV_LIVE_BYTES=all` lifts it). `[privacy]` sets
 default redaction classes, `$HOME`/path rewrites, principal policies and session-admission filters
 for sharing and exports; `[replication.<target>]` sets per-destination URL, bearer token and scrub

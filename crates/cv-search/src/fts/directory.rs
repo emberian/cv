@@ -12,7 +12,7 @@ fn directory(path: &Path, read_only: bool) -> tantivy::Result<IndexDirectory> {
 }
 
 pub(super) fn open(path: &Path, read_only: bool) -> tantivy::Result<Index> {
-    Index::open(directory(path, read_only)?)
+    Index::open(directory(path, read_only)?).map(super::with_tokenizer)
 }
 
 pub(super) fn create(path: &Path, schema: Schema) -> tantivy::Result<Index> {
@@ -21,7 +21,7 @@ pub(super) fn create(path: &Path, schema: Schema) -> tantivy::Result<Index> {
     if Index::exists(&directory)? {
         return Err(tantivy::TantivyError::IndexAlreadyExists);
     }
-    Index::create(directory, schema, Default::default())
+    Index::create(directory, schema, Default::default()).map(super::with_tokenizer)
 }
 
 /// The shared index directory, with query-only locking when requested. Tantivy holds `.tantivy-meta.lock` while a reader

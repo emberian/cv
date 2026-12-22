@@ -612,6 +612,14 @@ pub(crate) fn fmt_duration(ms: u64) -> String {
     }
 }
 
+/// Start a refresh of the search index in the background when one is due
+/// ([`cv_search::refresh::start_if_due`]). A test's executable is not cv.
+pub(crate) fn refresh_if_due() {
+    if !cfg!(test) {
+        cv_search::refresh::start_if_due(std::env::current_exe);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

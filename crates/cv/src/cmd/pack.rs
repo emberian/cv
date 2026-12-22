@@ -738,7 +738,8 @@ fn fuse_with_options(
         return (ordered.into_iter().take(limit).collect(), Vec::new());
     }
 
-    let (collapsed_hits, collapsed_copies) = cv_search::collapse_hit_chains(ordered, !cv_core::env::frozen());
+    let (collapsed_hits, collapsed_copies) =
+        cv_search::collapse_hit_chains(ordered, cv_search::LiveRead::of(None).unwrap_or_default());
 
     // Near-duplicate suppression: one source per (title, cwd). Untitled sessions never collapse.
     let mut seen_titles: HashSet<(String, Option<String>)> = HashSet::new();

@@ -2082,7 +2082,7 @@ pub fn search(
 
     // 2. Live tail verification for stale/unindexed sessions within `opts.live` budget.
     let mut remaining = match opts.live {
-        LiveRead::All => u64::MAX,
+        LiveRead::Quick | LiveRead::All => u64::MAX,
         LiveRead::Within(budget, _) => budget,
         LiveRead::Frozen => 0,
     };

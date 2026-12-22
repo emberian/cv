@@ -13,9 +13,12 @@ library behind them.
 
 ## Building the index
 
-The index is a cache; transcripts are the truth. `cv search` reads live whatever the index has
-not seen ([below](#how-cv-search-resolves)), so no timer or cron job is needed; `cv index`
-pre-pays that read.
+The index is a cache; transcripts are the truth. It refreshes itself: a `cv search`, or any cv
+hook an agent's harness runs, starts one `cv index` in the background when the last is over two
+minutes old, at low priority, on two threads, and never waits for it. A refresh rests ten times
+as long as it ran (at most half an hour) before the next. The first builds the index, newest
+sessions first; cut short, the next goes on from there. It stops rather than leave less than
+20 GiB of the disk free (a twentieth of a small one). `cv index` does the same at once and at full speed:
 
 ```sh
 cv index              # build/refresh the full-text index
@@ -87,13 +90,20 @@ Bare terms search the title, the exchange and cwd, and all must match. tantivy s
 
 ### How `cv search` resolves
 
-`cv search` answers from the index **plus the unindexed suffix**: every session grown,
-rewritten or new since `cv index` is read live, newest first, and ranked by the same BM25 with
-shared corpus statistics. A grown session is read from the index's resume mark (taken every
-4 MiB of text); others are read whole. By default every such session is read; `--live-bytes N`
-bounds the read to N bytes of source, and a session past it keeps what the index last saw.
-Without the flag, `$CV_LIVE_BYTES` (bytes, or `all`) and then `[search] live_bytes` in
-[`config.toml`](cli.md#cv-config) set the budget, so every caller on a host shares one bound.
+`cv search` answers from the index and never refreshes it itself. For up to 0.8 s it also looks for
+sessions grown, rewritten or new since the index read them and reads those live (at most 32 MiB),
+ranked by the same BM25 with shared corpus statistics; a small store is so always answered
+whole. In a large one looking takes longer than that: the index alone answers, and a line says how
+far it covers:
+
+```text
+(note: the index is as of 4m ago; anything newer was not searched)
+```
+
+`--live-bytes N` looks at every session however long it takes and reads the changed ones, newest
+first, up to N bytes of source; a session past that keeps what the index last saw. A grown session
+is read from the index's resume mark; others are read whole. `$CV_LIVE_BYTES` (bytes, or `all`)
+and then `[search] live_bytes` in [`config.toml`](cli.md#cv-config) set the same for every search.
 The footer reports what was read, the budget and where it was set:
 
 ```text
@@ -107,7 +117,6 @@ With `--live-bytes 268435456`:
 (note: the index is ~2h behind for 1 session(s) not read live: 1 over the --live-bytes budget (412.0 MiB) — run `cv index`)
 ```
 
-With no index, every session is unindexed and read live (the cost of `cv index`, every time).
 `--frozen` or `--live-bytes 0` answers from the index alone; with no index, `--frozen` exits
 naming `cv index`. An unusable index is always an error. The live read builds its private index
 in a temporary directory and removes it, so a read-only home is still searchable. Frozen disables
@@ -202,7 +211,7 @@ Without an index it reads the live suffix (noted on stderr).
 | `cv index`                       | Build/refresh the full-text index                   | —                    |
 | `cv index --exact`               | Also build the trigram exact-substring accelerator  | —                    |
 | `cv index --if-changed`          | Skip the pass when a stat probe shows no drift      | —                    |
-| `cv search <query>`              | Full-text search (BM25), index plus unindexed suffix | `--limit` (20), `--live-bytes` (all) |
+| `cv search <query>`              | Full-text search (BM25) of the index            | `--limit` (20), `--live-bytes` |
 | `cv search <query> --exact`      | Exact literal substring search (trigram + source verify) | `--limit` (20), `--live-bytes` (all) |
 | `cv pack <task>`                 | BM25 recall → relevant spans, as a context bundle   | `--limit` (8)        |
 

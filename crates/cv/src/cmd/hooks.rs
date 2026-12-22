@@ -1679,6 +1679,8 @@ fn read_frame(wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
 pub(crate) fn cmd_hook(name: HookName, harness: Option<String>) -> Result<()> {
     let started = std::time::Instant::now();
     let result = handle_hook(name, harness);
+    // Hooks run whenever an agent works, which is when there is something new to index.
+    crate::util::refresh_if_due();
     if std::env::var_os("CV_HOOK_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("hook_handler_us={}", started.elapsed().as_micros());
     }

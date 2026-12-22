@@ -30,7 +30,7 @@ pub(crate) fn build(query: Option<String>) -> Result<Option<SessionQuery>> {
 /// usage error (exit 2) pointing at `cv index`, never a partial membership (which `NOT text:`
 /// would turn into "everything unread").
 pub(crate) fn text_sets(query: &SessionQuery) -> Result<TextSets> {
-    let live = cv_search::LiveRead::of(None).or_else(|e| usage(format!("{e:#}")))?;
+    let live = cv_search::LiveRead::complete(None).or_else(|e| usage(format!("{e:#}")))?;
     text_sets_within(query, live)
 }
 

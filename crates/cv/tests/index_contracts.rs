@@ -647,3 +647,48 @@ fn index_threads_flag_and_cv_threads_bound_workers_and_reject_zero_or_invalid() 
     assert_eq!(parsed2["indexed"].as_u64(), Some(6));
     assert_eq!(parsed2["changed"].as_u64(), Some(6));
 }
+
+/// The first search on a home without an index, and an agent's hook afterwards, each start one
+/// refresh that nobody waits for; it runs on its own and what it indexed answers.
+#[test]
+fn a_search_or_a_hook_starts_the_refresh_and_does_not_wait_for_it() {
+    let w = World::new("index-by-itself");
+    w.write_session("first", &[claude::user("first", "u1", TS, "zqfirstword")]);
+    let on = [("CV_NO_REFRESH", "")];
+    let coverage = || -> Option<serde_json::Value> {
+        serde_json::from_slice(&fs::read(w.cv_home.join("tantivy-2/coverage.json")).ok()?).ok()
+    };
+    // The end of a refresh is the wait it leaves in the turn file it held.
+    let settled = |began_after: i64| {
+        for _ in 0..600 {
+            if let Some(as_of) = coverage()
+                .and_then(|c| c["as_of"].as_i64())
+                .filter(|at| *at >= began_after)
+            {
+                let turn = fs::File::open(w.cv_home.join(".refresh.lock")).unwrap();
+                if turn.try_lock().is_ok() {
+                    return as_of;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("no refresh finished: {:?}", coverage());
+    };
+    let (ok, _, _, err) = w.cv_env(&["search", "zqfirstword"], &on);
+    assert!(ok, "{err}");
+    let first = settled(0);
+    assert_eq!(frozen_total(&w, "zqfirstword"), 1);
+
+    // It rests: neither the next search nor a hook starts another.
+    w.write_session("second", &[claude::user("second", "u1", TS, "zqsecondword")]);
+    let event = r#"{"hook_event_name":"PreToolUse","session_id":"s","cwd":"/","tool_name":"Bash","tool_input":{}}"#;
+    let hook = || w.cv_full(&["hook", "retired", "--harness", "claude"], &on, Some(event));
+    assert!(w.cv_env(&["search", "zqsecondword"], &on).0 && hook().0);
+    assert_eq!(coverage().unwrap()["began"].as_i64(), Some(first));
+    // Rested, the hook alone is enough.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(w.cv_home.join(".refresh.lock"), "0").unwrap();
+    assert!(hook().0);
+    settled(first + 1);
+    assert_eq!(frozen_total(&w, "zqsecondword"), 1);
+}

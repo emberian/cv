@@ -117,6 +117,16 @@ impl Drop for Shutdown<'_> {
     }
 }
 
+/// What reading `job` takes from disk; nothing for a session of a database it shares, whose size
+/// says nothing about it.
+pub(super) fn source_bytes(job: &Job) -> u64 {
+    if cv_core::harness::path_selects_session(&job.r) {
+        job.size.max(0) as u64
+    } else {
+        0
+    }
+}
+
 pub(super) fn job_cost(group: &[Job]) -> u64 {
     group
         .iter()
@@ -153,6 +163,23 @@ pub(super) struct Ran {
     pub(super) resumed: usize,
     /// Mark updates still waiting for the commit that holds their docs.
     pub(super) marks: Vec<cv_core::resume::MarkUpdate>,
+}
+
+impl Ran {
+    /// Add what the next batch of the same sweep did.
+    pub(super) fn absorb(&mut self, next: Ran) {
+        self.errors += next.errors;
+        self.first_error = self.first_error.take().or(next.first_error);
+        self.unreadable.extend(next.unreadable);
+        self.changed += next.changed;
+        self.completed.extend(next.completed);
+        self.resumed += next.resumed;
+        self.marks.extend(next.marks);
+        #[cfg(test)]
+        {
+            self.observed = next.observed;
+        }
+    }
 }
 
 pub(super) fn available_workers() -> usize {

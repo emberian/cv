@@ -3991,39 +3991,55 @@ fn read_swarm_registry(brain_dir: &Path) -> Option<SwarmRegistry> {
     })
 }
 
+/// The conversation directories of `brain_root` that hold `file`, as [`crate::source::inventory`]
+/// keeps them for one operation: each lookup below asks about every conversation, and is made for
+/// every conversation. The reads are the root (a conversation appeared or went) and what was found.
+fn brains_with<T: Send + Sync + 'static>(
+    namespace: &'static str,
+    brain_root: &Path,
+    file: &str,
+    read: impl Fn(String, &Path) -> Option<T>,
+) -> Option<std::sync::Arc<Vec<T>>> {
+    let mut baseline = ReadSet::default();
+    baseline.record(brain_root);
+    crate::source::inventory(namespace, brain_root, &baseline, || {
+        let mut reads = baseline.clone();
+        let mut found = Vec::new();
+        for entry in fs::read_dir(brain_root)?.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = entry.path().join(file);
+            if id.starts_with('.') || !path.exists() {
+                continue;
+            }
+            reads.record(&path);
+            found.extend(read(id, &path));
+        }
+        // Registries and descriptor names are small beside the 16 MiB a namespace may retain.
+        let bytes = found.len() * 1024;
+        Ok((found, reads, bytes))
+    })
+    .ok()
+    .map(|(found, _)| found)
+}
+
 fn find_swarm_registry(app_data_dir: &Path, session_id: &str, parent_hint: Option<&str>) -> Option<SwarmRegistry> {
     let brain_root = app_data_dir.join("brain");
-    let check_brain = |id: &str| -> Option<SwarmRegistry> {
-        let reg = read_swarm_registry(&brain_root.join(id))?;
-        reg.name_by_id.contains_key(session_id).then_some(reg)
-    };
-    if let Some(reg) = check_brain(session_id) {
-        return Some(reg);
-    }
-    if let Some(parent) = parent_hint.filter(|p| !p.is_empty() && *p != session_id) {
-        if let Some(reg) = check_brain(parent) {
-            return Some(reg);
-        }
-    }
-    let entries = fs::read_dir(&brain_root).ok()?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() && !(ft.is_symlink() && entry.path().is_dir()) {
-            continue;
-        }
-        let Some(dir_id) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if dir_id.starts_with('.') || dir_id == session_id || parent_hint == Some(dir_id.as_str()) {
-            continue;
-        }
-        if let Some(reg) = check_brain(&dir_id) {
-            return Some(reg);
-        }
-    }
-    None
+    let registries = brains_with(
+        "antigravity-swarms",
+        &brain_root,
+        ".system_generated/swarm/members.json",
+        |id, _| read_swarm_registry(&brain_root.join(id)),
+    )?;
+    let of = |id: &str| registries.iter().find(|reg| reg.coordinator_id == id);
+    [Some(session_id), parent_hint]
+        .into_iter()
+        .flatten()
+        .filter_map(of)
+        .chain(registries.iter())
+        .find(|reg| reg.name_by_id.contains_key(session_id))
+        .cloned()
 }
 
 fn spawn_calls_in_session(
@@ -4089,31 +4105,24 @@ fn find_sidecar_parent(app_data_dir: &Path, child_id: &str) -> Option<String> {
             return Some(reg.coordinator_id);
         }
     }
-    let brain_root = app_data_dir.join("brain");
-    let entries = fs::read_dir(&brain_root).ok()?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() && !(ft.is_symlink() && entry.path().is_dir()) {
-            continue;
-        }
-        let Some(dir_id) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if dir_id.starts_with('.') || dir_id == child_id {
-            continue;
-        }
-        if brain_root
-            .join(&dir_id)
-            .join(".system_generated/subagents")
-            .join(format!("{child_id}.json"))
-            .is_file()
-        {
-            return Some(dir_id);
-        }
-    }
-    None
+    // Each conversation with the children its descriptors name.
+    let spawners = brains_with(
+        "antigravity-subagents",
+        &app_data_dir.join("brain"),
+        ".system_generated/subagents",
+        |id, directory| {
+            let children: Vec<String> = fs::read_dir(directory)
+                .ok()?
+                .flatten()
+                .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".json")?.to_owned()))
+                .collect();
+            Some((id, children))
+        },
+    )?;
+    let (spawner, _) = spawners
+        .iter()
+        .find(|(id, children)| id != child_id && children.iter().any(|child| child == child_id))?;
+    Some(spawner.clone())
 }
 
 fn enrich_child_lineage(s: &mut Session, app_data_dir: &Path, sender_parent: Option<&str>, want_extra: bool) {

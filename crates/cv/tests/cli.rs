@@ -352,7 +352,7 @@ fn search_fallback_messaging_and_index_path() {
     // The index is authoritative: a miss is a miss (with the index hint), not a fallback.
     let (out, _) = w.cv_ok(&["search", "xyzzyplugh"]);
     assert!(out.contains("no matches"), "{out}");
-    assert!(out.contains("(index"), "{out}");
+    assert!(out.contains("in the index"), "{out}");
 
     // Harness filter that matches nothing still exits 0 with the no-match message.
     let (out, _) = w.cv_ok(&["search", "zebrafish", "--harness", "codex"]);

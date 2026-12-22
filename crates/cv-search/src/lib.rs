@@ -21,6 +21,7 @@ use std::path::PathBuf;
 pub mod fts;
 pub use fts::{IndexedAnswer, PreparedIndex, QueryWork};
 mod ingest;
+pub mod refresh;
 mod session_collector;
 pub mod trigram;
 
@@ -374,9 +375,9 @@ impl Searcher {
                     note,
                     suffix,
                     work: searched_work,
-                } = fts::search_suffixed_allowed(dir, query, limit, filter, shared_allowed, live, || {
+                } = fts::search_suffixed_allowed(dir, query, limit, filter, shared_allowed.clone(), live, move || {
                     let mut refs = cv_core::try_sessions_for(harness)?;
-                    if let Some(ids) = allowed_ids {
+                    if let Some(ids) = shared_allowed {
                         refs.retain(|r| ids.contains(&r.id) || ids.contains(&r.session_selector()));
                     }
                     Ok(refs)
@@ -462,7 +463,7 @@ impl Searcher {
         let _sources = cv_core::source::read_scope();
         let disc_started = std::time::Instant::now();
         let refs = cv_core::sessions_for(harness);
-        let live = LiveRead::of(live_bytes)?;
+        let live = LiveRead::complete(live_bytes)?;
         let disc_micros = disc_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         trigram::search(
             dir,
@@ -692,9 +693,9 @@ fn chain_reference(harness: &str, id: &str, live: bool) -> Option<cv_core::Sessi
     cached.next().is_none().then_some(r)
 }
 
-fn chain_parent(id: &str, r: Option<&cv_core::SessionRef>, live: bool) -> Option<String> {
+fn chain_parent(id: &str, r: Option<&cv_core::SessionRef>, heads: bool) -> Option<String> {
     let parent = r
-        .filter(|r| live || cv_core::custody::is_pack_ref(r))
+        .filter(|r| heads || cv_core::custody::is_pack_ref(r))
         .and_then(cv_core::SessionRef::derived_from)
         .or_else(|| cv_core::lineage::state_derived_from(id))?;
     Some(match cv_core::SessionKey::split_selector(id) {
@@ -705,13 +706,17 @@ fn chain_parent(id: &str, r: Option<&cv_core::SessionRef>, live: bool) -> Option
 
 /// Collapse connected derived-session chains (`distill`, `splice`, `rewind`, `port`, `continues`)
 /// across `hits` down to each chain's fullest representative, keeping sub-agent hits distinct and
-/// respecting `live_allowed`. Offline searches use custody, catalog metadata and recorded lineage edges.
-pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec<cv_core::lineage::CollapsedCopy>) {
+/// looking as far as `read` does: a search that reads live finds each session as it is now; one that
+/// answers from the index knows it as the catalog does and reads only the head of its transcript;
+/// a frozen one uses custody, the catalog and recorded lineage edges.
+pub fn collapse_hit_chains(hits: Vec<Hit>, read: LiveRead) -> (Vec<Hit>, Vec<cv_core::lineage::CollapsedCopy>) {
     if hits.len() <= 1 {
         return (hits, Vec::new());
     }
+    let live_allowed = read.reads();
+    let heads = live_allowed || read == LiveRead::Quick;
     // An index-only HTTP request can arrive in a writable server process.
-    let _scope = (!live_allowed && !cv_core::env::frozen())
+    let _scope = (!heads && !cv_core::env::frozen())
         .then(|| cv_core::env::Env::current().as_ref().clone().with_frozen().enter());
     let refs: Vec<Option<cv_core::SessionRef>> = hits
         .iter()
@@ -733,11 +738,7 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec
             if h.agent_id.is_some() {
                 return None;
             }
-            chain_parent(
-                h.session_key.as_deref().unwrap_or(&h.id),
-                refs[idx].as_ref(),
-                live_allowed,
-            )
+            chain_parent(h.session_key.as_deref().unwrap_or(&h.id), refs[idx].as_ref(), heads)
         })
         .collect();
     if derived.iter().all(Option::is_none) {
@@ -746,7 +747,7 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec
     let counts: Vec<Option<usize>> = refs
         .iter()
         .map(|r| {
-            if live_allowed {
+            if heads {
                 r.as_ref().and_then(cv_core::lineage::effective_message_count)
             } else {
                 r.as_ref().and_then(|s| s.message_count)
@@ -756,7 +757,7 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec
     let sizes: Vec<Option<u64>> = refs
         .iter()
         .map(|r| {
-            if live_allowed {
+            if heads {
                 r.as_ref()
                     .and_then(|s| std::fs::metadata(&s.path).ok().map(|m| m.len()))
             } else {
@@ -784,7 +785,7 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec
         },
         |harness, pid| {
             let reference = chain_reference(harness, pid, live_allowed);
-            chain_parent(pid, reference.as_ref(), live_allowed)
+            chain_parent(pid, reference.as_ref(), heads)
         },
     );
     (kept.into_iter().map(|(_, h)| h).collect(), collapsed)
@@ -792,13 +793,13 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, live_allowed: bool) -> (Vec<Hit>, Vec
 
 /// Apply [`collapse_hit_chains`] (unless `all` is set) and truncate `found` to `limit`, adjusting
 /// `found.total` by the number of collapsed duplicate copies.
-pub fn collapse_found_hits(found: &mut Found, limit: usize, all: bool, live_allowed: bool) {
+pub fn collapse_found_hits(found: &mut Found, limit: usize, all: bool, read: LiveRead) {
     if all {
         found.hits.truncate(limit);
         return;
     }
     let hits = std::mem::take(&mut found.hits);
-    let (mut kept, collapsed) = collapse_hit_chains(hits, live_allowed);
+    let (mut kept, collapsed) = collapse_hit_chains(hits, read);
     found.total = found.total.saturating_sub(collapsed.len());
     kept.truncate(limit);
     found.hits = kept;
@@ -897,7 +898,7 @@ mod tests {
                 qualify(make_hit("root-orig", 12), 'a'),
                 twin,
             ],
-            false,
+            LiveRead::Frozen,
         );
         assert_eq!(kept.len(), 2, "the other profile keeps its root");
         assert_eq!(dropped.len(), 1);
@@ -907,7 +908,7 @@ mod tests {
         for hit in &mut indexed {
             hit.session = None;
         }
-        assert_eq!(collapse_hit_chains(indexed.into(), false).0.len(), 1);
+        assert_eq!(collapse_hit_chains(indexed.into(), LiveRead::Frozen).0.len(), 1);
         assert!(
             !dir.join("catalog.db").exists(),
             "index-only lineage triggered discovery"
@@ -919,7 +920,7 @@ mod tests {
             source: Source::Index,
             notes: Vec::new(),
         };
-        collapse_found_hits(&mut found, 10, false, false);
+        collapse_found_hits(&mut found, 10, false, LiveRead::Frozen);
         assert_eq!(found.total, 1);
         assert_eq!(found.hits.len(), 1);
         assert_eq!(found.hits[0].id, "root-orig");

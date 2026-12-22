@@ -41,7 +41,7 @@ or rewritten. Paths are relative to `crates/`.
 | `lanes_of` / `cv lanes` | O(the parent's rows + Σ s_k) | same | same | `lanes.rs` `lanes_of` |
 | `cv index`, unchanged | — | O(n + dependencies) stats | O(n) plan + one session read | `fts.rs` `PlanState`; `sweep.rs` |
 | `cv index` sweep queue | O(Z log Z) for Z groups | — | — | `sweep.rs` `Queue` |
-| `cv search` | O(postings) + `limit` snippets | same | + suffix read (all; `--live-bytes` bounds it) | `cv-search` `search_suffixed` |
+| `cv search` | O(postings) + `limit` snippets | same | + at most 0.8 s beside the index (`--live-bytes`: no limit) | `cv-search` `search_suffixed` |
 | `stats --tokens` | O(S) | O(n) cache loads + a bounded sweep | one source reparsed | `stats/usage_cache.rs` |
 | Sessions API page / head | O(start) / O(s) | O(page) from its continuation / a hit | O(start) / O(s) | `api/read.rs` |
 | Watch poll | O(n) stats per tick | O(n) | O(appended) from the anchor | `watch.rs`, `watch/read.rs` |
@@ -70,9 +70,9 @@ cost-only bound that never changes a result, listed here with its fallback.
 Flags, complete by default (the output states a bound the caller set):
 - `cv search --limit` 20 (also `limit`): bounds the hits shown, never the count; the footer says
   `N of M matches` and `--json` carries `total` (`X-Cv-Search-Total` over HTTP).
-- `--live-bytes` / `live_bytes` (search), else `$CV_LIVE_BYTES`, else config `[search] live_bytes`:
-  unset reads every stale session; set, the footer names the budget, its source and what it left
-  out (`fts/live.rs` `LiveRead`).
+- `cv search` reads beside the index for 0.8 s and 32 MiB (`fts/live.rs` `LiveRead::Quick`); past that
+  the index alone answers and the footer says how far it covers. `--live-bytes` / `live_bytes`, else
+  `$CV_LIVE_BYTES`, else config `[search] live_bytes`, reads without a time limit up to that budget.
 - `show` windows and `--max-bytes`.
 
 - `cv pack --excerpt-bytes` (default 1600; was `MSG_RESOLVE_BYTES`, `EXCERPT_SOFT/HARD_CHARS`)

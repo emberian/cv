@@ -1213,6 +1213,17 @@ impl Probe {
         self.snapshot_from(r, &primary)
     }
 
+    /// [`Self::snapshot`] with `r`'s rows before the pass, so that a publication guard can tell a
+    /// write to another session of its shared store from one to its own ([`unchanged`]). The rows
+    /// come first: opening a database may touch its sidecars.
+    pub fn snapshot_with_rows(&mut self, r: &SessionRef) -> Baseline {
+        let rows = self.rows(r);
+        Baseline {
+            rows,
+            ..self.snapshot(r)
+        }
+    }
+
     /// Capture the concrete adapter's append source while retaining its logical session key
     /// and all other auxiliary inputs. Path selection must not perform unrecorded source reads.
     pub fn snapshot_from(&mut self, r: &SessionRef, primary: &Path) -> Baseline {
@@ -1436,7 +1447,9 @@ pub fn ref_size(r: &SessionRef) -> Option<u64> {
     Probe::default().ref_size(r)
 }
 
-/// A captured source still matches at publication time. Errors never establish freshness.
+/// A captured source still matches at publication time, or, where the baseline captured the rows
+/// of a session in a shared store ([`Probe::snapshot_with_rows`]), those rows do. Errors never
+/// establish freshness.
 pub fn unchanged(r: &SessionRef, baseline: &Baseline) -> bool {
     unchanged_from(r, &primary_path(r), baseline)
 }
@@ -1450,6 +1463,7 @@ pub fn unchanged_from(r: &SessionRef, primary: &Path, baseline: &Baseline) -> bo
 /// stat'ed once, after every pass it publishes.
 pub(crate) fn unchanged_with(r: &SessionRef, primary: &Path, baseline: &Baseline, probe: &mut Probe) -> bool {
     admitted_with(r, primary, baseline, None, probe).is_some()
+        || baseline.rows.is_some() && baseline.rows_fresh(r, &probe.snapshot_from(r, primary), probe)
 }
 
 /// [`unchanged_from`] for a pass over an append-only primary's prefix: the primary may also have
@@ -1627,7 +1641,9 @@ pub(crate) fn digest(bytes: &[u8]) -> u64 {
 
 /// The record of a finished pass over `r`, or `None` when it certifies nothing: only a complete
 /// pass (its read set recorded) over a source still unchanged has one, or one whose read set names
-/// its primary append-only ([`Baseline::with_reads_appended`]) and whose primary only grew.
+/// its primary append-only ([`Baseline::with_reads_appended`]) and whose primary only grew. A
+/// session of a shared store that is written all the time never finds the store unchanged: it is
+/// certified when its own rows are those `baseline` captured ([`Probe::snapshot_with_rows`]).
 /// `probe` is created after the pass. A consumer commits the record with the output it certifies.
 pub fn certify<T: Payload>(r: &SessionRef, baseline: &Baseline, payload: &T, probe: &mut Probe) -> Option<Vec<u8>> {
     let complete = baseline

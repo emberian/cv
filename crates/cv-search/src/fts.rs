@@ -19,6 +19,8 @@
 //!   system prompts, hook output, notices, compaction summaries), in body docs of its own so
 //!   each field stays one contiguous run; matched only when a query asks ([`crate::Scope`])
 //! - `first_msg`  i64 INDEXED | STORED — body docs: the index of the first message they hold
+//! - `marks`      TEXT STORED (only) — body docs: at which token each message begins ([`Marks`]), so
+//!   a match's position names the message it is in
 //! - `path`       STRING | STORED  — source file, so a hit can be snippeted by re-reading just
 //!   that one session live (no full stored body — keeps the index lean)
 //! - `preview`    STORED (only)    — meta doc: ~240-char whitespace-collapsed head of the body
@@ -60,6 +62,7 @@ use crate::ingest::text::{self as index_text, Preview};
 #[cfg(test)]
 use crate::ingest::AdmittedDocument;
 use crate::ingest::{Admission, Writer};
+use crate::refresh::Coverage;
 use crate::Hit;
 use anyhow::{Context, Result};
 use cv_core::scan::{ceil_char, floor_char};
@@ -68,7 +71,9 @@ use std::path::{Path, PathBuf};
 use tantivy::collector::TopDocs;
 use tantivy::directory::{MmapDirectory, INDEX_WRITER_LOCK};
 use tantivy::query::QueryParser;
-use tantivy::schema::{Field, Schema, Value, INDEXED, STORED, STRING, TEXT};
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, INDEXED, STORED, STRING,
+};
 use tantivy::{Directory, Index, TantivyDocument, Term};
 
 #[derive(Clone)]
@@ -86,6 +91,7 @@ struct Fields {
     /// so a query can match a turn by what it did while snippets stay the verbatim text.
     facets: Field,
     context: Field,
+    marks: Field,
     path: Field,
     preview: Field,
     created_at: Field,
@@ -105,18 +111,39 @@ struct Fields {
     workflow: Field,
 }
 
+/// The tokenizer of every searched text field: tantivy's default (alphanumeric runs, lowercased),
+/// which drops tokens of 40 bytes and more, except that a token of up to 128 bytes is kept. A full
+/// git SHA is 40 hex digits and a SHA-512 digest 128; longer runs are encoded data.
+const TOKENIZER: &str = "cv";
+const LONGEST_TOKEN: usize = 128;
+
+fn with_tokenizer(index: Index) -> Index {
+    use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
+    let analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(LONGEST_TOKEN + 1))
+        .filter(LowerCaser)
+        .build();
+    index.tokenizers().register(TOKENIZER, analyzer);
+    index
+}
+
 fn build_schema() -> Schema {
+    let text = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(TOKENIZER)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    );
     let mut b = Schema::builder();
     b.add_text_field("session_key", STRING | STORED);
     b.add_text_field("kind", STRING | STORED);
     b.add_text_field("id", STRING | STORED);
     b.add_i64_field("first_msg", INDEXED | STORED);
     b.add_text_field("harness", STRING | STORED);
-    b.add_text_field("cwd", TEXT | STORED);
-    b.add_text_field("title", TEXT | STORED);
-    b.add_text_field("body", TEXT);
-    b.add_text_field("facets", TEXT); // indexed, never stored: see `Fields::facets`
-    b.add_text_field("context", TEXT); // what surrounds the exchange: searched only when asked
+    b.add_text_field("cwd", text.clone() | STORED);
+    b.add_text_field("title", text.clone() | STORED);
+    b.add_text_field("body", text.clone());
+    b.add_text_field("facets", text.clone()); // indexed, never stored: see `Fields::facets`
+    b.add_text_field("context", text); // what surrounds the exchange: searched only when asked
     b.add_text_field("path", STRING | STORED);
     b.add_text_field("preview", STORED); // stored-only: never searched, just the snippet fallback
     b.add_i64_field("created_at", INDEXED | STORED);
@@ -127,6 +154,7 @@ fn build_schema() -> Schema {
     b.add_text_field("parent_id", STRING | STORED); // fielded: `parent_id:<id>` scopes to a forest
     b.add_text_field("agent_id", STRING | STORED); // stored attribution
     b.add_text_field("workflow", STRING | STORED); // stored attribution
+    b.add_text_field("marks", STORED);
     b.add_text_field("record", STORED); // meta doc: the certificate of what it was read from
     b.build()
 }
@@ -144,6 +172,7 @@ fn fields_of(schema: &Schema) -> Result<Fields> {
         body: get("body")?,
         facets: get("facets")?,
         context: get("context")?,
+        marks: get("marks")?,
         path: get("path")?,
         preview: get("preview")?,
         created_at: get("created_at")?,
@@ -220,6 +249,9 @@ fn clear_unusable(dir: &Path) -> Result<()> {
 }
 
 const COMMIT_EVERY: usize = 256;
+
+/// How many sessions a sweep reads between two reports of its progress ([`Coverage`]).
+const BATCH: usize = 512;
 
 /// A segment at most this many bytes on disk sits in the bottom merge tier; each tier above holds
 /// segments [`TIER_FANOUT`] times larger than the one below.
@@ -391,6 +423,24 @@ pub fn index_all(
     subagents: bool,
     strict: bool,
 ) -> Result<(Indexed, Vec<cv_core::SessionRef>)> {
+    index_pass(dir, rebuild, subagents, strict, false)
+}
+
+/// [`index_all`] as a refresh nobody asked for ([`crate::refresh`]): it stops rather than fill the
+/// disk, and removes only what is gone from disk. It inherits the environment of whatever search
+/// or hook started it, which may name other harness homes than the index was built from; a session
+/// that is only outside this environment's roots is not a removed one.
+pub(crate) fn refresh(dir: &Path, subagents: bool) -> Result<Indexed> {
+    index_pass(dir, false, subagents, false, true).map(|(indexed, _)| indexed)
+}
+
+fn index_pass(
+    dir: &Path,
+    rebuild: bool,
+    subagents: bool,
+    strict: bool,
+    background: bool,
+) -> Result<(Indexed, Vec<cv_core::SessionRef>)> {
     let default_index = dir == crate::default_tantivy_dir();
     let _hub_guard = default_index.then(|| lock_hub_index(dir)).transpose()?;
     if default_index {
@@ -401,7 +451,10 @@ pub fn index_all(
         if rebuild {
             clear_unusable(dir)?;
         }
-        let (swept, refs) = sweep_all(dir, rebuild, subagents)?;
+        Coverage::begin(dir);
+        let swept = sweep_all(dir, rebuild, subagents, background);
+        Coverage::end(dir, &swept);
+        let (swept, refs) = swept?;
         let indexed = report(swept, rebuild, strict)?;
         if default_index && indexed.errors == 0 {
             index_changed_heads_locked(&cv_core::state::hub::HubStore::default_hub()?, dir)?;
@@ -506,7 +559,15 @@ fn index_changed_heads_locked(hub: &cv_core::state::hub::HubStore, dir: &Path) -
 }
 
 /// Discovery beside [`sweep_decoded`], then the full sweep over what discovery found.
-fn sweep_all(dir: &Path, rebuild: bool, subagents: bool) -> Result<(Swept, Vec<cv_core::SessionRef>)> {
+fn sweep_all(
+    dir: &Path,
+    rebuild: bool,
+    subagents: bool,
+    background: bool,
+) -> Result<(Swept, Vec<cv_core::SessionRef>)> {
+    if background {
+        crate::refresh::check_room(dir, 0)?;
+    }
     let sources = cv_core::source::read_scope();
     let (handoff, decoded) = cv_core::codex_handoff::channel(DECODED_WINDOW, decoded_slots());
     let (early, inventory) = std::thread::scope(|scope| {
@@ -526,7 +587,7 @@ fn sweep_all(dir: &Path, rebuild: bool, subagents: bool) -> Result<(Swept, Vec<c
     // Already completed early copies still undergo the full freshness/authority check.
     let empty = HashSet::new();
     let rebuilt = early.as_ref().map_or(&empty, |ran| &ran.completed);
-    let mut swept = sweep_refs_after(dir, &refs, rebuild, subagents, rebuilt, errors == 0)?;
+    let mut swept = sweep_refs_after(dir, &refs, rebuild, subagents, rebuilt, errors == 0, background)?;
     if errors != 0 {
         swept.errors += errors;
         swept.first_error.get_or_insert_with(|| {
@@ -563,13 +624,21 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     let ran = run_fed(&mut writer, &f, available_workers(), move |feed| {
         let top = cv_core::events::Provenance::default();
         let mut ids = HashSet::new();
+        // A session known under another path may be the same file spelled another way, which the
+        // full plan finds out.
+        let known: HashSet<String> = state.metadata.values().map(|m| m.session.id.clone()).collect();
         let mut next = Some(first);
         while let Some(handed) = next {
             // Plan what discovery handed over meanwhile as one batch.
             let mut jobs = Vec::new();
             let mut item = Some(handed);
             while let Some((r, bytes)) = item {
-                if ids.insert(r.session_selector()) {
+                let spelled_otherwise = known.contains(&r.id)
+                    && state
+                        .metadata
+                        .get(&r.session_selector())
+                        .is_none_or(|m| m.session.path != r.path);
+                if !spelled_otherwise && ids.insert(r.session_selector()) {
                     if let (_, Some(mut job)) = state.job(&r, &top, rebuild) {
                         job.decoded = Some(bytes);
                         jobs.push(job);
@@ -925,7 +994,7 @@ pub(crate) fn sweep(dir: &Path, refs: Vec<cv_core::SessionRef>, rebuild: bool, s
 }
 
 fn sweep_refs(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool, subagents: bool) -> Result<Swept> {
-    sweep_refs_after(dir, refs, rebuild, subagents, &HashSet::new(), true)
+    sweep_refs_after(dir, refs, rebuild, subagents, &HashSet::new(), true, false)
 }
 
 fn sweep_refs_after(
@@ -935,6 +1004,7 @@ fn sweep_refs_after(
     subagents: bool,
     rebuilt: &HashSet<String>,
     prune_missing: bool,
+    background: bool,
 ) -> Result<Swept> {
     let (index, f) = open_or_create(dir)?;
     let total = refs.len();
@@ -948,6 +1018,7 @@ fn sweep_refs_after(
         subagents,
         rebuilt,
         prune_missing,
+        background,
     };
     // Readers can decide an unchanged sweep without starting Tantivy worker threads. If a
     // different writer publishes while we plan, retry against one stable committed snapshot.
@@ -966,6 +1037,7 @@ fn sweep_refs_after(
         }
         if !rebuild && plan.jobs.is_empty() && plan.missing.is_empty() && !compact {
             cv_core::catalog::finish_pass();
+            Coverage::progress(dir, total, 0);
             return Ok(Swept {
                 total,
                 copies,
@@ -984,12 +1056,27 @@ fn sweep_refs_after(
     let plan = planner.under_writer(plan, &planned_meta, &writer)?;
     let SweepPlan {
         unchanged,
-        jobs,
+        mut jobs,
         missing,
         absent,
         mut unreadable,
     } = plan;
-    let ran = run_jobs(&mut writer, &f, jobs)?;
+    // Newest first, in batches that each leave a whole index: what a cut pass has read is what a
+    // search most likely means, and the next pass goes on from there.
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.r.updated_at.and_then(|t| t.timestamp_nanos_opt()).unwrap_or(j.mtime)));
+    let mut ran = Ran::default();
+    while !jobs.is_empty() {
+        Coverage::progress(dir, total, jobs.len());
+        if background {
+            crate::refresh::check_room(dir, jobs.iter().map(source_bytes).sum())?;
+        }
+        let rest = jobs.split_off(jobs.len().min(BATCH));
+        ran.absorb(run_jobs(&mut writer, &f, std::mem::replace(&mut jobs, rest))?);
+        if !jobs.is_empty() {
+            compact(dir, &index, &mut writer)?;
+        }
+    }
+    Coverage::progress(dir, total, 0);
 
     // Reap only identities absent from completed discovery. A failed read is still present,
     // so rebuilding retains its last good body too. Plain refresh preserves folded agents.
@@ -1044,6 +1131,8 @@ struct SweepPlanner<'a> {
     subagents: bool,
     rebuilt: &'a HashSet<String>,
     prune_missing: bool,
+    /// [`refresh`]: a session whose source is there is not missing.
+    background: bool,
 }
 
 impl SweepPlanner<'_> {
@@ -1065,6 +1154,7 @@ impl SweepPlanner<'_> {
             subagents,
             rebuilt,
             prune_missing,
+            background,
             ..
         } = *self;
         let mut state = PlanState::load(index, f)?;
@@ -1110,7 +1200,13 @@ impl SweepPlanner<'_> {
             .map(|r| (r, &top_prov))
             .chain(folded_candidates.iter().map(|(r, prov)| (r, prov)))
             .collect();
-        for (r, prov) in preferred_index_candidates(candidates) {
+        // Discovery spells a path from the environment; the index keeps the one it read.
+        let aliases = Default::default();
+        let candidates: Vec<_> = preferred_index_candidates(candidates)
+            .into_iter()
+            .map(|(r, prov)| (live::as_indexed(r, &state.metadata, &aliases), prov))
+            .collect();
+        for (r, prov) in &candidates {
             seen.insert(r.session_selector());
             let (fts_fresh, job) = state.job(r, prov, rebuild && !rebuilt.contains(&r.session_selector()));
             unchanged += usize::from(fts_fresh);
@@ -1125,10 +1221,15 @@ impl SweepPlanner<'_> {
         // volume) does not authorize reaping it: only a store that is there can say so.
         let mut presence = cv_core::source::Presence::default();
         let mut absent: Vec<AbsentStore> = Vec::new();
+        // A store of many sessions that was listed says itself which of them are gone.
+        let listed: HashSet<&Path> = refs.iter().map(|r| r.path.as_path()).collect();
         missing.retain(|id| {
             let Some(indexed) = state.metadata.get(id).map(|m| &m.session) else {
                 return true;
             };
+            if background && !listed.contains(indexed.path.as_path()) && indexed.path.exists() {
+                return false;
+            }
             let recorded_dev = state
                 .dependencies
                 .get(indexed)
@@ -1222,7 +1323,7 @@ impl PlanState {
             probe,
             ..
         } = self;
-        let source = probe.snapshot(r);
+        let source = probe.snapshot_with_rows(r);
         let Freshness {
             mtime,
             size,
@@ -1800,6 +1901,45 @@ fn missing_ids(
 const KIND_META: &str = "meta";
 const KIND_BODY: &str = "body";
 
+/// Where each message of one body doc begins, in the tokens its text is indexed as: the messages'
+/// `(first token, index)` in order. The text itself is not stored, but the index keeps the position
+/// of every token, and a match's position between two of these names its message.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Marks {
+    at: Vec<(u32, u32)>,
+    /// Tokens so far, and whether the text ends inside one.
+    tokens: u32,
+    inside: bool,
+}
+
+impl Marks {
+    /// `text` of message `msg` was appended. Tokens are alphanumeric runs, as `SimpleTokenizer`
+    /// splits them; one dropped for its length keeps its position.
+    fn push(&mut self, msg: usize, text: &str) {
+        let msg = u32::try_from(msg).unwrap_or(u32::MAX);
+        if self.at.last().is_none_or(|&(_, last)| last != msg) {
+            self.at.push((self.tokens, msg));
+        }
+        for c in text.chars() {
+            let inside = c.is_alphanumeric();
+            self.tokens += u32::from(inside && !self.inside);
+            self.inside = inside;
+        }
+    }
+
+    /// Stored as the steps from each to the next.
+    fn encode(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let (mut token, mut msg) = (0, 0);
+        for &(t, m) in &self.at {
+            let _ = write!(out, "{},{};", t - token, m - msg);
+            (token, msg) = (t, m);
+        }
+        out
+    }
+}
+
 /// Streams one session's messages into bounded-size body docs (all sharing the session id), so a
 /// large session never materializes its whole body in the index, then writes the session's meta
 /// doc.
@@ -1839,6 +1979,9 @@ struct ChunkSink<'w> {
     /// [`facets_of`] the exchange messages in `buf` (or, swapped, `other`): written with it.
     facets: String,
     other_facets: String,
+    /// Where the messages in `buf` (or, swapped, `other`) begin.
+    marks: Marks,
+    other_marks: Marks,
     /// The session's own git facets ([`git_facets_of`]): its branch and short commit, on the meta doc.
     git_facets: String,
     /// Ids of `git commit` calls whose results have not arrived ([`ChunkSink::git_facets_in`]).
@@ -1901,6 +2044,10 @@ struct Open {
     facets: String,
     #[serde(default)]
     other_facets: String,
+    #[serde(default)]
+    marks: Marks,
+    #[serde(default)]
+    other_marks: Marks,
 }
 
 /// The first message whose docs a pass resumed at `cp` replaces: the checkpoint's own, or the
@@ -1954,6 +2101,8 @@ impl<'w> ChunkSink<'w> {
             other_first: 0,
             facets: String::new(),
             other_facets: String::new(),
+            marks: Marks::default(),
+            other_marks: Marks::default(),
             git_facets: String::new(),
             commit_calls: Vec::new(),
             copied_before: None,
@@ -2004,6 +2153,8 @@ impl<'w> ChunkSink<'w> {
             sink.other_first = open.other_first;
             sink.facets = open.facets;
             sink.other_facets = open.other_facets;
+            sink.marks = open.marks;
+            sink.other_marks = open.other_marks;
         }
         Some(sink)
     }
@@ -2076,6 +2227,7 @@ impl<'w> ChunkSink<'w> {
             doc.add_text(self.f.facets, &self.facets);
         }
         doc.add_i64(self.f.first_msg, self.buf_first as i64);
+        doc.add_text(self.f.marks, std::mem::take(&mut self.marks).encode());
         self.emit(doc);
         self.buf.clear();
         self.facets.clear();
@@ -2087,6 +2239,7 @@ impl<'w> ChunkSink<'w> {
             std::mem::swap(&mut self.buf, &mut self.other);
             std::mem::swap(&mut self.buf_first, &mut self.other_first);
             std::mem::swap(&mut self.facets, &mut self.other_facets);
+            std::mem::swap(&mut self.marks, &mut self.other_marks);
             self.in_context = context;
         }
     }
@@ -2154,6 +2307,7 @@ impl<'w> ChunkSink<'w> {
                 self.buf.reserve_exact(take);
             }
             self.buf.push_str(&s[..take]);
+            self.marks.push(self.msgs, &s[..take]);
             s = &s[take..];
             if self.buf.len() == cap || !s.is_empty() {
                 self.flush_chunk();
@@ -2624,6 +2778,8 @@ impl cv_core::MessageSink for ChunkSink<'_> {
             other_first: self.other_first,
             facets: self.facets.clone(),
             other_facets: self.other_facets.clone(),
+            marks: self.marks.clone(),
+            other_marks: self.other_marks.clone(),
         });
         if open.is_none() {
             self.flush_both();
@@ -2955,7 +3111,7 @@ pub fn newest_indexed_mtime(dir: &Path) -> Option<i64> {
 }
 
 /// `7s` / `14m` / `9h` / `3d` — the compact age the staleness note carries.
-fn fmt_age_ns(ns: i64) -> String {
+pub(crate) fn fmt_age_ns(ns: i64) -> String {
     let secs = (ns / 1_000_000_000).max(0);
     match secs {
         0..=59 => format!("{secs}s"),
@@ -3550,40 +3706,74 @@ fn enrich_snippets_from(
     scope: crate::Scope,
     hits: &mut [Hit],
 ) -> Result<Option<String>> {
-    Ok(enrich_snippets_counted(path_of, query, scope, hits)?.0)
+    Ok(enrich_snippets_counted(path_of, query, scope, hits, None)?.0)
 }
 
+/// How long a search that answers from the index waits for its hits' excerpts. Reading a hit's
+/// transcript as far as the match takes milliseconds or, in a transcript of gigabytes, a minute.
+const SNIPPET_TIME: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// The hits' transcripts are read side by side; after `time`, when given, those not yet done keep
+/// their stored preview (and the reads end with the process, or on their own in a server).
 fn enrich_snippets_counted(
     path_of: impl Fn(&str) -> Result<String>,
     query: &str,
     scope: crate::Scope,
     hits: &mut [Hit],
+    time: Option<std::time::Duration>,
 ) -> Result<(Option<String>, SnippetWork)> {
+    use std::sync::{atomic, mpsc, Arc};
+    let until = time.map(|time| std::time::Instant::now() + time);
+    let mut wanted = Vec::with_capacity(hits.len());
+    for hit in &*hits {
+        let id = hit.session_key.as_ref().unwrap_or(&hit.id);
+        wanted.push((path_of(id)?, id.clone(), hit.harness.clone()));
+    }
+    let (wanted, next) = (Arc::new(wanted), Arc::new(atomic::AtomicUsize::new(0)));
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..available_workers().min(hits.len()) {
+        let (wanted, next, tx, query) = (wanted.clone(), next.clone(), tx.clone(), query.to_owned());
+        std::thread::spawn(cv_core::env::carry(move || {
+            while let Some((i, (path, id, harness))) = Some(next.fetch_add(1, atomic::Ordering::Relaxed))
+                .and_then(|i| Some((i, wanted.get(i)?)))
+                .filter(|_| until.is_none_or(|until| std::time::Instant::now() < until))
+            {
+                if tx
+                    .send((i, live_snippet_counted(path, id, harness, &query, scope)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(tx);
     let (mut unreadable, mut first) = (0usize, None);
-    let mut work = SnippetWork::default();
-    for hit in hits {
-        let path = path_of(hit.session_key.as_deref().unwrap_or(&hit.id))?;
-        let path = path.as_str();
+    let mut work = SnippetWork {
+        stored_previews_used: hits.len(),
+        ..Default::default()
+    };
+    while let Ok((i, read)) = match until {
+        Some(until) => rx
+            .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+            .ok(),
+        None => rx.recv().ok(),
+    }
+    .ok_or(())
+    {
+        let (hit, path) = (&mut hits[i], Path::new(&wanted[i].0));
         // The stored preview stands in when the live read cannot: marked when the source is
         // gone, returned as the search's note when it is there but cannot be read.
-        match live_snippet_counted(
-            path,
-            hit.session_key.as_deref().unwrap_or(&hit.id),
-            &hit.harness,
-            query,
-            scope,
-        ) {
+        match read {
             Ok((snippet, bytes)) => {
                 work.sessions_read += 1;
                 work.bytes_read = work.bytes_read.saturating_add(bytes);
                 if !snippet.is_empty() {
                     hit.snippet = snippet;
-                } else {
-                    work.stored_previews_used += 1;
+                    work.stored_previews_used -= 1;
                 }
             }
-            Err(_) if !Path::new(path).exists() => {
-                work.stored_previews_used += 1;
+            Err(_) if !path.exists() => {
                 hit.snippet = if hit.snippet.is_empty() {
                     "(source file moved)".to_string()
                 } else {
@@ -3591,7 +3781,6 @@ fn enrich_snippets_counted(
                 };
             }
             Err(error) => {
-                work.stored_previews_used += 1;
                 unreadable += 1;
                 first.get_or_insert_with(|| format!("{} ({}): {error:#}", hit.id, hit.harness));
             }
@@ -3701,7 +3890,8 @@ pub(crate) fn search_suffixed(
     live: LiveRead,
     refs: &[cv_core::SessionRef],
 ) -> Result<Searched> {
-    search_suffixed_allowed(dir, query, limit, filter, None, live, || Ok(refs))
+    let refs = refs.to_vec();
+    search_suffixed_allowed(dir, query, limit, filter, None, live, move || Ok(refs))
 }
 
 pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
@@ -3711,7 +3901,7 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
     filter: crate::SearchFilter<'_>,
     allowed_ids: Option<std::sync::Arc<HashSet<String>>>,
     live: LiveRead,
-    discover: impl FnOnce() -> Result<R>,
+    discover: impl FnOnce() -> Result<R> + Send + 'static,
 ) -> Result<Searched> {
     let setup_started = std::time::Instant::now();
     let live_mode = live;
@@ -3723,13 +3913,27 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
         None
     };
     // Validate/open first: an unusable index must not trigger expensive discovery.
-    let refs = discover()?;
-    let discovery_sessions = refs.as_ref().len();
-    let (live, suffix) = live::read(
-        indexed.as_ref().map(|(_, f, searcher)| live::Indexed { searcher, f }),
-        refs.as_ref(),
-        live_mode,
-    )?;
+    let beside = if live_mode == LiveRead::Quick {
+        let coverage = Coverage::read(dir);
+        let own = indexed.as_ref().map(|(_, f, searcher)| (searcher.clone(), f.clone()));
+        live::quick(own, coverage.as_ref(), discover)?.unwrap_or_else(|| {
+            let suffix = Suffix {
+                no_index: indexed.is_none(),
+                coverage,
+                ..Default::default()
+            };
+            (None, suffix, 0)
+        })
+    } else {
+        let refs = discover()?;
+        let (live, suffix) = live::read(
+            indexed.as_ref().map(|(_, f, searcher)| live::Indexed { searcher, f }),
+            refs.as_ref(),
+            live_mode,
+        )?;
+        (live, suffix, refs.as_ref().len())
+    };
+    let (live, suffix, discovery_sessions) = beside;
     let setup_micros = setup_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
     let eval_started = std::time::Instant::now();
@@ -3874,6 +4078,7 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
             query,
             filter.scope,
             &mut hits,
+            (live_mode == LiveRead::Quick).then_some(SNIPPET_TIME),
         )?
     };
     let meta_queries = indexed_decisions
@@ -5128,7 +5333,7 @@ mod tests {
         write_claude(&w.proj, "zqclaude", "zqclaude body");
 
         let check = |dir: &Path, rebuild: bool, early: usize| {
-            let (swept, refs) = sweep_all(dir, rebuild, false).unwrap();
+            let (swept, refs) = sweep_all(dir, rebuild, false, false).unwrap();
             assert_eq!((swept.errors, swept.observed.early, swept.copies), (0, early, 1));
             let reference = tmpdir();
             sweep(&reference, refs, false, false).unwrap();
@@ -5144,7 +5349,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(Path::new(&source), preferred);
-            let again = sweep_all(dir, false, false).unwrap().0;
+            let again = sweep_all(dir, false, false, false).unwrap().0;
             assert_eq!(
                 (again.changed, again.observed.work.callbacks),
                 (0, 0),
@@ -5252,7 +5457,7 @@ mod tests {
             .collect();
         sweep(&dir, refs.clone(), false, false).unwrap();
         write_claude(&home.home, "healthy", "zqreplacement");
-        let result = sweep_refs_after(&dir, &refs[1..], true, false, &HashSet::new(), false).unwrap();
+        let result = sweep_refs_after(&dir, &refs[1..], true, false, &HashSet::new(), false, false).unwrap();
         assert_eq!((result.changed, result.removed, result.errors), (1, 0, 0));
         assert_eq!(text_search_indexed(&dir, "zqunseen", 10).unwrap().len(), 1);
         assert_eq!(text_search_indexed(&dir, "zqreplacement", 10).unwrap().len(), 1);
@@ -5763,6 +5968,127 @@ mod tests {
         }
     }
 
+    /// Antigravity keeps every conversation's title and state in one database that it writes all the
+    /// time, so a pass always finds it changed. A session is certified by its own rows there: a
+    /// write to another conversation under the pass costs nothing, one to its own a reread.
+    #[test]
+    fn a_shared_store_written_under_the_pass_leaves_only_its_own_session_stale() {
+        let home = IsolatedHome::new();
+        let (dir, real) = (tmpdir(), tmpdir());
+        home._scope.set("HOME", &*real);
+        let app = real.join(".gemini/antigravity-cli");
+        let ids = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        ];
+        let refs: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let log = app
+                    .join("brain")
+                    .join(id)
+                    .join(".system_generated/logs/transcript_full.jsonl");
+                std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+                let step = serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                    "status": "DONE", "created_at": "2026-11-11T12:00:00Z", "content": "zqbusy question"});
+                std::fs::write(&log, format!("{step}\n")).unwrap();
+                cv_core::SessionRef::new(*id, cv_core::Harness::Antigravity, log)
+            })
+            .collect();
+        let store = app.join("conversation_summaries.db");
+        let writer = rusqlite::Connection::open(&store).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT);",
+            )
+            .unwrap();
+        let title = |id: &str, title: &str| {
+            rusqlite::Connection::open(&store)
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO conversation_summaries VALUES (?1, ?2, '')",
+                    [id, title],
+                )
+                .unwrap();
+        };
+        title(ids[0], "one");
+        title(ids[1], "two");
+        // Between the plan's look at the store and the reads, another conversation's row changes,
+        // then the first one's own.
+        for (written, reread) in [("elsewhere", 0), (ids[0], 1)] {
+            let (index, f) = open_or_create(&dir).unwrap();
+            let plan = SweepPlanner {
+                index: &index,
+                f: &f,
+                dir: &dir,
+                refs: &refs,
+                rebuild: true,
+                subagents: false,
+                rebuilt: &HashSet::new(),
+                prune_missing: true,
+                background: false,
+            }
+            .plan()
+            .unwrap();
+            title(written, "renamed");
+            let mut writer = open_writer(&index, 60_000_000).unwrap();
+            assert_eq!(run_jobs(&mut writer, &f, plan.jobs).unwrap().changed, 2);
+            drop(writer);
+            assert_eq!(
+                sweep(&dir, refs.clone(), false, false).unwrap().changed,
+                reread,
+                "a write to {written}"
+            );
+            let counts = cv_core::catalog::AffordanceTable::load();
+            assert!(refs
+                .iter()
+                .all(|r| !counts.stale(r) && !cv_core::events::needs_ingest(r)));
+        }
+    }
+
+    /// A refresh started by some caller inherits its environment: what lies outside those harness
+    /// homes is kept, what is gone from disk is not.
+    #[test]
+    fn a_background_pass_removes_only_what_is_gone_from_disk() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let refs: Vec<_> = ["kept", "elsewhere", "gone"]
+            .map(|id| sref(id, id, write_claude(&sdir, id, "zqreap")))
+            .into();
+        sweep(&dir, refs.clone(), false, false).unwrap();
+        std::fs::remove_file(&refs[2].path).unwrap();
+        let pass = |background| {
+            sweep_refs_after(&dir, &refs[..1], false, false, &HashSet::new(), true, background)
+                .unwrap()
+                .removed
+        };
+        assert_eq!(pass(true), 1);
+        assert_eq!(
+            pass(false),
+            1,
+            "asked for, the pass indexes this environment's sessions"
+        );
+        let coverage = Coverage::read(&dir).unwrap();
+        assert_eq!((coverage.sessions, coverage.unread), (1, Some(0)));
+    }
+
+    /// A git SHA and a longer digest are words like any other; encoded data is not kept.
+    #[test]
+    fn a_long_token_is_found_whole() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let (sha, digest, blob) = ("a1".repeat(20), "b2".repeat(64), "c3".repeat(65));
+        let r = sref(
+            "long",
+            "long",
+            write_claude(&sdir, "long", &format!("commit {sha} blake {digest} data {blob}")),
+        );
+        sweep(&dir, vec![r], false, false).unwrap();
+        let found = |q: &str| text_search(&dir, q, 5).unwrap().len();
+        assert_eq!((found(&sha), found(&digest.to_uppercase()), found(&blob)), (1, 1, 0));
+    }
+
     #[test]
     fn unusable_search_index_refuses_before_discovery() {
         let _home = IsolatedHome::new();
@@ -5809,6 +6135,7 @@ mod tests {
             write_claude(&sources, "changing", "oldneedle"),
         )];
         index_refs(&index, &refs, false).unwrap();
+        let (at, from, found) = (index.to_path_buf(), sources.to_path_buf(), refs.clone());
         let answer = search_suffixed_allowed(
             &index,
             "oldneedle",
@@ -5816,10 +6143,10 @@ mod tests {
             crate::SearchFilter::default(),
             None,
             LiveRead::Frozen,
-            || {
-                write_claude(&sources, "changing", "newneedle with a longer replacement");
-                index_refs(&index, &refs, false).unwrap();
-                Ok(&refs)
+            move || {
+                write_claude(&from, "changing", "newneedle with a longer replacement");
+                index_refs(&at, &found, false).unwrap();
+                Ok(found)
             },
         )
         .unwrap();
@@ -5854,17 +6181,26 @@ mod tests {
             .unwrap();
             assert_eq!(unchanged.suffix.stale, 0);
             let modified = std::fs::metadata(&refs[0].path).unwrap().modified().unwrap();
-            let answer = search_suffixed_allowed(&index, query, 1, crate::SearchFilter::default(), None, live, || {
-                write_claude(&sources, "changing", "newneedle");
-                std::fs::File::options()
-                    .write(true)
-                    .open(&refs[0].path)
-                    .unwrap()
-                    .set_times(std::fs::FileTimes::new().set_modified(modified))
-                    .unwrap();
-                index_refs(&index, &refs, false).unwrap();
-                Ok(&refs)
-            })
+            let (at, from, found) = (index.to_path_buf(), sources.to_path_buf(), refs.clone());
+            let answer = search_suffixed_allowed(
+                &index,
+                query,
+                1,
+                crate::SearchFilter::default(),
+                None,
+                live,
+                move || {
+                    write_claude(&from, "changing", "newneedle");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&found[0].path)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                    index_refs(&at, &found, false).unwrap();
+                    Ok(found)
+                },
+            )
             .unwrap();
             assert_eq!(answer.total, 1, "the selected frozen/live revision must match");
             assert_eq!(
@@ -7264,6 +7600,7 @@ mod tests {
             subagents: false,
             rebuilt: &HashSet::new(),
             prune_missing: true,
+            background: false,
         }
         .plan()
         .unwrap();
@@ -9665,7 +10002,7 @@ mod tests {
         let mut old = serde_json::to_value(build_schema()).unwrap();
         old.as_array_mut().unwrap().retain(|field| field["name"] != "record");
         let old: Schema = serde_json::from_value(old).unwrap();
-        let index = Index::create_in_dir(&*dir, old.clone()).unwrap();
+        let index = with_tokenizer(Index::create_in_dir(&*dir, old.clone()).unwrap());
         let mut writer = index.writer(15_000_000).unwrap();
         let mut doc = TantivyDocument::default();
         doc.add_text(old.get_field("title").unwrap(), "obsolete");
@@ -10397,6 +10734,7 @@ mod tests {
             subagents: false,
             rebuilt: &HashSet::new(),
             prune_missing: true,
+            background: false,
         };
         let metadata = std::fs::read(dir.join("meta.json")).unwrap();
         let plan = planner.plan().unwrap();
@@ -11040,7 +11378,8 @@ mod tests {
         home._scope.set("XDG_CONFIG_HOME", &*config_home);
         home._scope.remove(LIVE_BYTES_VAR);
         home._scope.remove("CV_FROZEN");
-        assert_eq!(LiveRead::of(None).unwrap(), LiveRead::All);
+        assert_eq!(LiveRead::of(None).unwrap(), LiveRead::Quick);
+        assert_eq!(LiveRead::complete(None).unwrap(), LiveRead::All);
         assert_eq!(LiveRead::of(Some(0)).unwrap(), LiveRead::Within(0, Budget::Flag));
         let path = cv_core::config::config_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -11333,7 +11672,7 @@ mod tests {
         let p_same = PathBuf::from(write_claude(&mnt_same, "s-same", "samevoltoken"));
         let p_vol = PathBuf::from(write_claude(&mnt_vol, "s-vol", "unmountedvoltoken"));
 
-        let (initial, refs) = sweep_all(&dir, false, false).unwrap();
+        let (initial, refs) = sweep_all(&dir, false, false, false).unwrap();
         assert_eq!(initial.total, 2);
         let r_vol = refs.iter().find(|r| r.id == "s-vol").unwrap().clone();
 
@@ -11350,7 +11689,7 @@ mod tests {
         std::fs::remove_file(&p_same).unwrap();
         std::fs::remove_file(&p_vol).unwrap();
 
-        let (swept, after_refs) = sweep_all(&dir, false, false).unwrap();
+        let (swept, after_refs) = sweep_all(&dir, false, false, false).unwrap();
         assert!(after_refs.is_empty());
         assert_eq!(swept.removed, 1, "same-device removal must reap");
         assert_eq!(swept.absent.len(), 1, "unmounted mount-point must be retained");
