@@ -313,6 +313,13 @@ pub fn cv_cache() -> Option<PathBuf> {
     Env::current().cv_cache()
 }
 
+/// The full-text index's directory under [`cv_cache`], named for its layout: a cv that lays the
+/// index out differently builds its own beside this one, and neither ever reads or replaces the
+/// other's. Bump the number with any change to the documents or their fields.
+pub fn fulltext_dir() -> Option<PathBuf> {
+    Some(cv_cache()?.join("tantivy-2"))
+}
+
 /// `std::env::current_dir` over [`Env::current`] (the working directory is process state; a scope
 /// carries variables only).
 pub fn current_dir() -> Option<PathBuf> {

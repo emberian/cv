@@ -46,7 +46,6 @@ mod observe;
 use observe::{body_hash, SweepWork};
 mod directory;
 mod live;
-mod migration;
 mod prepared;
 mod staging;
 mod sweep;
@@ -67,9 +66,10 @@ use cv_core::scan::{ceil_char, floor_char};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tantivy::collector::TopDocs;
+use tantivy::directory::{MmapDirectory, INDEX_WRITER_LOCK};
 use tantivy::query::QueryParser;
 use tantivy::schema::{Field, Schema, Value, INDEXED, STORED, STRING, TEXT};
-use tantivy::{Index, TantivyDocument, Term};
+use tantivy::{Directory, Index, TantivyDocument, Term};
 
 #[derive(Clone)]
 struct Fields {
@@ -93,6 +93,9 @@ struct Fields {
     mtime: Field,
     size: Field,
     discovery_metadata: Field,
+    /// The meta doc's [`cv_core::source::Record`] of what its docs were read from. It commits with
+    /// them, so an index is as fresh as it says whatever becomes of the catalog beside it.
+    record: Field,
     /// Sub-agent provenance, written only on folded-in sub-agent docs (`cv index --subagents`):
     /// `parent_id` is fielded (`parent_id:<top-level id>` filters to one parent's whole forest),
     /// `agent_id`/`workflow` are stored-only attribution carried onto the hit. NULL/absent on
@@ -103,10 +106,6 @@ struct Fields {
 }
 
 fn build_schema() -> Schema {
-    build_schema_with_consumer(None)
-}
-
-fn build_schema_with_consumer(consumer: Option<&str>) -> Schema {
     let mut b = Schema::builder();
     b.add_text_field("session_key", STRING | STORED);
     b.add_text_field("kind", STRING | STORED);
@@ -128,18 +127,8 @@ fn build_schema_with_consumer(consumer: Option<&str>) -> Schema {
     b.add_text_field("parent_id", STRING | STORED); // fielded: `parent_id:<id>` scopes to a forest
     b.add_text_field("agent_id", STRING | STORED); // stored attribution
     b.add_text_field("workflow", STRING | STORED); // stored attribution
-    b.add_bool_field(&format_field(), tantivy::schema::NumericOptions::default());
-    if let Some(id) = consumer {
-        b.add_bool_field(&format!("cv_consumer_{id}"), tantivy::schema::NumericOptions::default());
-    }
+    b.add_text_field("record", STORED); // meta doc: the certificate of what it was read from
     b.build()
-}
-
-/// The schema's format stamp: a field that holds nothing, named by [`cv_core::source::VERSION`].
-/// An index built under another version lacks it, so [`schema_current`] refuses it: the indexing
-/// path rebuilds it whole, a query asks for `cv index`. No document of an older layout is read.
-fn format_field() -> String {
-    format!("cv_format_scoped_v{}", cv_core::source::VERSION)
 }
 
 fn fields_of(schema: &Schema) -> Result<Fields> {
@@ -162,70 +151,72 @@ fn fields_of(schema: &Schema) -> Result<Fields> {
         mtime: get("mtime")?,
         size: get("size")?,
         discovery_metadata: get("discovery_metadata")?,
+        record: get("record")?,
         parent_id: get("parent_id")?,
         agent_id: get("agent_id")?,
         workflow: get("workflow")?,
     })
 }
 
-/// Whether an on-disk index carries every field of the current schema and its format stamp
-/// ([`format_field`]). A miss means it was built by another `cv` and must be rebuilt fresh —
-/// one-time on upgrade, from the indexing path only.
-fn schema_current(schema: &Schema) -> bool {
-    schema.get_field(&format_field()).is_ok() && fields_current(schema)
-}
-
-fn fields_current(schema: &Schema) -> bool {
-    [
-        "session_key",
-        "kind",
-        "first_msg",
-        "path",
-        "mtime",
-        "preview",
-        "parent_id",
-        "agent_id",
-        "workflow",
-        "size",
-        "discovery_metadata",
-        "context",
-        "facets",
-    ]
-    .iter()
-    .all(|f| schema.get_field(f).is_ok())
-}
-
-/// Open or create a compatible index. Schema replacement belongs to the sweep boundary,
-/// where a complete, successful generation can be published without destroying the old one.
+/// Open the index at `dir`, creating it when there is none.
 fn open_or_create(dir: &Path) -> Result<(Index, Fields)> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating tantivy dir {}", dir.display()))?;
-    let index = if !dir.join("meta.json").try_exists()? {
-        directory::create(dir, build_schema())
-            .with_context(|| format!("creating tantivy index in {}", dir.display()))?
-    } else {
-        directory::open(dir, false).with_context(|| format!("opening tantivy index at {}", dir.display()))?
-    };
-    anyhow::ensure!(
-        schema_current(&index.schema()),
-        "full-text schema changed; run a complete `cv index` migration"
-    );
+    if dir.join("meta.json").try_exists()? {
+        return open_layout(dir, false);
+    }
+    let index = directory::create(dir, build_schema())
+        .with_context(|| format!("creating tantivy index in {}", dir.display()))?;
     let fields = fields_of(&index.schema())?;
     Ok((index, fields))
 }
 
 /// Open the index at `dir` for **querying**: never creates and never deletes — a transient open
-/// failure during a search must not wipe an index that took an hour to build. A stale-schema index
-/// is an error pointing at `cv index` (whose path is the one allowed to rebuild).
+/// failure during a search must not wipe an index that took an hour to build.
 fn open_existing(dir: &Path) -> Result<(Index, Fields)> {
-    let index = directory::open(dir, true).with_context(|| format!("opening tantivy index at {}", dir.display()))?;
-    if !schema_current(&index.schema()) {
-        anyhow::bail!(
-            "full-text index at {} was built by an older cv — run `cv index` to rebuild it",
-            dir.display()
-        );
-    }
+    open_layout(dir, true)
+}
+
+/// An index of another layout is refused, never read or converted. The default location is named
+/// for its layout ([`cv_core::env::fulltext_dir`]), so only an explicit `dir` can hold one.
+fn open_layout(dir: &Path, read_only: bool) -> Result<(Index, Fields)> {
+    let index =
+        directory::open(dir, read_only).with_context(|| format!("opening tantivy index at {}", dir.display()))?;
+    anyhow::ensure!(
+        index.schema() == build_schema(),
+        "the full-text index at {} has another cv's layout; `cv index --rebuild` replaces it",
+        dir.display()
+    );
     let fields = fields_of(&index.schema())?;
     Ok((index, fields))
+}
+
+/// Remove an index no reader can use (another layout, or damaged) before a rebuild writes a new
+/// one in its place. A usable one stays, and the rebuild replaces it session by session.
+fn clear_unusable(dir: &Path) -> Result<()> {
+    if !dir.join("meta.json").try_exists()? {
+        return Ok(());
+    }
+    let usable = || -> Result<()> {
+        let (index, fields) = open_existing(dir)?;
+        read_indexed_metadata(&index, &fields, true).map(|_| ())
+    };
+    let Err(why) = usable() else { return Ok(()) };
+    let lock = MmapDirectory::open(dir)?
+        .acquire_lock(&INDEX_WRITER_LOCK)
+        .context("replacing an unusable index another writer holds")?;
+    eprintln!("cv: replacing the unusable index at {}: {why:#}", dir.display());
+    // The metadata goes first: without it the rest is no index, whenever this stops.
+    std::fs::remove_file(dir.join("meta.json"))?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        // Locks keep their inodes: another process may be waiting on one.
+        if name.to_string_lossy().ends_with(".lock") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        std::fs::remove_file(entry.path())?;
+    }
+    drop(lock);
+    Ok(())
 }
 
 const COMMIT_EVERY: usize = 256;
@@ -407,17 +398,10 @@ pub fn index_all(
     }
     let threads = cv_core::resolve_worker_threads(None)?;
     cv_core::with_worker_threads(threads, || {
-        let (swept, refs) = if let Some(migration) = migration::Migration::prepare(dir, rebuild)? {
-            // Migration requires authoritative discovery before ingest. The ordinary compatible
-            // path keeps its decode-once handoff and partial-success behavior.
-            let _sources = cv_core::source::read_scope();
-            let refs = cv_core::discover_all_checked()?;
-            let swept = sweep_refs(migration.path(), &refs, true, subagents)?;
-            migration.publish(&swept)?;
-            (swept, refs)
-        } else {
-            sweep_all(dir, rebuild, subagents)?
-        };
+        if rebuild {
+            clear_unusable(dir)?;
+        }
+        let (swept, refs) = sweep_all(dir, rebuild, subagents)?;
         let indexed = report(swept, rebuild, strict)?;
         if default_index && indexed.errors == 0 {
             index_changed_heads_locked(&cv_core::state::hub::HubStore::default_hub()?, dir)?;
@@ -505,7 +489,7 @@ fn index_changed_heads_locked(hub: &cv_core::state::hub::HubStore, dir: &Path) -
             writer.delete_term(Term::from_field_text(f.id, selector));
         }
         if !jobs.is_empty() {
-            let ran = run_jobs(&mut writer, &f, jobs, &consumer)?;
+            let ran = run_jobs(&mut writer, &f, jobs)?;
             anyhow::ensure!(
                 ran.errors == 0 && ran.unreadable.is_empty(),
                 "hub index incomplete: {}",
@@ -575,9 +559,8 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     };
     let (index, f) = open_or_create(dir)?;
     let mut writer = open_writer(&index, 60_000_000)?;
-    let mut state = PlanState::load(&index, &f, dir)?;
-    let consumer = state.consumer.clone();
-    let mut ran = run_fed(&mut writer, &f, &consumer, available_workers(), move |feed| {
+    let mut state = PlanState::load(&index, &f)?;
+    let ran = run_fed(&mut writer, &f, available_workers(), move |feed| {
         let top = cv_core::events::Provenance::default();
         let mut ids = HashSet::new();
         let mut next = Some(first);
@@ -603,7 +586,6 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     })?;
     writer.commit().context("committing index")?;
     cv_core::resume::update(&ran.marks);
-    publish_dependencies(&mut ran, &consumer);
     Ok(Some(ran))
 }
 
@@ -614,7 +596,10 @@ pub fn index_sessions(
     subagents: bool,
 ) -> Result<usize> {
     let _sources = cv_core::source::read_scope();
-    Ok(report(sweep_migrating(dir, refs.as_ref(), rebuild, subagents)?, rebuild, false)?.total)
+    if rebuild {
+        clear_unusable(dir)?;
+    }
+    Ok(report(sweep_refs(dir, refs.as_ref(), rebuild, subagents)?, rebuild, false)?.total)
 }
 
 /// A session a sweep could not read, and why.
@@ -799,7 +784,6 @@ enum Out {
         mark: Option<(cv_core::resume::MarkHead, cv_core::stream::Checkpoint)>,
         /// The pass resumed at the job's mark.
         resumed: bool,
-        fts_reads: cv_core::source::ReadSet,
         #[cfg(test)]
         callbacks: usize,
     },
@@ -821,15 +805,11 @@ enum Delete {
     From(usize),
 }
 
-/// The catalog keys this index's dependency baselines by an identity stored in the index
-/// directory, so a home moved or copied whole (catalog and index together) keeps its baselines,
-/// and a catalog paired with some other index matches none. Indexes created before that were
-/// keyed by their canonical path; the open that mints an identity moves those rows to it.
+/// The catalog keys how far this index has followed the hub by an identity stored in the index
+/// directory, so a home moved or copied whole (catalog and index together) keeps its place, and a
+/// catalog paired with some other index starts over.
 fn source_consumer(dir: &Path) -> Result<String> {
     use std::io::Write;
-    if let Some(consumer) = migration::consumer(dir)? {
-        return Ok(consumer);
-    }
     let file = dir.join("cv-index-id");
     let read = |file: &Path| indexed_consumer(file);
     if let Some(consumer) = read(&file)? {
@@ -941,17 +921,7 @@ fn preferred_index_copies(refs: Vec<cv_core::SessionRef>) -> Vec<cv_core::Sessio
 /// holds their docs, so a crash between the two can never leave a mark ahead of the index.
 #[cfg(test)]
 pub(crate) fn sweep(dir: &Path, refs: Vec<cv_core::SessionRef>, rebuild: bool, subagents: bool) -> Result<Swept> {
-    sweep_migrating(dir, &refs, rebuild, subagents)
-}
-
-fn sweep_migrating(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool, subagents: bool) -> Result<Swept> {
-    if let Some(migration) = migration::Migration::prepare(dir, rebuild)? {
-        let swept = sweep_refs(migration.path(), refs, true, subagents)?;
-        migration.publish(&swept)?;
-        Ok(swept)
-    } else {
-        sweep_refs(dir, refs, rebuild, subagents)
-    }
+    sweep_refs(dir, &refs, rebuild, subagents)
 }
 
 fn sweep_refs(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool, subagents: bool) -> Result<Swept> {
@@ -1017,10 +987,9 @@ fn sweep_refs_after(
         jobs,
         missing,
         absent,
-        consumer,
         mut unreadable,
     } = plan;
-    let mut ran = run_jobs(&mut writer, &f, jobs, &consumer)?;
+    let ran = run_jobs(&mut writer, &f, jobs)?;
 
     // Reap only identities absent from completed discovery. A failed read is still present,
     // so rebuilding retains its last good body too. Plain refresh preserves folded agents.
@@ -1030,7 +999,6 @@ fn sweep_refs_after(
     let removed = missing.len();
     writer.commit().context("committing index")?;
     cv_core::resume::update(&ran.marks);
-    publish_dependencies(&mut ran, &consumer);
     cv_core::catalog::finish_pass();
     compact(dir, &index, &mut writer)?;
     unreadable.extend(ran.unreadable);
@@ -1064,7 +1032,6 @@ struct SweepPlan {
     jobs: Vec<Job>,
     missing: Vec<String>,
     absent: Vec<AbsentStore>,
-    consumer: String,
     unreadable: Vec<Unreadable>,
 }
 
@@ -1093,14 +1060,14 @@ impl SweepPlanner<'_> {
         let Self {
             index,
             f,
-            dir,
             refs,
             rebuild,
             subagents,
             rebuilt,
             prune_missing,
+            ..
         } = *self;
-        let mut state = PlanState::load(index, f, dir)?;
+        let mut state = PlanState::load(index, f)?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<Job> = Vec::new();
         let mut unchanged = 0;
@@ -1186,7 +1153,6 @@ impl SweepPlanner<'_> {
             jobs,
             missing,
             absent,
-            consumer: state.consumer,
             unreadable,
         })
     }
@@ -1197,10 +1163,10 @@ fn sig(primary: Option<cv_core::source::FileId>) -> (i64, i64) {
     index_text::signature(primary).unwrap_or_default()
 }
 
-/// The search index's source record payload: its documents live in the index, keyed per index
-/// (`fts:<cv-index-id>`), so the record carries nothing else. The shared `source::VERSION`
-/// invalidates both skip and append admission, and stamps the index's schema ([`format_field`]).
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+/// The search index's source record payload: the record sits on the meta doc of the documents it
+/// certifies ([`Fields::record`]), so it carries nothing else. Documents read under another
+/// `source::VERSION` keep answering, and are stale: neither skipped nor resumed.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct InIndex;
 
 impl cv_core::source::Payload for InIndex {
@@ -1219,16 +1185,19 @@ struct PlanState {
     metadata: HashMap<String, DiscoveryMetadata>,
     event_sync: cv_core::events::SyncTable,
     affordances: cv_core::catalog::AffordanceTable,
-    consumer: String,
     dependencies: cv_core::source::Table<InIndex>,
     probe: cv_core::source::Probe,
 }
 
 impl PlanState {
-    fn load(index: &Index, f: &Fields, dir: &Path) -> Result<Self> {
-        let (existing, folded, metadata) = read_indexed_metadata(index, f, true)
+    fn load(index: &Index, f: &Fields) -> Result<Self> {
+        let IndexedMetadata {
+            sigs: existing,
+            folded,
+            metadata,
+            records: dependencies,
+        } = read_indexed_metadata(index, f, true)
             .context("reading prior index metadata (use cv index --rebuild to replace corrupt metadata)")?;
-        let consumer = source_consumer(dir)?;
         Ok(Self {
             existing,
             folded,
@@ -1236,8 +1205,7 @@ impl PlanState {
             // One query each for the event skip-table and the affordance counts `has:<kind>` reads.
             event_sync: cv_core::events::SyncTable::load(),
             affordances: cv_core::catalog::AffordanceTable::load(),
-            dependencies: cv_core::source::Table::load(&consumer),
-            consumer,
+            dependencies,
             probe: cv_core::source::Probe::default(),
         })
     }
@@ -1466,7 +1434,6 @@ fn job_out(
                 counted: p.counted,
                 mark,
                 resumed: p.resumed,
-                fts_reads: p.fts_reads,
                 #[cfg(test)]
                 callbacks: p.callbacks,
             }
@@ -1526,7 +1493,6 @@ struct JobPass {
     #[cfg(test)]
     callbacks: usize,
     resumed: bool,
-    fts_reads: cv_core::source::ReadSet,
     counted: Option<cv_core::stream::Counted>,
     events: Option<(usize, cv_core::events::EventSpool)>,
     last: Option<cv_core::stream::Checkpoint>,
@@ -1642,6 +1608,10 @@ fn job_pass(
             (None, true) => Delete::All,
             (None, false) => Delete::Nothing,
         };
+        let certify = |reads: &cv_core::source::ReadSet, marked: bool| {
+            let baseline = index_text::completed(&job.source, &job.r, reads, appended.filter(|_| marked));
+            certificate(&job.r, &baseline)
+        };
         let mut batch = DocumentBatch::default();
         let mut send = |doc: TantivyDocument| batch.push(doc);
         let result = index_session(
@@ -1654,8 +1624,9 @@ fn job_pass(
             Some(event_sink),
             job.prov.clone(),
             from,
+            Some(&certify),
         )?
-        .map(|(_, done, reads)| (done, reads));
+        .map(|(_, done)| done);
         if result.is_some() {
             documents = Some((delete, batch));
         }
@@ -1669,9 +1640,8 @@ fn job_pass(
             event_sink,
             amortized(from),
         ))?
-        .map(|done| (done, cv_core::source::ReadSet::default()))
     };
-    let Some((done, reads)) = done else { return Ok(None) };
+    let Some(done) = done else { return Ok(None) };
     #[cfg(test)]
     let callbacks = measured.callbacks;
     let events = if job.events {
@@ -1683,7 +1653,6 @@ fn job_pass(
         documents,
         #[cfg(test)]
         callbacks,
-        fts_reads: reads,
         resumed: from.is_some(),
         counted: done.counted,
         events,
@@ -1692,6 +1661,15 @@ fn job_pass(
         appended,
     }))
 }
+
+/// The meta doc's record ([`Fields::record`]) of a pass that read `r` at `baseline`.
+fn certificate(r: &cv_core::SessionRef, baseline: &cv_core::source::Baseline) -> Option<String> {
+    let record = cv_core::source::certify(r, baseline, &InIndex, &mut cv_core::source::Probe::default())?;
+    String::from_utf8(record).ok()
+}
+
+/// What certifies a finished pass, given the auxiliary paths it read and whether it left a mark.
+type Certify<'a> = dyn Fn(&cv_core::source::ReadSet, bool) -> Option<String> + 'a;
 
 /// An amortized resumable pass from `from` (see [`cv_core::stream::Pass`]).
 fn amortized(from: Option<&cv_core::stream::Checkpoint>) -> cv_core::stream::Pass<'_> {
@@ -1720,6 +1698,7 @@ type DocOut<'a> = dyn FnMut(TantivyDocument) -> Result<()> + 'a;
 /// given (`events` restored from it too). `lazy()` keeps large content as spans: the chunk sink
 /// chunk-resolves them and the event sink never reads them at all. Returns the docs written and
 /// what the pass found; `Ok(None)` when the adapter declined to resume (no doc was written).
+/// Without `certify` the docs carry no record: a private index is read once and dropped.
 #[allow(clippy::too_many_arguments)]
 fn index_session(
     out: &mut DocOut<'_>,
@@ -1731,7 +1710,8 @@ fn index_session(
     events: Option<&mut dyn cv_core::MessageSink>,
     prov: cv_core::events::Provenance,
     from: Option<&cv_core::stream::Checkpoint>,
-) -> Result<Option<(usize, cv_core::stream::Streamed, cv_core::source::ReadSet)>> {
+    certify: Option<&Certify<'_>>,
+) -> Result<Option<(usize, cv_core::stream::Streamed)>> {
     let opts = cv_core::Demand::LEAN.with_spans();
     let mut sink = match from {
         Some(cp) => ChunkSink::resume(out, f, r, mtime, size, prov, cp).context("checkpoint without fts state")?,
@@ -1760,8 +1740,9 @@ fn index_session(
     let Some(done) = done else { return Ok(None) };
     // The pass's session carries the git facts the records named, metadata callback or not.
     sink.note_git(done.session.git.as_ref());
-    sink.finish()?;
-    Ok(Some((sink.docs, done, sink.dependencies)))
+    let record = certify.and_then(|certify| certify(&sink.dependencies, done.last.is_some()));
+    sink.finish(record)?;
+    Ok(Some((sink.docs, done)))
 }
 
 /// Test helper using the same completed-pass staging contract as the sweep. A parse failure
@@ -1777,16 +1758,17 @@ fn index_session_clean(
     size: i64,
     events: Option<&mut dyn cv_core::MessageSink>,
     prov: cv_core::events::Provenance,
-) -> Result<(usize, cv_core::source::ReadSet)> {
+) -> Result<usize> {
     let source = cv_core::source::Probe::default().snapshot(r);
     let mut documents = DocumentBatch::default();
     let result = {
         let mut add = |doc: TantivyDocument| -> Result<()> { documents.push(doc) };
-        index_session(&mut add, f, adapter, r, mtime, size, events, prov, None)
+        let certify = |reads: &cv_core::source::ReadSet, _| certificate(r, &source.with_reads(reads));
+        index_session(&mut add, f, adapter, r, mtime, size, events, prov, None, Some(&certify))
             .and_then(|done| done.context("a whole pass never declines"))
     };
     match result {
-        Ok((docs, done, reads)) => {
+        Ok((docs, done)) => {
             if let Err(error) = documents.replay(|doc| writer.add_document(doc).map(|_| ())) {
                 writer.rollback()?;
                 return Err(error);
@@ -1794,7 +1776,7 @@ fn index_session_clean(
             if let Some(c) = done.counted {
                 c.record_with_source(r, &source);
             }
-            Ok((docs, reads))
+            Ok(docs)
         }
         Err(e) => Err(e),
     }
@@ -2120,7 +2102,7 @@ impl<'w> ChunkSink<'w> {
 
     /// Flush the trailing buffer, then write the meta doc — the session's freshness signature,
     /// current label and preview, one per session — propagating any deferred error.
-    fn finish(&mut self) -> Result<()> {
+    fn finish(&mut self, record: Option<String>) -> Result<()> {
         self.flush_both();
         if !self.failed && self.err.is_none() {
             let mut doc = self.doc(KIND_META);
@@ -2133,6 +2115,9 @@ impl<'w> ChunkSink<'w> {
             doc.add_i64(self.f.mtime, self.mtime);
             // `size` is the primary incremental freshness key for append-only transcript logs.
             doc.add_i64(self.f.size, self.size);
+            if let Some(record) = record {
+                doc.add_text(self.f.record, record);
+            }
             self.emit(doc);
         }
         if let Some(e) = self.err.take() {
@@ -2706,15 +2691,19 @@ type IndexedSigs = (HashMap<String, (i64, i64)>, HashSet<String>);
 /// Read the [`IndexedSigs`] off every live meta doc in the index (one per session; stored fields
 /// are tiny, so this is cheap).
 fn read_indexed_sigs(index: &Index, f: &Fields) -> Result<IndexedSigs> {
-    let (sigs, folded, _) = read_indexed_metadata(index, f, false)?;
+    let IndexedMetadata { sigs, folded, .. } = read_indexed_metadata(index, f, false)?;
     Ok((sigs, folded))
 }
 
-type IndexedMetadata = (
-    HashMap<String, (i64, i64)>,
-    HashSet<String>,
-    HashMap<String, DiscoveryMetadata>,
-);
+/// What the meta docs say: [`IndexedSigs`] and, when asked for, what each session was discovered
+/// as and the certificate of what it was read from.
+#[derive(Default)]
+struct IndexedMetadata {
+    sigs: HashMap<String, (i64, i64)>,
+    folded: HashSet<String>,
+    metadata: HashMap<String, DiscoveryMetadata>,
+    records: cv_core::source::Table<InIndex>,
+}
 
 fn read_indexed_metadata(index: &Index, f: &Fields, read_metadata: bool) -> Result<IndexedMetadata> {
     let reader = index.reader().context("opening index reader")?;
@@ -2729,7 +2718,8 @@ fn read_indexed_metadata_from(
     use tantivy::collector::DocSetCollector;
     let mut out = HashMap::new();
     let mut folded = HashSet::new();
-    let mut metadata = HashMap::new();
+    let mut metadata: HashMap<String, DiscoveryMetadata> = HashMap::new();
+    let mut records: Vec<(String, String)> = Vec::new();
     let metas = searcher
         .search(&kind_query(f, KIND_META), &DocSetCollector)
         .context("listing meta docs")?;
@@ -2762,10 +2752,23 @@ fn read_indexed_metadata_from(
             {
                 metadata.insert(id.clone(), stamp);
             }
+            if let Some(record) = doc.get_first(f.record).and_then(|v| v.as_str()) {
+                records.push((id.clone(), record.to_owned()));
+            }
         }
         out.insert(id, (mt, sz));
     }
-    Ok((out, folded, metadata))
+    let records = cv_core::source::Table::of(
+        records
+            .iter()
+            .filter_map(|(id, record)| Some((&metadata.get(id)?.session, record.as_bytes()))),
+    );
+    Ok(IndexedMetadata {
+        sigs: out,
+        folded,
+        metadata,
+        records,
+    })
 }
 
 /// Matches the docs of one `kind`.
@@ -3020,11 +3023,12 @@ fn pass_needed_with_catalog(
     if compaction_candidates(dir, &index).ok()?.is_some() {
         return Some(true);
     }
-    let (existing, folded, metadata) = read_indexed_metadata(&index, &f, true).ok()?;
-    let consumer = migration::consumer(dir)
-        .ok()?
-        .or_else(|| indexed_consumer(&dir.join("cv-index-id")).ok().flatten())?;
-    let dependencies = cv_core::source::Table::<InIndex>::load(&consumer);
+    let IndexedMetadata {
+        sigs: existing,
+        folded,
+        metadata,
+        records: dependencies,
+    } = read_indexed_metadata(&index, &f, true).ok()?;
     let check_derived = check_catalog && !cv_core::env::frozen();
     let event_sync = check_derived.then(cv_core::events::SyncTable::load);
     let affordances = check_derived.then(cv_core::catalog::AffordanceTable::load);
@@ -3127,18 +3131,15 @@ fn pass_needed_with_catalog(
 pub(crate) fn index_refs(dir: &Path, refs: &[cv_core::SessionRef], catalog: bool) -> Result<usize> {
     let (index, f) = open_or_create(dir)?;
     let mut writer = open_writer(&index, 60_000_000)?;
-    let consumer = source_consumer(dir)?;
-    cv_core::source::invalidate(&consumer, refs).context("invalidating old search dependency baselines")?;
     writer.delete_all_documents().context("clearing index")?;
     let mut probe = cv_core::source::Probe::default();
-    let mut dependencies = Vec::new();
     for r in refs {
         let Some(adapter) = cv_core::harness::for_harness(r.harness) else {
             continue;
         };
         let (source, (mtime, size)) = index_text::snapshot(&mut probe, r, 0);
         let mut es = catalog.then(|| cv_core::events::SpoolingSink::new(r.cwd.clone()).with_source(r.path.clone()));
-        let (_, reads) = index_session_clean(
+        index_session_clean(
             &mut writer,
             &f,
             adapter.as_ref(),
@@ -3153,12 +3154,8 @@ pub(crate) fn index_refs(dir: &Path, refs: &[cv_core::SessionRef], catalog: bool
             let source = source.with_reads(es.inner().dependencies());
             cv_core::events::record_spooled_with_source(r, 0, es.into_spool()?, &source, &Default::default())?;
         }
-        dependencies.push((r.clone(), source.with_reads(&reads)));
     }
     writer.commit().context("committing index")?;
-    if let Some((r, why)) = cv_core::source::update::<InIndex>(&consumer, &dependencies).first() {
-        anyhow::bail!("publishing the search baseline of {}: {why}", r.id);
-    }
     Ok(refs.len())
 }
 
@@ -3460,7 +3457,6 @@ pub fn text_search_keys_suffixed(
         None
     };
     let (live, suffix) = live::read(
-        dir,
         indexed.as_ref().map(|(_, f, searcher)| live::Indexed { searcher, f }),
         refs,
         live,
@@ -3730,7 +3726,6 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
     let refs = discover()?;
     let discovery_sessions = refs.as_ref().len();
     let (live, suffix) = live::read(
-        dir,
         indexed.as_ref().map(|(_, f, searcher)| live::Indexed { searcher, f }),
         refs.as_ref(),
         live_mode,
@@ -4727,6 +4722,55 @@ mod tests {
         assert!(probe_indexed_sigs(&dir).is_some());
     }
 
+    /// The baseline `r`'s documents carry, when their pass was certified.
+    fn record_of(dir: &Path, r: &cv_core::SessionRef) -> Option<cv_core::source::Baseline> {
+        let (index, f) = open_existing(dir).unwrap();
+        let indexed = read_indexed_metadata(&index, &f, true).unwrap();
+        indexed.records.get(r).map(|record| record.baseline.clone())
+    }
+
+    /// Rewrite the record on session `id`'s meta doc.
+    fn edit_record(dir: &Path, id: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        let (index, f) = open_or_create(dir).unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let addr = read_meta_addr(&searcher, &f, id);
+        let old: TantivyDocument = searcher.doc(addr).unwrap();
+        let mut record = serde_json::from_str(old.get_first(f.record).unwrap().as_str().unwrap()).unwrap();
+        edit(&mut record);
+        let mut new = TantivyDocument::default();
+        for (field, value) in old.field_values() {
+            match (value.as_str(), value.as_i64()) {
+                _ if field == f.record => new.add_text(field, record.to_string()),
+                (Some(text), _) => new.add_text(field, text),
+                (_, Some(number)) => new.add_i64(field, number),
+                _ => unreachable!("a stored field is text or a number"),
+            }
+        }
+        let key = old.get_first(f.id).unwrap().as_str().unwrap().to_owned();
+        let writer = &mut open_writer(&index, 15_000_000).unwrap();
+        let meta = tantivy::query::BooleanQuery::intersection(vec![
+            Box::new(kind_query(&f, KIND_META)),
+            Box::new(tantivy::query::TermQuery::new(
+                Term::from_field_text(f.id, &key),
+                Default::default(),
+            )),
+        ]);
+        writer.delete_query(Box::new(meta)).unwrap();
+        writer.add_document(new).unwrap();
+        writer.commit().unwrap();
+    }
+
+    fn read_meta_addr(searcher: &tantivy::Searcher, f: &Fields, id: &str) -> tantivy::DocAddress {
+        let metas = searcher
+            .search(&kind_query(f, KIND_META), &tantivy::collector::DocSetCollector)
+            .unwrap();
+        let named = |addr: &tantivy::DocAddress| {
+            let doc: TantivyDocument = searcher.doc(*addr).unwrap();
+            doc.get_first(f.native_id).unwrap().as_str() == Some(id)
+        };
+        metas.into_iter().find(named).unwrap()
+    }
+
     #[test]
     fn searcher_explicit_index_filters_aliases_before_ranking() {
         let world = cv_testkit::World::in_process("searcher-index", cv_core::env::Env::enter_isolated);
@@ -5022,16 +5066,25 @@ mod tests {
         assert_eq!(sweep(&dir, refs, false, false).unwrap().changed, 0);
     }
 
-    /// Every stored document of the index at `dir`, canonically ordered.
+    /// Every stored document of the index at `dir`, canonically ordered, without its record: that
+    /// says which pass read the source, and a resumed pass reads less of it.
     fn all_docs(dir: &Path) -> Vec<String> {
-        let (index, _) = open_or_create(dir).unwrap();
+        let (index, f) = open_or_create(dir).unwrap();
         let searcher = index.reader().unwrap().searcher();
         let found = searcher
             .search(&tantivy::query::AllQuery, &tantivy::collector::DocSetCollector)
             .unwrap();
         let mut docs: Vec<String> = found
             .into_iter()
-            .map(|at| tantivy::Document::to_json(&searcher.doc::<TantivyDocument>(at).unwrap(), &index.schema()))
+            .map(|at| {
+                use tantivy::Document as _;
+                let mut doc = searcher
+                    .doc::<TantivyDocument>(at)
+                    .unwrap()
+                    .to_named_doc(&index.schema());
+                doc.0.remove(index.schema().get_field_name(f.record));
+                serde_json::to_string(&doc).unwrap()
+            })
             .collect();
         docs.sort();
         docs
@@ -5134,7 +5187,6 @@ mod tests {
         writer.document_limit(1); // every document runs alone; later producers park on its byte lease
         writer.fail_after(2);
         let admission = std::sync::Arc::clone(&writer.admission);
-        let consumer = source_consumer(&dir).unwrap();
         // The active source fills the conservative source guard, parking both other groups.
         // A fatal writer failure must wake those workers before thread::scope tries to join them.
         let mut jobs = vec![
@@ -5145,7 +5197,7 @@ mod tests {
         for job in &mut jobs {
             job.size = IN_FLIGHT_BYTES as i64;
         }
-        let error = run_jobs(&mut writer, &fields, jobs, &consumer).err().unwrap();
+        let error = run_jobs(&mut writer, &fields, jobs).err().unwrap();
         assert!(
             format!("{error:#}").contains("injected index consumer failure"),
             "{error:#}"
@@ -5182,8 +5234,6 @@ mod tests {
         assert!(format!("{error:#}").contains("injected staged document read failure"));
         assert_eq!(text_search_indexed(&dir, "zqretained", 10).unwrap().len(), 1);
         assert!(text_search_indexed(&dir, "zqdiscarded", 10).unwrap().is_empty());
-        let consumer = source_consumer(&dir).unwrap();
-        assert!(cv_core::source::Table::<InIndex>::load(&consumer).get(&r).is_none());
         assert!(cv_core::events::needs_ingest(&r));
         assert_eq!(sweep(&dir, vec![r], false, false).unwrap().changed, 1);
         assert!(text_search_indexed(&dir, "zqretained", 10).unwrap().is_empty());
@@ -5236,16 +5286,13 @@ mod tests {
         );
         assert_eq!(text_search_indexed(&dir, "zqfailed", 10).unwrap().len(), 1);
         assert_eq!(text_search_indexed(&dir, "zqsteady", 10).unwrap().len(), 1);
-        let consumer = source_consumer(&dir).unwrap();
-        assert!(cv_core::source::Table::<InIndex>::load(&consumer)
-            .get(&refs[0])
-            .is_none());
         assert!(
             !cv_core::events::needs_ingest(&refs[0]),
             "rebuild never clears previous event revisions"
         );
+        // Its source has not changed, so what the index kept of it is still the whole truth.
         let retried = sweep(&dir, refs.clone(), false, false).unwrap();
-        assert_eq!((retried.changed, retried.errors), (1, 0));
+        assert_eq!((retried.changed, retried.unchanged, retried.errors), (0, 2, 0));
         let reaped = sweep(&dir, vec![refs[1].clone()], true, false).unwrap();
         assert_eq!((reaped.changed, reaped.removed), (1, 1));
         assert!(text_search_indexed(&dir, "zqfailed", 10).unwrap().is_empty());
@@ -5260,20 +5307,19 @@ mod tests {
         index_refs(&dir, std::slice::from_ref(&r), true).unwrap();
         write_claude(&home.home, "closed", "zqnewbody");
         let (index, fields) = open_or_create(&dir).unwrap();
-        let consumer = source_consumer(&dir).unwrap();
         let mut writer = open_writer(&index, 15_000_000).unwrap();
         writer.admission.close();
         let job = Job {
             existing: true,
             ..ingest_job(r.clone())
         };
-        let error = run_jobs(&mut writer, &fields, vec![job], &consumer).err().unwrap();
+        let error = run_jobs(&mut writer, &fields, vec![job]).err().unwrap();
         assert!(format!("{error:#}").contains("index document admission closed"));
         drop(writer);
         assert_eq!(text_search_indexed(&dir, "zqretained", 10).unwrap().len(), 1);
         assert!(text_search_indexed(&dir, "zqnewbody", 10).unwrap().is_empty());
-        assert!(cv_core::source::Table::<InIndex>::load(&consumer).get(&r).is_none());
         assert!(cv_core::events::needs_ingest(&r));
+        assert_eq!(sweep(&dir, vec![r], false, false).unwrap().changed, 1, "still stale");
     }
 
     #[test]
@@ -5291,9 +5337,8 @@ mod tests {
             })
             .collect();
         let (index, fields) = open_or_create(&dir).unwrap();
-        let consumer = source_consumer(&dir).unwrap();
         let mut writer = open_writer(&index, 15_000_000).unwrap();
-        let ran = run_fed(&mut writer, &fields, &consumer, 1, |feed| {
+        let ran = run_fed(&mut writer, &fields, 1, |feed| {
             feed.push(refs.iter().cloned().map(ingest_job).collect())
         })
         .unwrap();
@@ -5306,7 +5351,7 @@ mod tests {
         }
         let mut writer = open_writer(&index, 15_000_000).unwrap();
         writer.fail_after(COMMIT_EVERY + 1);
-        let result = run_fed(&mut writer, &fields, &consumer, 1, |feed| {
+        let result = run_fed(&mut writer, &fields, 1, |feed| {
             feed.push(
                 refs.iter()
                     .cloned()
@@ -5321,9 +5366,7 @@ mod tests {
         drop(writer);
         assert_eq!(text_search_indexed(&dir, "zqreplaced", 200).unwrap().len(), 128);
         assert_eq!(text_search_indexed(&dir, "zqprevious", 200).unwrap().len(), 2);
-        let baselines = cv_core::source::Table::<InIndex>::load(&consumer);
         for r in &refs[..2] {
-            assert!(baselines.get(r).is_none(), "rolled-back revisions remain stale");
             assert!(
                 cv_core::events::needs_ingest(r),
                 "events cannot advance past a failed FTS batch"
@@ -5333,62 +5376,6 @@ mod tests {
         assert_eq!((retried.changed, retried.errors), (2, 0));
         assert!(text_search_indexed(&dir, "zqprevious", 200).unwrap().is_empty());
         assert_eq!(text_search_indexed(&dir, "zqreplaced", 200).unwrap().len(), 130);
-    }
-
-    /// A pass that cannot invalidate a session's old baseline (the catalog cannot be opened: the
-    /// process is out of descriptors, say) defers that session instead of failing: the pass
-    /// completes and names it, its docs and baseline stand, and the next pass reads it.
-    #[test]
-    fn a_failed_baseline_invalidation_defers_the_session_and_the_pass_completes() {
-        let home = IsolatedHome::new();
-        let path = write_claude(&home.home, "deferred", "zqbefore");
-        let r = cv_core::SessionRef::new("deferred", cv_core::Harness::Claude, &path);
-        let dir = tmpdir();
-        index_refs(&dir, std::slice::from_ref(&r), true).unwrap();
-        let consumer = source_consumer(&dir).unwrap();
-        let baseline = || cv_core::source::Table::<InIndex>::load(&consumer).get(&r).is_some();
-        assert!(baseline(), "the first pass published a baseline");
-
-        write_claude(&home.home, "deferred", "zqafter");
-        let db = home.home.join("catalog.db");
-        let aside = home.home.join("catalog.db.aside");
-        std::fs::rename(&db, &aside).unwrap();
-        std::fs::create_dir(&db).unwrap();
-        let (index, fields) = open_or_create(&dir).unwrap();
-        let mut writer = open_writer(&index, 15_000_000).unwrap();
-        let job = || Job {
-            existing: true,
-            ..ingest_job(r.clone())
-        };
-        let ran = run_jobs(&mut writer, &fields, vec![job()], &consumer).unwrap();
-        writer.commit().unwrap();
-        assert_eq!(ran.changed, 0);
-        assert_eq!(ran.unreadable.len(), 1, "the session is named");
-        assert_eq!(ran.unreadable[0].id, "deferred");
-        assert!(
-            ran.unreadable[0]
-                .reason
-                .contains("invalidating old search dependency baselines"),
-            "{}",
-            ran.unreadable[0].reason
-        );
-        let hits = |q: &str| {
-            let reader = index.reader().unwrap();
-            reader.reload().unwrap();
-            let query = tantivy::query::QueryParser::for_index(&index, vec![fields.body])
-                .parse_query(q)
-                .unwrap();
-            reader.searcher().search(&query, &tantivy::collector::Count).unwrap()
-        };
-        assert_eq!((hits("zqbefore"), hits("zqafter")), (1, 0), "its docs stand");
-
-        std::fs::remove_dir(&db).unwrap();
-        std::fs::rename(&aside, &db).unwrap();
-        assert!(baseline(), "its baseline stands for the next pass");
-        let ran = run_jobs(&mut writer, &fields, vec![job()], &consumer).unwrap();
-        writer.commit().unwrap();
-        assert_eq!((ran.changed, ran.unreadable.len()), (1, 0), "the next pass reads it");
-        assert_eq!((hits("zqbefore"), hits("zqafter")), (0, 1));
     }
 
     #[test]
@@ -5413,7 +5400,7 @@ mod tests {
         // #tooth Reject the end mark as a unit. The existing replay boundary stays valid.
         assert!(!sink.wants_final_checkpoint(16384));
         assert_eq!(sink.last_checkpoint, 8192);
-        sink.finish().unwrap();
+        sink.finish(None).unwrap();
         drop(sink);
         assert_eq!(bodies, [format!("{text}é")]);
     }
@@ -5450,7 +5437,7 @@ mod tests {
         );
         assert!(sink.buf.capacity() <= 2 * CHUNK_BYTES);
         assert_eq!(sink.preview, expected_preview);
-        sink.finish().unwrap();
+        sink.finish(None).unwrap();
         drop(sink);
         assert!(bodies.len() > 1);
         assert_eq!(bodies.concat(), expected);
@@ -5502,7 +5489,7 @@ mod tests {
             let mut sink = ChunkSink::new(&mut out, &f, &r, 1, 1, Default::default());
             sink.append_block(&cv_core::Resolver::new(None), &block);
             assert!(sink.buf.capacity() <= 2 * CHUNK_BYTES);
-            sink.finish().unwrap();
+            sink.finish(None).unwrap();
             let stored: cv_core::source::ReadSet =
                 serde_json::from_slice(&serde_json::to_vec(&sink.dependencies).unwrap()).unwrap();
             drop(sink);
@@ -5547,7 +5534,7 @@ mod tests {
                     sink.message(cv_core::Message::new(cv_core::Role::User)),
                     cv_core::Flow::Stop
                 );
-                assert!(sink.finish().is_err());
+                assert!(sink.finish(None).is_err());
                 drop(sink);
                 assert!(emitted > 0);
             }
@@ -5593,7 +5580,7 @@ mod tests {
         let mut later = cv_core::Message::new(cv_core::Role::User);
         later.content.push(cv_core::Block::from_text("later".into()));
         assert!(matches!(sink.message(later), cv_core::Flow::Stop));
-        assert!(sink.finish().is_err());
+        assert!(sink.finish(None).is_err());
         drop(sink);
         assert!(emitted > 0);
     }
@@ -5624,14 +5611,14 @@ mod tests {
         };
         let mut sink = ChunkSink::new(&mut out, &f, &r, 1, 1, Default::default());
         sink.append_block(&cv_core::Resolver::new(None), &block);
-        sink.finish().unwrap();
+        sink.finish(None).unwrap();
         drop(sink);
         assert_eq!(bodies.concat(), expected);
         std::fs::write(&path, "null").unwrap();
         let mut ignore = |_doc: TantivyDocument| -> Result<()> { Ok(()) };
         let mut sink = ChunkSink::new(&mut ignore, &f, &r, 1, 1, Default::default());
         sink.append_block(&cv_core::Resolver::new(None), &block);
-        assert!(format!("{:#}", sink.finish().unwrap_err()).contains("JSON source changed"));
+        assert!(format!("{:#}", sink.finish(None).unwrap_err()).contains("JSON source changed"));
     }
 
     #[test]
@@ -5655,7 +5642,7 @@ mod tests {
             },
         );
         assert!(sink
-            .finish()
+            .finish(None)
             .unwrap_err()
             .to_string()
             .contains("test document output closed"));
@@ -5692,7 +5679,7 @@ mod tests {
         };
         let start = std::time::Instant::now();
         let mut events = cv_core::events::SpoolingSink::new(r.cwd.clone());
-        let (_, done, _) = index_session(
+        let (_, done) = index_session(
             &mut emit,
             &fields,
             &adapter,
@@ -5701,6 +5688,7 @@ mod tests {
             sig(source.primary).1,
             Some(&mut events),
             Default::default(),
+            None,
             None,
         )
         .unwrap()
@@ -5796,9 +5784,7 @@ mod tests {
         }
         let old_dir = tmpdir();
         let mut old = serde_json::to_value(build_schema()).unwrap();
-        old.as_array_mut()
-            .unwrap()
-            .retain(|field| field["name"] != format_field());
+        old.as_array_mut().unwrap().retain(|field| field["name"] != "record");
         let old_schema: Schema = serde_json::from_value(old).unwrap();
         Index::create_in_dir(&*old_dir, old_schema).unwrap();
         let result = search_suffixed_allowed(
@@ -5810,7 +5796,7 @@ mod tests {
             LiveRead::Frozen,
             || -> Result<Vec<cv_core::SessionRef>> { panic!("old schema must fail before discovery") },
         );
-        assert!(format!("{:#}", result.err().unwrap()).contains("older cv"));
+        assert!(format!("{:#}", result.err().unwrap()).contains("another cv's layout"));
     }
 
     #[test]
@@ -5857,7 +5843,6 @@ mod tests {
             )];
             index_refs(&index, &refs, false).unwrap();
             let prepared = PreparedIndex::open(&index).unwrap();
-            let consumer = indexed_consumer(&index.join("cv-index-id")).unwrap();
             let unchanged = search_suffixed(
                 &index,
                 "oldneedle",
@@ -5878,7 +5863,6 @@ mod tests {
                     .set_times(std::fs::FileTimes::new().set_modified(modified))
                     .unwrap();
                 index_refs(&index, &refs, false).unwrap();
-                assert_eq!(indexed_consumer(&index.join("cv-index-id")).unwrap(), consumer);
                 Ok(&refs)
             })
             .unwrap();
@@ -5894,69 +5878,6 @@ mod tests {
             assert_eq!(pinned.total, 1);
             assert!(!pinned.source_freshness_assessed);
         }
-    }
-
-    #[test]
-    fn freshness_rejects_dependency_authority_after_deletion_only_commit() {
-        let _home = IsolatedHome::new();
-        let (dir, sources) = (tmpdir(), tmpdir());
-        let refs = vec![sref(
-            "deleted-body",
-            "selected",
-            write_claude(&sources, "deleted-body", "oldneedle"),
-        )];
-        index_refs(&dir, &refs, false).unwrap();
-        let index = Index::open_in_dir(&*dir).unwrap();
-        let fields = fields_of(&index.schema()).unwrap();
-        // Put metadata and body in one segment, so deleting the body changes only its delete stamp.
-        let mut writer: tantivy::IndexWriter<TantivyDocument> = index.writer_with_num_threads(1, 50_000_000).unwrap();
-        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
-        let ids: Vec<_> = index
-            .searchable_segment_metas()
-            .unwrap()
-            .iter()
-            .map(|segment| segment.id())
-            .collect();
-        if ids.len() > 1 {
-            writer.merge(&ids).wait().unwrap();
-        }
-        writer.commit().unwrap();
-        drop(writer);
-        let reader = index.reader().unwrap();
-        let held = reader.searcher();
-        assert_eq!(held.generation().segments().len(), 1);
-        let answer = search_suffixed_allowed(
-            &dir,
-            "oldneedle",
-            1,
-            crate::SearchFilter::default(),
-            None,
-            LiveRead::Frozen,
-            || {
-                let mut writer: tantivy::IndexWriter<TantivyDocument> =
-                    index.writer_with_num_threads(1, 50_000_000).unwrap();
-                writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
-                writer.delete_query(Box::new(kind_query(&fields, KIND_BODY))).unwrap();
-                writer.commit().unwrap();
-                let current: std::collections::BTreeMap<_, _> = index
-                    .load_metas()
-                    .unwrap()
-                    .segments
-                    .iter()
-                    .map(|segment| (segment.id(), segment.delete_opstamp()))
-                    .collect();
-                assert_eq!(
-                    current.keys().collect::<Vec<_>>(),
-                    held.generation().segments().keys().collect::<Vec<_>>()
-                );
-                assert_ne!(&current, held.generation().segments());
-                Ok(&refs)
-            },
-        )
-        .unwrap();
-        assert_eq!(answer.total, 1);
-        assert_eq!(answer.suffix.stale, 1);
-        assert_eq!(answer.suffix.read, 0);
     }
 
     #[test]
@@ -7313,22 +7234,11 @@ mod tests {
         // Model an older index: repeated rows, a previous Record version, and a still-valid
         // checkpoint. The version alone must force a complete replacement on upgrade.
         index_refs(&dir, &[r.clone(), r.clone()], true).unwrap();
-        let conn = rusqlite::Connection::open(home.home.join("catalog.db")).unwrap();
-        let consumer = source_consumer(&dir).unwrap();
-        let bytes: Vec<u8> = conn
-            .query_row(
-                "SELECT record FROM source_dependencies WHERE consumer=?1 AND id=?2",
-                rusqlite::params![consumer, r.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let mut record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        record["version"] = (cv_core::source::VERSION - 1).into();
-        conn.execute(
-            "UPDATE source_dependencies SET record=?1 WHERE consumer=?2 AND id=?3",
-            rusqlite::params![serde_json::to_vec(&record).unwrap(), consumer, r.id],
-        )
-        .unwrap();
+        edit_record(&dir, &r.id, |record| {
+            record["version"] = (cv_core::source::VERSION - 1).into()
+        });
+        // A previous version's documents still answer; they are only stale.
+        assert_eq!(text_search_ids(&dir, "sapphire").unwrap().len(), 1);
         use std::io::Write;
         writeln!(
             std::fs::OpenOptions::new().append(true).open(&r.path).unwrap(),
@@ -7998,7 +7908,7 @@ mod tests {
             .unwrap();
         writer.commit().unwrap();
         drop(writer);
-        let (sigs, _, metadata) = read_indexed_metadata(&index, &f, true).unwrap();
+        let IndexedMetadata { sigs, metadata, .. } = read_indexed_metadata(&index, &f, true).unwrap();
         assert_eq!(sigs.get("repair"), Some(&(i64::MIN, i64::MIN)));
         assert!(!metadata.contains_key("repair"));
         assert_eq!(newest_indexed_mtime(&dir), None);
@@ -8892,35 +8802,56 @@ mod tests {
         );
     }
 
-    /// A catalog wipe removes FTS's independent dependency baselines too. Existing documents
-    /// remain searchable, but neither parent nor child can skip their next source pass.
+    /// The index is as fresh as it says whatever becomes of the catalog: a new cv drops the
+    /// catalog's tables when their schema changes, and that must not disown a good index.
     #[test]
-    fn missing_search_dependency_baselines_force_one_incremental_reread() {
+    fn a_wiped_catalog_leaves_the_index_fresh() {
         let h = IsolatedHome::new();
         let (dir, sdir) = (tmpdir(), tmpdir());
-        let pp = write_claude(&sdir, "lost-baseline-parent", "orchestrator planning the work");
-        write_subagent(&pp, "lost-kid", "zqbaselinechild lives only in the sub-agent");
-        let parent = sref("lost-baseline-parent", "parent session", pp);
+        let pp = write_claude(&sdir, "wiped-parent", "orchestrator planning the work");
+        write_subagent(&pp, "wiped-kid", "zqbaselinechild lives only in the sub-agent");
+        let parent = sref("wiped-parent", "parent session", pp);
+        let refs = std::slice::from_ref(&parent);
+        assert_eq!(index_refs_with_subagents(&dir, refs, false).unwrap(), 1);
+        for file in ["catalog.db", "catalog.db-wal", "catalog.db-shm"] {
+            std::fs::remove_file(h.home.join(file)).ok();
+        }
+        let searched = search_suffixed(&dir, "planning", 10, Default::default(), LiveRead::All, refs).unwrap();
+        assert_eq!((searched.total, searched.suffix.stale), (1, 0));
+        let refilled = sweep(&dir, refs.to_vec(), false, true).unwrap();
         assert_eq!(
-            index_refs_with_subagents(&dir, std::slice::from_ref(&parent), false).unwrap(),
-            1
+            (refilled.changed, refilled.unchanged),
+            (0, 2),
+            "the catalog refills; no document is rewritten"
         );
-        assert_eq!(sweep(&dir, vec![parent.clone()], false, true).unwrap().changed, 0);
-        std::fs::remove_file(h.home.join("catalog.db")).unwrap();
-        std::fs::remove_file(h.home.join("catalog.db-wal")).ok();
-        std::fs::remove_file(h.home.join("catalog.db-shm")).ok();
-        assert_eq!(text_search(&dir, "zqbaselinechild", 10).unwrap().len(), 1);
         assert_eq!(
-            sweep(&dir, vec![parent.clone()], false, true).unwrap().changed,
-            2,
-            "both parent and child need new dependency baselines"
+            sweep(&dir, refs.to_vec(), false, true).unwrap().observed.work.callbacks,
+            0
         );
-        assert_eq!(text_search(&dir, "zqbaselinechild", 10).unwrap().len(), 1);
-        assert_eq!(
-            sweep(&dir, vec![parent], false, true).unwrap().changed,
-            0,
-            "one incremental reread establishes the new baselines"
-        );
+    }
+
+    /// macOS gives a volume another device number each time it is mounted.
+    #[test]
+    fn a_reboot_leaves_the_index_fresh() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let r = sref("rebooted", "rebooted", write_claude(&sdir, "rebooted", "zqreboot"));
+        let refs = std::slice::from_ref(&r);
+        index_refs(&dir, refs, false).unwrap();
+        fn renumber(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => fields.iter_mut().for_each(|(key, value)| match key.as_str() {
+                    "dev" => *value = 7.into(),
+                    _ => renumber(value),
+                }),
+                serde_json::Value::Array(values) => values.iter_mut().for_each(renumber),
+                _ => {}
+            }
+        }
+        edit_record(&dir, &r.id, renumber);
+        assert_eq!(record_of(&dir, &r).unwrap().primary.unwrap().dev, 7);
+        let searched = search_suffixed(&dir, "zqreboot", 1, Default::default(), LiveRead::All, refs).unwrap();
+        assert_eq!((searched.total, searched.suffix.stale), (1, 0));
     }
 
     /// Regression: a plain (no `--subagents`) refresh after `cv index --subagents` must NOT
@@ -9629,25 +9560,19 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert_eq!(source_consumer(&copy).unwrap(), source_consumer(&dir).unwrap());
         assert_eq!(sweep(&copy, refs.clone(), false, false).unwrap().changed, 0);
     }
 
     #[test]
     fn fts_only_reread_keeps_event_checkpoints_for_later_append() {
-        let home = IsolatedHome::new();
+        let _home = IsolatedHome::new();
         let (dir, sdir) = (tmpdir(), tmpdir());
         let fleet = resumable_fleet(&sdir, 2);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 3);
         sweep(&dir, refs.clone(), false, false).unwrap();
-        let conn = rusqlite::Connection::open(home.home.join("catalog.db")).unwrap();
-        conn.execute(
-            "DELETE FROM source_dependencies WHERE consumer=?1",
-            [source_consumer(&dir).unwrap()],
-        )
-        .unwrap();
         for r in &refs {
+            edit_record(&dir, &r.id, |record| record["version"] = 0.into());
             assert!(!cv_core::events::needs_ingest(r));
         }
         let reread = sweep(&dir, refs.clone(), false, false).unwrap();
@@ -9729,94 +9654,38 @@ mod tests {
         assert_eq!(observe(&dir, &refs, &words), whole_sweep(&refs, &words));
     }
 
-    /// One row's baseline publication failing loses that row only: the other sessions' baselines
-    /// commit, and the next pass reads the one session whose baseline is missing.
+    /// An index of another layout is refused by a query and by a refresh, and replaced only when
+    /// asked to be: it may be another cv's.
     #[test]
-    fn one_failed_baseline_publication_rereads_only_its_session() {
-        let home = IsolatedHome::new();
+    fn another_layout_is_refused_and_a_rebuild_replaces_it() {
+        let _home = IsolatedHome::new();
         let (dir, sdir) = (tmpdir(), tmpdir());
-        let fleet = resumable_fleet(&sdir, 3);
-        let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
-        write_heads(&fleet, 1, 1);
-        let cold = sweep(&dir, refs.clone(), false, false).unwrap();
-        assert_eq!((cold.changed, cold.errors), (refs.len(), 0));
-        let consumer = source_consumer(&dir).unwrap();
-        let conn = rusqlite::Connection::open(home.home.join("catalog.db")).unwrap();
-        conn.execute("DELETE FROM source_dependencies WHERE consumer=?1", [&consumer])
-            .unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER reject_baseline BEFORE INSERT ON source_dependencies
-             WHEN NEW.consumer='{consumer}' AND NEW.id='{}' BEGIN SELECT RAISE(ABORT, 'test'); END;",
-            refs[1].id
-        ))
-        .unwrap();
-        let reread = sweep(&dir, refs.clone(), false, false).unwrap();
-        assert_eq!(
-            (reread.changed, reread.errors),
-            (refs.len(), 1),
-            "the docs committed; one row's baseline did not"
-        );
-        let first = reread.first_error.as_deref().unwrap();
-        assert!(
-            first.contains("search baseline publication failed")
-                && first.contains(&refs[1].id)
-                && first.contains("test"),
-            "{first}"
-        );
-        assert!(
-            report(reread, false, false).is_err(),
-            "a lost publication is the pass's failure"
-        );
-        conn.execute_batch("DROP TRIGGER reject_baseline;").unwrap();
-        let retry = sweep(&dir, refs.clone(), false, false).unwrap();
-        assert_eq!(
-            (retry.changed, retry.errors),
-            (1, 0),
-            "only the unpublished session is read again"
-        );
-        let again = sweep(&dir, refs.clone(), false, false).unwrap();
-        assert_eq!((again.changed, again.observed.work.callbacks), (0, 0));
-        let words = some_words(&refs);
-        assert_eq!(observe(&dir, &refs, &words), whole_sweep(&refs, &words));
-    }
-
-    /// An index missing a current field, or built under another `source::VERSION` (no format
-    /// stamp), is refused by a query and rebuilt whole by indexing.
-    #[test]
-    fn older_schema_or_format_is_rebuilt_by_indexing_only() {
-        for missing in ["discovery_metadata".to_owned(), format_field()] {
-            let dir = tmpdir();
-            let mut old = serde_json::to_value(build_schema()).unwrap();
-            old.as_array_mut()
-                .unwrap()
-                .retain(|field| field["name"] != missing.as_str());
-            let old: Schema = serde_json::from_value(old).unwrap();
-            let index = Index::create_in_dir(&*dir, old.clone()).unwrap();
-            let mut writer = index.writer(15_000_000).unwrap();
-            let mut doc = TantivyDocument::default();
-            doc.add_text(old.get_field("id").unwrap(), "old");
-            doc.add_text(old.get_field("title").unwrap(), "obsolete");
-            writer.add_document(doc).unwrap();
-            writer.commit().unwrap();
-            // A raw tantivy writer: join its post-commit GC as `ingest::Writer` does on drop.
-            writer.wait_merging_threads().unwrap();
-            drop(index);
-            // A query cannot silently trust old stale postings, and never clears them.
-            assert!(
-                open_existing(&dir).err().unwrap().to_string().contains("cv index"),
-                "{missing}"
-            );
-            let existing = Index::open_in_dir(&*dir).unwrap();
-            assert_eq!(existing.reader().unwrap().searcher().num_docs(), 1);
-            drop(existing);
-            assert!(open_or_create(&dir).is_err());
-            let migration = migration::Migration::prepare(&dir, false).unwrap().unwrap();
-            migration.publish(&Swept::default()).unwrap();
-            let (new, _) = open_or_create(&dir).unwrap();
-            assert!(schema_current(&new.schema()));
-            assert_eq!(new.reader().unwrap().searcher().num_docs(), 0);
-            drop(new);
-        }
+        let r = sref("current", "current", write_claude(&sdir, "current", "zqcurrent"));
+        let refs = std::slice::from_ref(&r);
+        let mut old = serde_json::to_value(build_schema()).unwrap();
+        old.as_array_mut().unwrap().retain(|field| field["name"] != "record");
+        let old: Schema = serde_json::from_value(old).unwrap();
+        let index = Index::create_in_dir(&*dir, old.clone()).unwrap();
+        let mut writer = index.writer(15_000_000).unwrap();
+        let mut doc = TantivyDocument::default();
+        doc.add_text(old.get_field("title").unwrap(), "obsolete");
+        writer.add_document(doc).unwrap();
+        writer.commit().unwrap();
+        // A raw tantivy writer: join its post-commit GC as `ingest::Writer` does on drop.
+        writer.wait_merging_threads().unwrap();
+        drop(index);
+        assert!(open_existing(&dir)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cv index --rebuild"));
+        assert!(index_sessions(&dir, refs, false, false).is_err());
+        let existing = Index::open_in_dir(&*dir).unwrap();
+        assert_eq!(existing.reader().unwrap().searcher().num_docs(), 1);
+        drop(existing);
+        index_sessions(&dir, refs, true, false).unwrap();
+        assert_eq!(text_search_ids(&dir, "zqcurrent").unwrap().len(), 1);
+        assert!(text_search_ids(&dir, "obsolete").unwrap().is_empty());
     }
 
     /// A title-changing append cannot keep prefix title postings: Boolean clauses are
@@ -10303,10 +10172,8 @@ mod tests {
             std::fs::metadata(&path).unwrap().len() as usize,
             body.len() + line(20, "zqlateword").len()
         );
-        let consumer = source_consumer(&dir).unwrap();
-        let record = cv_core::source::Table::<InIndex>::load(&consumer);
-        let published = record.get(&r).expect("the pass published its search baseline");
-        assert_eq!(published.baseline.primary.unwrap().len as usize, body.len());
+        let published = record_of(&dir, &r).expect("the pass committed its record");
+        assert_eq!(published.primary.unwrap().len as usize, body.len());
         assert!(cv_core::events::SyncTable::load().can_resume(&r, &Default::default()));
         // Stale, as it must be: the appended line is not indexed yet.
         assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r), false), Some(true));
@@ -10952,7 +10819,7 @@ mod tests {
         assert!(compaction_candidates(&dir, &index).unwrap().is_none());
         let final_ids: HashSet<_> = index.searchable_segment_ids().unwrap().into_iter().collect();
         let report = serde_json::json!({
-            "schema_current": schema_current(&schema), "production_tier_floor": TIER_FLOOR,
+            "schema_current": schema == build_schema(), "production_tier_floor": TIER_FLOOR,
             "initial_segments": initial_segments, "steps": steps,
             "query_matching_document_counts": queries.into_iter().zip(before_queries.iter().map(Vec::len)).collect::<std::collections::BTreeMap<_, _>>(),
             "query_multisets_unchanged_after_each_merge": true,
@@ -10978,7 +10845,7 @@ mod tests {
             .map(|p| cv_core::SessionRef::new(p.file_stem().unwrap().to_str().unwrap(), cv_core::Harness::Claude, &p))
             .collect();
         assert_eq!(refs.len(), 18);
-        let dir = home.home.join("tantivy");
+        let dir = crate::default_tantivy_dir();
         index_refs(&dir, &refs, false).unwrap();
         (home, dir)
     }
@@ -11471,24 +11338,12 @@ mod tests {
         let r_vol = refs.iter().find(|r| r.id == "s-vol").unwrap().clone();
 
         // Simulate `s-vol` having been indexed while `-mnt-vol` had another filesystem mounted.
-        let consumer = source_consumer(&dir).unwrap();
-        let mut baseline = cv_core::source::Table::<InIndex>::load(&consumer)
-            .get(&r_vol)
-            .expect("indexed dependency baseline")
-            .baseline
-            .clone();
-        let real_dev = baseline.primary.expect("primary FileId").dev;
+        let real_dev = record_of(&dir, &r_vol).unwrap().primary.expect("primary FileId").dev;
         assert_ne!(real_dev, 0);
         let other_dev = if real_dev == 1 { 2 } else { 1 };
-        baseline.primary.as_mut().unwrap().dev = other_dev;
-        let encoded = cv_core::source::Record::new(baseline, InIndex).encode();
-        let conn = rusqlite::Connection::open(w.cv_home.join("catalog.db")).unwrap();
-        conn.execute(
-            "UPDATE source_dependencies SET record=?1 WHERE consumer=?2 AND id='s-vol'",
-            rusqlite::params![encoded, consumer],
-        )
-        .unwrap();
-        drop(conn);
+        edit_record(&dir, "s-vol", |record| {
+            record["baseline"]["primary"]["dev"] = other_dev.into()
+        });
 
         // Both directories are now empty inside `~/.claude/projects`: `-mnt-same` is a same-dev
         // deletion (reap), whereas `-mnt-vol` has a different st_dev than recorded (keep + warn).
@@ -11518,7 +11373,7 @@ mod tests {
         let packs_dir = w.cv_home.join("packs");
         let store = cv_core::state::StateStore::at_dir(&w.cv_home);
         let prod = store.default_producer().to_string();
-        let dir = w.cv_home.join("tantivy");
+        let dir = crate::default_tantivy_dir();
 
         // Pack 3 sessions: `c-wanted` (Claude, deleted live), `x-other` (Codex, deleted live),
         // and `c-both` (Claude, ALSO present live on disk so native+archived overlap).

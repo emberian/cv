@@ -1890,24 +1890,6 @@ pub use db::{
 #[cfg(feature = "sqlite")]
 pub(crate) use db::{open as writer_connection, record_spooled_in};
 
-/// Read the immutable consumer identity embedded in a Tantivy schema.
-#[cfg(feature = "sqlite")]
-pub fn fts_schema_consumer(dir: &Path) -> Result<Option<String>> {
-    let metadata = match std::fs::read(dir.join("meta.json")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let metadata: serde_json::Value = serde_json::from_slice(&metadata)?;
-    Ok(metadata["schema"].as_array().and_then(|fields| {
-        fields.iter().find_map(|field| {
-            let id = field["name"].as_str()?.strip_prefix("cv_consumer_")?;
-            uuid::Uuid::parse_str(id).ok()?;
-            Some(format!("fts:{id}"))
-        })
-    }))
-}
-
 /// Verify the current cache pair when reporting a live watermark. A different or cleared
 /// cache has no coverage, even when the durable hub remembers indexing in another cache.
 #[cfg(feature = "sqlite")]
@@ -1916,19 +1898,18 @@ pub(crate) fn current_hub_index_cursor() -> Result<u64> {
     let Some(cache) = crate::env::cv_cache() else {
         return Ok(0);
     };
-    let dir = cache.join("tantivy");
+    let Some(dir) = crate::env::fulltext_dir() else {
+        return Ok(0);
+    };
     let db = cache.join("catalog.db");
     if !dir.join("meta.json").is_file() || !db.is_file() {
         return Ok(0);
     }
-    let consumer = match fts_schema_consumer(&dir)? {
-        Some(c) => c,
-        None => match std::fs::read_to_string(dir.join("cv-index-id")) {
-            Ok(id) if !id.trim().is_empty() => format!("fts:{}", id.trim()),
-            Ok(_) => return Ok(0),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e.into()),
-        },
+    let consumer = match std::fs::read_to_string(dir.join("cv-index-id")) {
+        Ok(id) if !id.trim().is_empty() => format!("fts:{}", id.trim()),
+        Ok(_) => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
     };
     crate::harness::store::sqlite::open_ro(&db)?.read_snapshot(|conn, _| {
         if !conn.table_exists(None, "hub_index_cursor")? {

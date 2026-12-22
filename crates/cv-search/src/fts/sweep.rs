@@ -28,9 +28,6 @@ pub(super) struct Queue {
     pub(super) stopped: bool,
     /// No more groups will arrive.
     pub(super) closed: bool,
-    /// Sessions [`Feed::push`] could not queue: their old baselines could not be invalidated, so
-    /// their docs, baselines and marks stay as they were and a later pass reads them.
-    deferred: Vec<Unreadable>,
 }
 
 /// The largest waiting group that fits. The workload is finite, so a large waiting group cannot
@@ -43,7 +40,6 @@ impl Queue {
             in_flight: 0,
             stopped: false,
             closed: false,
-            deferred: Vec::new(),
         }
     }
     /// Queue one group under its charge ([`job_cost`], taken once here).
@@ -157,19 +153,6 @@ pub(super) struct Ran {
     pub(super) resumed: usize,
     /// Mark updates still waiting for the commit that holds their docs.
     pub(super) marks: Vec<cv_core::resume::MarkUpdate>,
-    pub(super) dependencies: Vec<cv_core::source::Update>,
-}
-
-/// Publish the committed docs' baselines; a row that fails is an error of the pass (its session
-/// is read again next pass) and the rest stick.
-pub(super) fn publish_dependencies(ran: &mut Ran, consumer: &str) {
-    for (r, why) in cv_core::source::update::<InIndex>(consumer, &std::mem::take(&mut ran.dependencies)) {
-        let message = format!("search baseline publication failed for {} ({}): {why}", r.id, r.harness);
-        eprintln!("cv: {message}");
-        ran.errors += 1;
-        ran.first_error
-            .get_or_insert_with(|| cv_core::ir::truncate(&message, 512));
-    }
 }
 
 pub(super) fn available_workers() -> usize {
@@ -177,43 +160,24 @@ pub(super) fn available_workers() -> usize {
 }
 
 /// Run every job on a pool of workers, writing on this thread.
-pub(super) fn run_jobs(writer: &mut Writer, f: &Fields, jobs: Vec<Job>, consumer: &str) -> Result<Ran> {
+pub(super) fn run_jobs(writer: &mut Writer, f: &Fields, jobs: Vec<Job>) -> Result<Ran> {
     if jobs.is_empty() {
         return Ok(Ran::default());
     }
     let workers = available_workers().min(jobs.len());
-    run_fed(writer, f, consumer, workers, |feed| feed.push(jobs))
+    run_fed(writer, f, workers, |feed| feed.push(jobs))
 }
 
 /// Where a sweep's jobs enter its worker queue, all at once or as they are planned.
 pub(super) struct Feed<'a> {
     pub(super) queue: &'a std::sync::Mutex<Queue>,
     pub(super) wake: &'a std::sync::Condvar,
-    pub(super) consumer: &'a str,
     pub(super) marks: &'a cv_core::resume::Reader,
 }
 
 impl Feed<'_> {
-    /// Queue `jobs`, invalidating the old dependency baselines of those that rewrite docs first.
-    /// When that fails (the catalog cannot be opened or written: out of descriptors, say), the
-    /// jobs that rewrite docs are not run: each is named unreadable for this pass, its docs and
-    /// baseline left for the next. Fails once the sweep stopped.
+    /// Queue `jobs`. Fails once the sweep stopped.
     pub(super) fn push(&self, mut jobs: Vec<Job>) -> Result<()> {
-        let changing: Vec<_> = jobs.iter().filter(|j| j.fts).map(|j| j.r.clone()).collect();
-        if let Err(err) = cv_core::source::invalidate(self.consumer, &changing) {
-            let reason = cv_core::ir::truncate(&format!("invalidating old search dependency baselines: {err:#}"), 512);
-            let (deferred, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.fts);
-            jobs = rest;
-            let mut q = self.queue.lock().unwrap();
-            for job in deferred {
-                eprintln!("cv: index deferred for {} ({}): {reason}", job.r.id, job.r.harness);
-                q.deferred.push(Unreadable {
-                    id: job.r.id,
-                    harness: job.r.harness.to_string(),
-                    reason: reason.clone(),
-                });
-            }
-        }
         // Resolve prior resume heads sequentially on this single feeder connection so worker
         // threads never contend opening or querying `catalog.db` per job.
         for j in &mut jobs {
@@ -252,7 +216,6 @@ impl Feed<'_> {
 pub(super) fn run_fed(
     writer: &mut Writer,
     f: &Fields,
-    consumer: &str,
     workers: usize,
     feed: impl FnOnce(&Feed) -> Result<()> + Send,
 ) -> Result<Ran> {
@@ -262,8 +225,8 @@ pub(super) fn run_fed(
     let (tx, rx) = mpsc::sync_channel::<Out>(2 * workers);
     let admission = std::sync::Arc::clone(&writer.admission);
     let sources = cv_core::source::read_scope();
-    // Initialize the catalog before the feeder opens it to invalidate old baselines. Racing
-    // first opens can fail SQLite's transition to WAL before any jobs are admitted.
+    // Initialize the catalog before the feeder reads resume marks. Racing first opens can fail
+    // SQLite's transition to WAL before any jobs are admitted.
     let mut catalog = cv_core::catalog::Writer::open();
 
     std::thread::scope(|scope| -> Result<Ran> {
@@ -275,7 +238,6 @@ pub(super) fn run_fed(
                 feed(&Feed {
                     queue,
                     wake,
-                    consumer,
                     marks: &marks,
                 })
             });
@@ -400,7 +362,6 @@ pub(super) fn run_fed(
                         counted,
                         mark,
                         resumed,
-                        fts_reads,
                         #[cfg(test)]
                         callbacks,
                     } => {
@@ -466,7 +427,6 @@ pub(super) fn run_fed(
                         }
                         ran.resumed += usize::from(resumed);
                         if job.fts {
-                            ran.dependencies.push((job.r.clone(), read_at(&fts_reads)));
                             ran.changed += 1;
                             ran.completed.insert(job.r.session_selector());
                         }
@@ -492,10 +452,8 @@ pub(super) fn run_fed(
                 }
             }
             cv_core::resume::update(&std::mem::take(&mut ran.marks));
-            publish_dependencies(&mut ran, consumer);
         }
         let fed = fed.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        ran.unreadable.append(&mut queue.lock().unwrap().deferred);
         match failure.map_or(fed, Err) {
             Err(e) => Err(e),
             Ok(()) => {

@@ -80,13 +80,34 @@ fn absolute(path: &Path) -> Option<PathBuf> {
 /// One file as `stat` saw it, the one identity every guard compares. It has exactly two
 /// comparisons: `==` (strict: the file is unchanged) and [`FileId::admits`] (append: the same
 /// file, grown or not, with its captured prefix intact). Device, inode and ctime are 0 off Unix.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Neither comparison reads `dev`: macOS numbers a volume anew when it mounts, so after a reboot
+/// every file would be another file and every session would be read again. The inode with the
+/// length and both times in nanoseconds tells files apart without it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct FileId {
     pub len: u64,
     pub mtime_ns: u64,
     pub dev: u64,
     pub ino: u64,
     pub ctime_ns: i64,
+}
+
+impl FileId {
+    fn compared(&self) -> (u64, u64, u64, i64) {
+        (self.len, self.mtime_ns, self.ino, self.ctime_ns)
+    }
+}
+impl PartialEq for FileId {
+    fn eq(&self, other: &Self) -> bool {
+        self.compared() == other.compared()
+    }
+}
+impl Eq for FileId {}
+impl std::hash::Hash for FileId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.compared().hash(state);
+    }
 }
 
 impl FileId {
@@ -142,13 +163,13 @@ impl FileId {
     }
 
     /// Append admission for an append-only source captured as `self` with sample `prefix`:
-    /// `later` is this file unchanged, or the same file (device and inode) at least as long whose
+    /// `later` is this file unchanged, or the same file (by inode) at least as long whose
     /// bytes under the captured length still sample as they did ([`Prefix::holds`]). No timing:
     /// a writer mid-`write` (new timestamps, old length) is admitted by content, and a same-length
     /// rewrite of the sampled bytes is rejected. An edit outside the samples is not detected
     /// (the limit [`crate::resume`] documents).
     pub fn admits(&self, prefix: &Prefix, later: &FileId, path: &Path) -> bool {
-        self == later || (later.dev, later.ino) == (self.dev, self.ino) && later.len >= self.len && prefix.holds(path)
+        self == later || later.ino == self.ino && later.len >= self.len && prefix.holds(path)
     }
 
     /// [`Self::admits`] for a pass that stopped at this captured length: growth past it
@@ -163,14 +184,13 @@ impl FileId {
 /// How many bytes a [`Prefix`] samples at the head of the file and again just before its end.
 pub(crate) const SAMPLE_SPAN: u64 = 4096;
 
-/// The bytes `0..len` of one file (device, inode), sampled: FNV-1a over the first
+/// The bytes `0..len` of one file (by inode, as [`FileId`] compares), sampled: FNV-1a over the first
 /// [`SAMPLE_SPAN`] bytes, the [`SAMPLE_SPAN`] bytes before `len` (overlapping on a short file)
 /// and `len` itself. A sample, not a digest of the whole prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Prefix {
     pub len: u64,
     pub hash: u64,
-    pub dev: u64,
     pub ino: u64,
 }
 
@@ -189,12 +209,7 @@ impl Prefix {
         let mut tail = vec![0u8; (len - from) as usize];
         read_exact_at(file, &mut tail, from).ok()?;
         let hash = fnv1a(fnv1a(fnv1a(0xcbf2_9ce4_8422_2325, &head), &tail), &len.to_le_bytes());
-        Some(Self {
-            len,
-            hash,
-            dev: id.dev,
-            ino: id.ino,
-        })
+        Some(Self { len, hash, ino: id.ino })
     }
 
     /// The file `path` names now is this one, at least `len` long, sampling as it did.
@@ -372,7 +387,7 @@ impl Stamp {
 fn gains_holds(then: Option<FileId>, now: Option<FileId>) -> bool {
     match (then, now) {
         (None, None) | (None, Some(_)) => true,
-        (Some(then), Some(now)) => (then.dev, then.ino) == (now.dev, now.ino),
+        (Some(then), Some(now)) => then.ino == now.ino,
         (Some(_), None) => false,
     }
 }
@@ -923,29 +938,27 @@ pub struct Dependencies {
     pub growing: Vec<PathBuf>,
 }
 
-/// The store file's identity, folded into each of its sessions' certificates: device, inode and
-/// birth time. Writes to a store keep its file; a store replaced by another file (a copy, a
+/// The store file's identity, folded into each of its sessions' certificates: inode and birth time. Writes to a store keep its file; a store replaced by another file (a copy, a
 /// restore) is another store whose rows nothing here has read, even when the copy holds the same
 /// bytes (so no SQLite header field tells them apart) and the filesystem reuses the freed inode
-/// (ext4 does; the birth time then differs). Where the filesystem keeps no birth time, device and
+/// (ext4 does; the birth time then differs). Where the filesystem keeps no birth time, the
 /// inode alone.
-pub(crate) fn store_birth(path: &Path) -> [u8; 32] {
-    let mut out = [0u8; 32];
+pub(crate) fn store_birth(path: &Path) -> [u8; 24] {
+    let mut out = [0u8; 24];
     let Ok(metadata) = std::fs::metadata(path) else {
         return out;
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        out[..8].copy_from_slice(&metadata.dev().to_le_bytes());
-        out[8..16].copy_from_slice(&metadata.ino().to_le_bytes());
+        out[..8].copy_from_slice(&metadata.ino().to_le_bytes());
     }
     let born = metadata
         .created()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    out[16..].copy_from_slice(&born.to_le_bytes());
+    out[8..].copy_from_slice(&born.to_le_bytes());
     out
 }
 
@@ -1496,8 +1509,6 @@ fn admitted_with(
     reads.iter().all(|entry| entry.holds(probe)).then_some(now.len)
 }
 
-pub type Update = (SessionRef, Baseline);
-
 type Key = (String, String, String);
 fn key(r: &SessionRef) -> Key {
     (
@@ -1531,7 +1542,17 @@ impl<T: Payload> Table<T> {
         self.get(r)?.admit_for(r, now, probe)
     }
 
-    /// The records of `consumer` (`T::TAG`, or a tagged instance such as one index's `fts:<id>`).
+    /// The records a consumer kept beside its own output ([`certify`]).
+    pub fn of<'a>(records: impl IntoIterator<Item = (&'a SessionRef, &'a [u8])>) -> Self {
+        Self {
+            rows: records
+                .into_iter()
+                .filter_map(|(r, record)| Some((key(r), Record::decode(record)?)))
+                .collect(),
+        }
+    }
+
+    /// The records of `consumer` (`T::TAG`) in the catalog.
     #[cfg(feature = "sqlite")]
     pub fn load(consumer: &str) -> Self {
         open().map_or_else(Self::default, |conn| Self::load_in(&conn, consumer))
@@ -1604,11 +1625,33 @@ pub(crate) fn digest(bytes: &[u8]) -> u64 {
     fnv1a(0xcbf2_9ce4_8422_2325, bytes)
 }
 
-/// Publish `payload` in the same transaction as the consumer's own SQL output. A failure,
-/// returned with its reason, must roll back both. Only a complete pass (its read set recorded)
-/// over a source still unchanged publishes, or one whose read set names its primary append-only
-/// ([`Baseline::with_reads_appended`]) and whose primary only grew; `probe` is the transaction's one, created after its
-/// passes.
+/// The record of a finished pass over `r`, or `None` when it certifies nothing: only a complete
+/// pass (its read set recorded) over a source still unchanged has one, or one whose read set names
+/// its primary append-only ([`Baseline::with_reads_appended`]) and whose primary only grew.
+/// `probe` is created after the pass. A consumer commits the record with the output it certifies.
+pub fn certify<T: Payload>(r: &SessionRef, baseline: &Baseline, payload: &T, probe: &mut Probe) -> Option<Vec<u8>> {
+    let complete = baseline
+        .stamp
+        .as_ref()
+        .is_some_and(|stamp| matches!(stamp.reads(), Some(Some(_))));
+    // A shared store's certificate is taken before the identity check: the store unchanged since
+    // the capture means the certificate describes the rows this pass read.
+    let rows = if T::BY_ROWS { probe.rows(r) } else { None };
+    let primary = probe.primary_path(r);
+    let holds = complete
+        && (unchanged_with(r, &primary, baseline, probe)
+            || admitted_with(r, &primary, baseline, Some(None), probe).is_some());
+    holds.then(|| {
+        let baseline = Baseline {
+            rows,
+            ..baseline.clone()
+        };
+        encode(VERSION, &baseline, payload)
+    })
+}
+
+/// Publish `payload` in the same transaction as the consumer's own SQL output ([`certify`]). A
+/// failure, returned with its reason, must roll back both.
 #[cfg(feature = "sqlite")]
 pub(crate) fn publish_in<T: Payload>(
     conn: &rusqlite::Connection,
@@ -1626,97 +1669,25 @@ pub(crate) fn publish_in<T: Payload>(
         "DELETE FROM source_dependencies WHERE consumer=?1 AND harness=?2 AND id=?3 AND path=?4",
         rusqlite::params![consumer, h, id, path],
     )?;
-    let complete = baseline
-        .stamp
-        .as_ref()
-        .is_some_and(|stamp| matches!(stamp.reads(), Some(Some(_))));
-    // A shared store's certificate is taken before the identity check: the store unchanged since
-    // the capture means the certificate describes the rows this pass read.
-    let rows = if T::BY_ROWS { probe.rows(r) } else { None };
-    let primary = probe.primary_path(r);
-    if complete
-        && (unchanged_with(r, &primary, baseline, probe)
-            || admitted_with(r, &primary, baseline, Some(None), probe).is_some())
-    {
-        let baseline = Baseline {
-            rows,
-            ..baseline.clone()
-        };
+    if let Some(record) = certify(r, baseline, payload, probe) {
         conn.execute(
             "INSERT INTO source_dependencies(consumer,harness,id,path,record) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![consumer, h, id, path, encode(VERSION, &baseline, payload)],
+            rusqlite::params![consumer, h, id, path, record],
         )?;
     }
     Ok(())
 }
 
-/// Invalidate old baselines before changing consumer output. Failure must prevent that output
-/// write: otherwise an older stamp could certify newer output after dependencies revert.
-#[cfg(feature = "sqlite")]
-pub fn invalidate(consumer: &str, refs: &[SessionRef]) -> anyhow::Result<()> {
-    anyhow::ensure!(!crate::env::frozen(), "the catalog is frozen");
-    if refs.is_empty() {
-        return Ok(());
+/// Publish as a SQL consumer does, on a transaction of its own.
+#[cfg(all(test, feature = "sqlite"))]
+fn update<T: Payload + Default>(consumer: &str, updates: &[(SessionRef, Baseline)]) {
+    let mut conn = open().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut probe = Probe::default();
+    for (r, baseline) in updates {
+        publish_in(&tx, consumer, r, baseline, &T::default(), &mut probe).unwrap();
     }
-    let mut conn = open().ok_or_else(|| anyhow::anyhow!("the catalog cannot be opened"))?;
-    let tx = conn.transaction()?;
-    for r in refs {
-        let (h, id, path) = key(r);
-        tx.execute(
-            "DELETE FROM source_dependencies WHERE consumer=?1 AND harness=?2 AND id=?3 AND path=?4",
-            rusqlite::params![consumer, h, id, path],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub fn invalidate(_consumer: &str, _refs: &[SessionRef]) -> anyhow::Result<()> {
-    Ok(())
-}
-
-/// Publish after a consumer whose output lives outside the catalog commits it (its payload is
-/// `T::default()`). Revalidation makes concurrent edits stale; old baselines must already have
-/// been invalidated with [`invalidate`]. SQL consumers publish atomically through `publish_in`.
-/// Each row publishes on its own: the rows returned failed, with the reason, and only their
-/// sessions are read again next pass; the rest commit together.
-#[cfg(feature = "sqlite")]
-pub fn update<T: Payload + Default>(consumer: &str, updates: &[Update]) -> Vec<(SessionRef, String)> {
-    if crate::env::frozen() {
-        return updates
-            .iter()
-            .map(|(r, _)| (r.clone(), "--frozen forbids updating source baselines".into()))
-            .collect();
-    }
-    if updates.is_empty() {
-        return Vec::new();
-    }
-    let mut failed = Vec::new();
-    let mut publish = || -> anyhow::Result<()> {
-        let mut conn = open().ok_or_else(|| anyhow::anyhow!("the catalog cannot be opened"))?;
-        let mut tx = conn.transaction()?;
-        let mut probe = Probe::default();
-        for (r, baseline) in updates {
-            let row = tx.savepoint().map_err(anyhow::Error::from).and_then(|row| {
-                publish_in(&row, consumer, r, baseline, &T::default(), &mut probe)?;
-                Ok(row.commit()?)
-            });
-            if let Err(e) = row {
-                failed.push((r.clone(), format!("{e:#}")));
-            }
-        }
-        Ok(tx.commit()?)
-    };
-    match publish() {
-        Ok(()) => failed,
-        Err(e) => updates.iter().map(|(r, _)| (r.clone(), format!("{e:#}"))).collect(),
-    }
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub fn update<T: Payload + Default>(_consumer: &str, _updates: &[Update]) -> Vec<(SessionRef, String)> {
-    Vec::new()
+    tx.commit().unwrap();
 }
 
 #[cfg(all(test, feature = "sqlite"))]

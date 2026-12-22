@@ -667,7 +667,7 @@ fn search_batch_refreshes_snapshot_in_place_and_survives_failed_refresh() {
     assert_ne!(snap3, snap2);
 
     // A failed refresh reports an error on that line while preserving snap3 for later queries.
-    let index_dir = w.cv_home.join("tantivy");
+    let index_dir = w.cv_home.join("tantivy-2");
     let moved_dir = w.cv_home.join("tantivy-moved");
     fs::rename(&index_dir, &moved_dir).unwrap();
     for failing in [
@@ -1141,7 +1141,7 @@ fn read_only_home_answers_from_the_index() {
 fn unusable_index_fails_fast_with_the_cause() {
     let w = World::new("searchbad");
     standard_corpus(&w);
-    let index = w.cv_home.join("tantivy");
+    let index = w.cv_home.join("tantivy-2");
     fs::create_dir_all(&index).unwrap();
     fs::write(index.join("meta.json"), b"{not json").unwrap();
     let started = std::time::Instant::now();

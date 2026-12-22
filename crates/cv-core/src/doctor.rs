@@ -1359,7 +1359,7 @@ pub fn collect_store_health() -> StoreHealthReport {
 
     // 3. Derived search indexes (`tantivy` FTS, `trigram`)
     let search_indexes = SearchIndexesHealth {
-        fts: inspect_index_dir(cv_cache.as_ref().map(|d| d.join("tantivy"))),
+        fts: inspect_index_dir(crate::env::fulltext_dir()),
         trigram: inspect_index_dir(cv_cache.as_ref().map(|d| d.join("trigram"))),
     };
 

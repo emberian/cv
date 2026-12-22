@@ -24,13 +24,14 @@ cv index --exact      # also build the trigram accelerator for `cv search --exac
 
 ```text
 ✦ building full-text index…
-indexed 412 session(s) → /Users/you/.clustervision/tantivy
+indexed 412 session(s) → /Users/you/Library/Caches/clustervision/tantivy-2
 ```
 
 `cv index` is incremental: it reads only new or changed sessions and reaps vanished ones.
 `--rebuild` rereads every session. A failed replacement keeps that session's previously indexed
-history available for retry. An incompatible index schema is replaced only after the complete
-replacement has been built and validated. Incomplete discovery never prunes unseen history.
+history available for retry. Incomplete discovery never prunes unseen history. What the index
+covers is recorded inside it, so losing the catalog costs no reread. A cv that lays the index out
+differently builds its own directory and leaves the other; delete the one you no longer use.
 `--if-changed` skips the pass when a stat-only probe shows no session drift.
 `--subagents` also indexes the sub-agent and workflow forest (off by default; it can add
 hundreds of MB).
@@ -61,7 +62,7 @@ or `~/.cache/clustervision/` on Linux) alongside `catalog.db`:
 
 | Index            | Subdirectory                          |
 | ---------------- | ------------------------------------- |
-| Full-text        | `<cache-dir>/tantivy/`                |
+| Full-text        | `<cache-dir>/tantivy-2/`              |
 | Trigram exact    | `<cache-dir>/trigram/`                |
 
 ## Full-text search

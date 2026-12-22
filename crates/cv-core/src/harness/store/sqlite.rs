@@ -206,7 +206,7 @@ fn scope_from(active: &std::sync::Mutex<std::sync::Weak<SnapshotCache>>) -> Read
 
 struct ColdSnapshot {
     reads: crate::source::ReadSet,
-    birth: [u8; 32],
+    birth: [u8; 24],
     created_at: std::sync::Mutex<std::time::Instant>,
     directory: std::path::PathBuf,
     directory_identity: snapshots::Identity,
@@ -1243,7 +1243,7 @@ mod tests {
         std::fs::write(&database, "owned snapshot").unwrap();
         let snapshot = ColdSnapshot {
             reads: crate::source::ReadSet::default(),
-            birth: [0; 32],
+            birth: [0; 24],
             created_at: std::sync::Mutex::new(std::time::Instant::now()),
             directory_identity: snapshots::snapshot_identity(&directory).unwrap(),
             directory: directory.clone(),

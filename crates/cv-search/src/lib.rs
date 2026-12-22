@@ -501,7 +501,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// Default location of the tantivy full-text index.
 pub fn default_tantivy_dir() -> PathBuf {
-    cache_dir().join("tantivy")
+    cv_core::env::fulltext_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Default location of the derived trigram substring index.
@@ -818,14 +818,14 @@ mod tests {
             let _scope = cv_core::env::Env::from_vars([("HOME", "/u"), ("XDG_CACHE_HOME", "/u/.cache")]).enter();
             let expected_cache = cv_core::env::cache_dir().unwrap().join("clustervision");
             assert_eq!(home_dir(), PathBuf::from("/u/.clustervision"));
-            assert_eq!(default_tantivy_dir(), expected_cache.join("tantivy"));
+            assert_eq!(default_tantivy_dir(), expected_cache.join("tantivy-2"));
             assert_eq!(default_trigram_dir(), expected_cache.join("trigram"));
         }
         {
             let _scope =
                 cv_core::env::Env::from_vars([("HOME", "/u"), ("CLUSTERVISION_HOME", "/scratch/cv-home")]).enter();
             assert_eq!(home_dir(), PathBuf::from("/scratch/cv-home"));
-            assert_eq!(default_tantivy_dir(), PathBuf::from("/scratch/cv-home/tantivy"));
+            assert_eq!(default_tantivy_dir(), PathBuf::from("/scratch/cv-home/tantivy-2"));
             assert_eq!(default_trigram_dir(), PathBuf::from("/scratch/cv-home/trigram"));
         }
         {
@@ -836,7 +836,7 @@ mod tests {
             ])
             .enter();
             assert_eq!(home_dir(), PathBuf::from("/durable/cv-home"));
-            assert_eq!(default_tantivy_dir(), PathBuf::from("/fast/cv-cache/tantivy"));
+            assert_eq!(default_tantivy_dir(), PathBuf::from("/fast/cv-cache/tantivy-2"));
             assert_eq!(default_trigram_dir(), PathBuf::from("/fast/cv-cache/trigram"));
         }
     }

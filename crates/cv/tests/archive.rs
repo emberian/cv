@@ -210,7 +210,7 @@ fn archive_frozen_search_show_pack_and_strict_port_keep_profile_twins_separate()
     let cold_hits = cold["hits"].as_array().unwrap();
     assert_eq!(cold_hits.len(), 1, "{cold}");
     let key = cold_hits[0]["session_key"].as_str().unwrap().to_owned();
-    assert!(!w.cv_home.join("tantivy/meta.json").exists());
+    assert!(!w.cv_home.join("tantivy-2/meta.json").exists());
     run(&["index"]);
     fs::remove_file(&original).unwrap();
     assert_eq!(hit("zebrafish"), key);

@@ -185,14 +185,13 @@ mod imp {
         (row_head(offset, hash, version, identity).as_ref() == Some(head) && cp.offset == head.offset()).then_some(cp)
     }
 
-    /// A row's head; a row without a device/inode identity has none and is read whole.
+    /// A row's head; a row without an inode has none and is read whole.
     fn row_head(offset: i64, hash: i64, version: String, identity: Option<String>) -> Option<MarkHead> {
-        let (dev, ino) = serde_json::from_str(&identity?).ok()?;
+        let ino = identity?.parse().ok()?;
         Some(MarkHead {
             prefix: Prefix {
                 len: offset as u64,
                 hash: hash as u64,
-                dev,
                 ino,
             },
             version,
@@ -230,7 +229,7 @@ mod imp {
                             head.prefix.hash as i64,
                             head.version,
                             text,
-                            serde_json::to_string(&(head.prefix.dev, head.prefix.ino)).ok()
+                            head.prefix.ino.to_string()
                         ])
                     }
                     None => drop.execute(params![h, i, p]),

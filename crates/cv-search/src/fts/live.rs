@@ -269,7 +269,6 @@ pub(super) struct Indexed<'a> {
 /// and, unless frozen, read them live. `refs` are top-level sessions; a folded sub-agent the
 /// index holds is answered by the index as `cv index --subagents` last saw it.
 pub(super) fn read(
-    dir: &Path,
     indexed: Option<Indexed<'_>>,
     refs: &[cv_core::SessionRef],
     live: LiveRead,
@@ -315,7 +314,7 @@ pub(super) fn read(
         }
     }
     let has_index = indexed.is_some();
-    let mut pending = plan(dir, indexed, &native, &mut suffix)?;
+    let mut pending = plan(indexed, &native, &mut suffix)?;
     let mut cut_paths: HashSet<PathBuf> = HashSet::new();
     let mut add_cut_cost = |suffix: &mut Suffix, p: &Pending| {
         suffix.cut += 1;
@@ -433,7 +432,7 @@ pub(super) fn read(
     for (backing, cost) in admitted_archived {
         let r = &backing.reference;
         let mut out = |doc| writer.add_admitted(writer.admission.document(doc)?).map(|_| ());
-        match index_session(&mut out, &f, &backing, r, 0, 0, None, Default::default(), None) {
+        match index_session(&mut out, &f, &backing, r, 0, 0, None, Default::default(), None, None) {
             Ok(_) => {
                 suffix.read += 1;
                 suffix.bytes += cost;
@@ -479,43 +478,15 @@ pub(super) fn read(
 
 /// The stale sessions of `refs`, each with where its read starts and what it costs; counts them
 /// and how far the index trails into `suffix`.
-fn plan(
-    dir: &Path,
-    indexed: Option<Indexed<'_>>,
-    refs: &[cv_core::SessionRef],
-    suffix: &mut Suffix,
-) -> Result<Vec<Pending>> {
-    let (existing, _, metadata) = match &indexed {
+fn plan(indexed: Option<Indexed<'_>>, refs: &[cv_core::SessionRef], suffix: &mut Suffix) -> Result<Vec<Pending>> {
+    let IndexedMetadata {
+        sigs: existing,
+        metadata,
+        records: dependencies,
+        ..
+    } = match &indexed {
         Some(i) => read_indexed_metadata_from(i.searcher, i.f, true).context("reading index metadata")?,
         None => Default::default(),
-    };
-    let dependencies = match indexed_consumer(&dir.join("cv-index-id"))? {
-        Some(consumer) if indexed.is_some() => cv_core::source::Table::<InIndex>::load(&consumer),
-        _ => Default::default(),
-    };
-    // Dependency rows are mutable independently of a held Tantivy reader. A replacement can
-    // publish a new baseline with the same (mtime, size), which must not certify older docs.
-    // Check *after* loading the rows: a later commit cannot alter this owned table; a commit
-    // before/during the load makes the held coverage conservatively stale. Delete opstamps
-    // matter too: segment IDs alone would miss deletion-only commits.
-    let dependencies = if let Some(indexed) = &indexed {
-        let current = indexed
-            .searcher
-            .index()
-            .load_metas()
-            .context("checking query snapshot authority")?;
-        let segments: std::collections::BTreeMap<_, _> = current
-            .segments
-            .iter()
-            .map(|segment| (segment.id(), segment.delete_opstamp()))
-            .collect();
-        if &segments == indexed.searcher.generation().segments() {
-            dependencies
-        } else {
-            Default::default()
-        }
-    } else {
-        dependencies
     };
     let reader = (suffix.live != LiveRead::Frozen).then(cv_core::resume::Reader::default);
     let mut probe = cv_core::source::Probe::default();
@@ -667,6 +638,7 @@ fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> 
             None,
             job.prov.clone(),
             from,
+            None,
         )
     };
     let mut resumed = None;
