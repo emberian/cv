@@ -709,18 +709,22 @@ fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> 
         Ok(())
     };
     let pass = |out: &mut DocOut<'_>, from| {
-        index_session(
-            out,
-            f,
-            adapter.as_ref(),
-            &job.r,
-            job.mtime,
-            job.size,
-            None,
-            job.prov.clone(),
-            from,
-            None,
-        )
+        contained(|| {
+            #[cfg(test)]
+            assert!(PANICS_ON.lock().unwrap().as_ref() != Some(&job.r.path));
+            index_session(
+                out,
+                f,
+                adapter.as_ref(),
+                &job.r,
+                job.mtime,
+                job.size,
+                None,
+                job.prov.clone(),
+                from,
+                None,
+            )
+        })
     };
     let mut resumed = None;
     let mut result = match &p.from {

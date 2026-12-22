@@ -39,7 +39,8 @@ differently builds its own directory and leaves the other; delete the one you no
 Every session's sub-agents and workflow agents are indexed with it ([how they show](#sub-agents)).
 
 A session that cannot be read (changed twice during the pass, or a failed read) keeps its last
-committed searchable revision, if any; `cv index` warns with the count and exits 0. `--json` lists each with its reason;
+committed searchable revision, if any; `cv index` warns with the count and exits 0. The next pass
+tries it again, unless cv itself failed on it: then once it changes, or with a newer cv or `--rebuild`. `--json` lists each with its reason;
 `--strict` exits 1. A persisted tool output it cannot open is dropped with a note; the session is
 still indexed.
 

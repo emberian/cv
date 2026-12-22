@@ -51,10 +51,12 @@ mod live;
 mod prepared;
 mod staging;
 mod sweep;
+mod unread;
 pub use live::{BadLiveBytes, Budget, LiveRead, Suffix, LIVE_BYTES_VAR};
 pub use prepared::{IndexedAnswer, PreparedIndex, QueryWork};
 use staging::DocumentBatch;
 use sweep::*;
+use unread::{Fault, Unread};
 
 #[cfg(test)]
 use crate::ingest::text::PREVIEW_CHARS;
@@ -65,6 +67,7 @@ use crate::ingest::{Admission, Writer};
 use crate::refresh::Coverage;
 use crate::Hit;
 use anyhow::{Context, Result};
+use cv_core::contained::{contained, Panicked};
 use cv_core::scan::{ceil_char, floor_char};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -446,8 +449,10 @@ fn index_pass(
         let swept = sweep_all(dir, rebuild, background);
         Coverage::end(dir, &swept);
         let (swept, refs) = swept?;
+        let left_alone = swept.left_alone;
         let indexed = report(swept, rebuild, strict)?;
-        if default_index && indexed.errors == 0 {
+        // Every error left here is a session that could not be read ([`report`]).
+        if default_index && indexed.errors == left_alone {
             index_changed_heads_locked(&cv_core::state::hub::HubStore::default_hub()?, dir)?;
         }
         Ok((indexed, refs))
@@ -606,7 +611,7 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     };
     let (index, f) = open_or_create(dir)?;
     let mut writer = open_writer(&index, 60_000_000)?;
-    let mut state = PlanState::load(&index, &f)?;
+    let mut state = PlanState::load(dir, &index, &f)?;
     let ran = run_fed(&mut writer, &f, available_workers(), move |feed| {
         let top = cv_core::events::Provenance::default();
         let mut ids = HashSet::new();
@@ -653,7 +658,7 @@ pub fn index_sessions(dir: &Path, refs: impl AsRef<[cv_core::SessionRef]>, rebui
 }
 
 /// A session a sweep could not read, and why.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Unreadable {
     pub id: String,
     pub harness: String,
@@ -707,7 +712,7 @@ fn report(swept: Swept, rebuild: bool, strict: bool) -> Result<Indexed> {
     );
     if let Some(first) = swept.unreadable.first() {
         let summary = format!(
-            "{unread} session(s) could not be indexed this pass and are retried by the next (first: {} ({}): {})",
+            "{unread} session(s) could not be indexed this pass; each is tried again by the next, or, where cv itself failed on it, when it changes (first: {} ({}): {})",
             first.id, first.harness, first.reason
         );
         anyhow::ensure!(!strict, "index incomplete: {summary}");
@@ -741,6 +746,8 @@ pub(crate) struct Swept {
     first_error: Option<String>,
     /// Sessions that could not be read, of [`Self::errors`].
     pub unreadable: Vec<Unreadable>,
+    /// Of those, the ones not tried because an earlier pass failed on the same source ([`Unread`]).
+    left_alone: usize,
     /// Sessions reaped because their files are gone.
     pub removed: usize,
     /// Indexed sessions kept because their store is gone, not they from it.
@@ -1023,6 +1030,7 @@ fn sweep_refs_after(
                 unchanged: plan.unchanged,
                 absent: plan.absent,
                 errors: plan.unreadable.len(),
+                left_alone: plan.left_alone,
                 unreadable: plan.unreadable,
                 ..Default::default()
             });
@@ -1039,7 +1047,9 @@ fn sweep_refs_after(
         missing,
         absent,
         mut unreadable,
+        left_alone,
     } = plan;
+    let mut unread = Unread::load(dir);
     // Newest first, in batches that each leave a whole index: what a cut pass has read is what a
     // search most likely means, and the next pass goes on from there.
     jobs.sort_by_key(|j| std::cmp::Reverse(j.r.updated_at.and_then(|t| t.timestamp_nanos_opt()).unwrap_or(j.mtime)));
@@ -1053,6 +1063,7 @@ fn sweep_refs_after(
         }
         let rest = jobs.split_off(jobs.len().min(BATCH));
         ran.absorb(run_jobs(&mut writer, &f, std::mem::replace(&mut jobs, rest))?);
+        unread.update(dir, &ran.completed, std::mem::take(&mut ran.faults));
         if !jobs.is_empty() {
             compact(dir, &index, &mut writer)?;
         }
@@ -1081,6 +1092,7 @@ fn sweep_refs_after(
         errors: ran.errors + unreadable.len(),
         first_error: ran.first_error,
         unreadable,
+        left_alone,
         #[cfg(test)]
         observed: ran.observed.finished(&writer.admission),
     })
@@ -1101,6 +1113,7 @@ struct SweepPlan {
     missing: Vec<String>,
     absent: Vec<AbsentStore>,
     unreadable: Vec<Unreadable>,
+    left_alone: usize,
 }
 
 struct SweepPlanner<'a> {
@@ -1129,6 +1142,7 @@ impl SweepPlanner<'_> {
         let Self {
             index,
             f,
+            dir,
             refs,
             rebuild,
             rebuilt,
@@ -1136,7 +1150,7 @@ impl SweepPlanner<'_> {
             background,
             ..
         } = *self;
-        let mut state = PlanState::load(index, f)?;
+        let mut state = PlanState::load(dir, index, f)?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<Job> = Vec::new();
         let mut unchanged = 0;
@@ -1145,7 +1159,13 @@ impl SweepPlanner<'_> {
         let (folded_candidates, unlisted) = forest(refs);
         let mut unreadable: Vec<Unreadable> = Vec::new();
         let mut unreadable_seen: HashSet<(cv_core::Harness, PathBuf)> = HashSet::new();
+        // A session whose agents could not be listed names itself: none of them is known to be gone.
+        let whole: HashSet<&Path> = refs.iter().map(|r| r.path.as_path()).collect();
+        let mut unlisted_forests: HashSet<String> = HashSet::new();
         for err in unlisted {
+            if whole.contains(err.path.as_path()) {
+                unlisted_forests.insert(err.id.clone());
+            }
             // Retain any last-good indexed revision of an unreadable sub-agent rather
             // than mistaking it for a vanished file.
             seen.insert(cv_core::SessionRef::new(&err.id, err.harness, &err.path).session_selector());
@@ -1175,6 +1195,8 @@ impl SweepPlanner<'_> {
             unchanged += usize::from(fts_fresh);
             jobs.extend(job);
         }
+        let left_alone = state.left_alone.len();
+        unreadable.append(&mut state.left_alone);
         let mut missing = if prune_missing {
             state
                 .existing
@@ -1192,6 +1214,10 @@ impl SweepPlanner<'_> {
         // A store of many sessions that was listed says itself which of them are gone.
         let listed: HashSet<&Path> = refs.iter().map(|r| r.path.as_path()).collect();
         missing.retain(|id| {
+            let parent = state.metadata.get(id).and_then(|m| m.parent_id.as_ref());
+            if parent.is_some_and(|parent| unlisted_forests.contains(parent)) {
+                return false;
+            }
             let Some(indexed) = state.metadata.get(id).map(|m| &m.session) else {
                 return true;
             };
@@ -1223,6 +1249,7 @@ impl SweepPlanner<'_> {
             missing,
             absent,
             unreadable,
+            left_alone,
         })
     }
 }
@@ -1252,11 +1279,14 @@ struct PlanState {
     event_sync: cv_core::events::SyncTable,
     affordances: cv_core::catalog::AffordanceTable,
     dependencies: cv_core::source::Table<InIndex>,
+    unread: Unread,
+    /// The sessions `unread` kept from being planned.
+    left_alone: Vec<Unreadable>,
     probe: cv_core::source::Probe,
 }
 
 impl PlanState {
-    fn load(index: &Index, f: &Fields) -> Result<Self> {
+    fn load(dir: &Path, index: &Index, f: &Fields) -> Result<Self> {
         let IndexedMetadata {
             sigs: existing,
             metadata,
@@ -1271,6 +1301,8 @@ impl PlanState {
             event_sync: cv_core::events::SyncTable::load(),
             affordances: cv_core::catalog::AffordanceTable::load(),
             dependencies,
+            unread: Unread::load(dir),
+            left_alone: Vec::new(),
             probe: cv_core::source::Probe::default(),
         })
     }
@@ -1284,8 +1316,9 @@ impl PlanState {
             event_sync,
             affordances,
             dependencies,
+            unread,
+            left_alone,
             probe,
-            ..
         } = self;
         let source = probe.snapshot_with_rows(r);
         let Freshness {
@@ -1304,6 +1337,10 @@ impl PlanState {
             && !events
             && (prov.parent_id.is_some() || is_pack || affordances.counts_with_probe(r, &source, probe).is_some())
         {
+            return (fts_fresh, None);
+        }
+        if let Some(why) = unread.of(&r.session_selector(), (mtime, size)).filter(|_| !force) {
+            left_alone.push(why.clone());
             return (fts_fresh, None);
         }
         let job = Job {
@@ -1453,10 +1490,12 @@ fn job_out(
     };
     // A resume the adapter declines touched nothing: read the session whole instead.
     let resumed = match &from {
-        Some(cp) => job_pass(&job, f, adapter, Some(cp)).transpose(),
+        Some(cp) => contained(|| job_pass(&job, f, adapter, Some(cp))).transpose(),
         None => None,
     };
-    let whole = |job: &Job| job_pass(job, f, adapter, None).and_then(|p| p.context("a whole pass never declines"));
+    let whole = |job: &Job| {
+        contained(|| job_pass(job, f, adapter, None)).and_then(|p| p.context("a whole pass never declines"))
+    };
     let mut failure_source = job.source.clone();
     let mut result = resumed.unwrap_or_else(|| whole(&job));
     // A source that changed under the pass (a writer, a rewrite) is retried once, whole; the
@@ -1582,6 +1621,12 @@ static REPLAY_FAILURE: std::sync::Mutex<Option<(PathBuf, usize)>> = std::sync::M
 /// Tests: runs before each pass over this resume source; an error it returns is that pass's.
 #[cfg(test)]
 type BeforePass = Box<dyn FnMut(&std::path::Path) -> Result<()> + Send>;
+/// The transcript whose reads panic, and how often one did.
+#[cfg(test)]
+static PANICS_ON: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static PANICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 static BEFORE_PASS: std::sync::Mutex<Option<(PathBuf, BeforePass)>> = std::sync::Mutex::new(None);
 
@@ -1632,6 +1677,11 @@ fn job_pass(
     from: Option<&cv_core::stream::Checkpoint>,
 ) -> Result<Option<JobPass>> {
     let first = from.and_then(|cp| cp.messages()).unwrap_or(0);
+    #[cfg(test)]
+    if PANICS_ON.lock().unwrap().as_ref() == Some(&job.r.path) {
+        PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("zqfault\nin the reader");
+    }
     #[cfg(test)]
     if let Some((source, hook)) = BEFORE_PASS.lock().unwrap().as_mut() {
         if *source == adapter.resume_source(&job.r) {
@@ -1858,7 +1908,16 @@ pub(crate) fn forest(
 ) {
     let (mut agents, mut unreadable) = (Vec::new(), Vec::new());
     for r in refs {
-        let (found, errors) = cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions);
+        let listed = contained(|| Ok(cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions)));
+        let (found, errors) = listed.unwrap_or_else(|error| {
+            let unlisted = cv_core::UnreadableAgent {
+                id: r.id.clone(),
+                harness: r.harness,
+                path: r.path.clone(),
+                reason: format!("{error:#}"),
+            };
+            (Vec::new(), vec![unlisted])
+        });
         agents.extend(found.into_iter().map(|agent| {
             let prov = cv_core::events::Provenance {
                 parent_id: Some(r.id.clone()),
@@ -3145,6 +3204,7 @@ fn pass_needed_with_catalog(dir: &Path, refs: &[cv_core::SessionRef], check_cata
     let check_derived = check_catalog && !cv_core::env::frozen();
     let event_sync = check_derived.then(cv_core::events::SyncTable::load);
     let affordances = check_derived.then(cv_core::catalog::AffordanceTable::load);
+    let unread = Unread::load(dir);
     let mut probe = cv_core::source::Probe::default();
     let top = cv_core::events::Provenance::default();
     let (agents, unlisted) = forest(refs);
@@ -3167,6 +3227,9 @@ fn pass_needed_with_catalog(dir: &Path, refs: &[cv_core::SessionRef], check_cata
         live_ids.insert(r.session_selector());
         let source = probe.snapshot(r);
         if !landable(sig(source.primary)) {
+            continue;
+        }
+        if unread.of(&r.session_selector(), sig(source.primary)).is_some() {
             continue;
         }
         let stale = !Freshness::of(&existing, &metadata, &dependencies, &mut probe, r, prov, &source).fresh
@@ -10395,6 +10458,56 @@ mod tests {
         let swept = sweep(&dir, refs, false).unwrap();
         assert_eq!((swept.changed, swept.errors), (1, 0), "a later pass retries it");
         assert_eq!(text_search(&dir, "zqrewritten", 10).unwrap().len(), 1);
+    }
+
+    /// A panic in one session's read is that session's error, in one line: the pass indexes the others,
+    /// newer and older, and later passes leave it alone until its source changes.
+    #[test]
+    fn a_session_whose_read_panics_fails_alone_and_is_left_alone_until_it_changes() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let paths = ["one", "bad", "two"].map(|id| write_claude(&sdir, id, &format!("zqheld in {id}")));
+        let refs: Vec<_> = ["one", "bad", "two"]
+            .iter()
+            .zip(&paths)
+            .map(|(id, path)| sref(id, id, path.clone()))
+            .collect();
+        let bad = PathBuf::from(&paths[1]);
+        let reads = || PANICS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        *PANICS_ON.lock().unwrap() = Some(bad.clone());
+        let held = || text_search_indexed(&dir, "zqheld", 10).unwrap().len();
+
+        let first = sweep(&dir, refs.clone(), false).unwrap();
+        assert_eq!((first.changed, first.errors, first.left_alone), (2, 1, 0));
+        let reason = &first.unreadable[0].reason;
+        assert!(
+            reason.contains("fts.rs") && reason.contains("zqfault in the reader"),
+            "{reason}"
+        );
+        assert_eq!((held(), reads()), (2, 1));
+
+        let second = sweep(&dir, refs.clone(), false).unwrap();
+        assert_eq!(
+            (second.changed, second.unchanged, second.errors, second.left_alone),
+            (0, 2, 1, 1)
+        );
+        assert_eq!((&second.unreadable[0].reason, reads()), (reason, 0));
+        assert_eq!(pass_needed_over(&dir, &refs), Some(false));
+        sweep(&dir, refs.clone(), true).unwrap();
+        assert_eq!(reads(), 1, "a rebuild tries it");
+
+        write_claude(&sdir, "bad", "zqheld in bad, which has grown");
+        assert_eq!(pass_needed_over(&dir, &refs), Some(true));
+        assert_eq!((sweep(&dir, refs.clone(), false).unwrap().errors, reads()), (1, 1));
+        // Live reads beside the index fail on it alone too.
+        let live = search_suffixed(&dir, "zqheld", 10, Default::default(), LiveRead::All, &refs).unwrap();
+        assert_eq!((live.hits.len(), live.suffix.unread()), (2, 1));
+
+        *PANICS_ON.lock().unwrap() = None;
+        write_claude(&sdir, "bad", "zqheld in bad, which has grown and reads well");
+        let mended = sweep(&dir, refs, false).unwrap();
+        assert_eq!((mended.changed, mended.errors, held()), (1, 0, 3));
+        assert!(Unread::load(&dir).of("bad", (0, 0)).is_none());
     }
 
     #[test]

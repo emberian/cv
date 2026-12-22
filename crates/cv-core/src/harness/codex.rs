@@ -1132,7 +1132,7 @@ fn scan(path: &Path) -> Result<SessionRef> {
 /// an unchanged rollout costs a stat, a grown one the appended records.
 fn cached_metadata(path: &Path) -> Result<Option<SessionRef>> {
     crate::discover_cache::cached_scan_continued(path, LISTING, |from| {
-        let (reference, checkpoint) = scan_at(path, from)?;
+        let (reference, checkpoint) = crate::contained::contained(|| scan_at(path, from))?;
         let continuation = checkpoint.and_then(|checkpoint| {
             let head = crate::resume::MarkHead::of(path, &checkpoint, LISTING)?;
             Some(crate::discover_cache::ScanContinuation {

@@ -155,6 +155,8 @@ pub(super) struct Ran {
     pub(super) first_error: Option<String>,
     /// Sessions whose read failed: their last good indexed revisions remain available and stale.
     pub(super) unreadable: Vec<Unreadable>,
+    /// Those whose read panicked, to be left alone until they change.
+    pub(super) faults: Vec<(String, Fault)>,
     /// Sessions whose FTS docs were rewritten.
     pub(super) changed: usize,
     /// Committed identities used to avoid forcing early decoded sessions twice on rebuild.
@@ -171,6 +173,7 @@ impl Ran {
         self.errors += next.errors;
         self.first_error = self.first_error.take().or(next.first_error);
         self.unreadable.extend(next.unreadable);
+        self.faults.extend(next.faults);
         self.changed += next.changed;
         self.completed.extend(next.completed);
         self.resumed += next.resumed;
@@ -459,11 +462,17 @@ pub(super) fn run_fed(
                         }
                     }
                     Out::Failed { job, err, transient } => {
-                        ran.unreadable.push(Unreadable {
+                        let why = Unreadable {
                             id: job.r.id.clone(),
                             harness: job.r.harness.to_string(),
                             reason: cv_core::ir::truncate(&format!("{err:#}"), 512),
-                        });
+                        };
+                        if err.is::<Panicked>() && !transient {
+                            let at = (job.mtime, job.size);
+                            let fault = Fault { at, why: why.clone() };
+                            ran.faults.push((job.r.session_selector(), fault));
+                        }
+                        ran.unreadable.push(why);
                         // A failed pass never reaches the writer: keep its last committed
                         // body and stale dependency baseline, regardless of failure cause.
                         if job.mark.is_some() {

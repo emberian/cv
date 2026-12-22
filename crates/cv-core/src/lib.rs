@@ -18,6 +18,7 @@ pub mod bus;
 pub mod catalog;
 pub mod compaction;
 pub mod config;
+pub mod contained;
 pub mod context;
 pub mod coverage;
 pub mod uncompact;
@@ -335,7 +336,7 @@ fn discover_all_with_catalog(mut catalog: Option<catalog::Reader>) -> DiscoveryI
         }
         let before = catalog::capture_primary_reads_from(a, &known);
         drop(known); // Retain source guards, not a second fleet of metadata, during discovery.
-        match a.discover() {
+        match contained::contained(|| a.discover()) {
             Ok(found) => (h, roots, Some(found), before),
             Err(e) => {
                 eprintln!("cv: discover failed for {h}: {e:#}");

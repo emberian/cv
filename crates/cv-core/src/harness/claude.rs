@@ -1947,7 +1947,7 @@ fn cached_metadata(path: &Path) -> Result<Option<SessionRef>> {
         reads.record(segment);
     }
     crate::discover_cache::cached_scan_continued_with_reads(path, metadata::LAYER, reads, |from| {
-        let (reference, checkpoint, deps) = scan_at(path, from)?;
+        let (reference, checkpoint, deps) = crate::contained::contained(|| scan_at(path, from))?;
         let continuation = checkpoint.and_then(|checkpoint| {
             let head = crate::resume::MarkHead::of(path, &checkpoint, metadata::LAYER)?;
             let mut dependencies = crate::source::ReadSet::default();
@@ -1971,6 +1971,8 @@ fn scan(path: &Path) -> Result<SessionRef> {
 
 /// The scan from `from`, and the distinct predecessor segment files consulted before `path`.
 fn scan_at(path: &Path, from: Option<&Checkpoint>) -> Result<(SessionRef, Option<Checkpoint>, Vec<PathBuf>)> {
+    #[cfg(test)]
+    assert!(!path.to_string_lossy().contains("zqpanics"), "a scan that fails");
     let read = jsonl::Read::open(path)?;
     let source = read.source();
     let (prefix_runs, tail_start) = chain::prefix_and_tail(path);
@@ -4332,6 +4334,32 @@ mod tests {
             coordinator.content = vec![Block::from_text(wrapped.clone().into() )];
             assert_eq!(ROOTLESS.delivered_body(&coordinator, &wrapped), Some("ship wave 2"));
         }
+    }
+
+    /// A panic while one transcript is listed leaves the others listed, sessions and sub-agents.
+    #[test]
+    fn a_listing_that_panics_on_one_transcript_names_it_and_lists_the_rest() {
+        let world = crate::test_world("claude-listing-fault");
+        let turn =
+            |id: &str| serde_json::json!({"type":"user","sessionId":id,"message":{"role":"user","content":"hi"}});
+        let good = world.write_session("good", &[turn("good")]);
+        world.write_session("zqpanics", &[turn("zqpanics")]);
+        let agents = world.proj.join("good/subagents");
+        fs::create_dir_all(&agents).unwrap();
+        for id in ["agent-fine", "agent-zqpanics"] {
+            fs::write(agents.join(format!("{id}.jsonl")), format!("{}\n", turn(id))).unwrap();
+        }
+        let listed = crate::discover_all_inventory();
+        assert_eq!(listed.refs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["good"]);
+        assert_eq!(listed.errors, 1);
+        let r = SessionRef::new("good", Harness::Claude, &good);
+        let (agents, faults) = crate::subagent_tree_lossy_of(&r, crate::SubagentDemand::Sessions);
+        assert_eq!(agents.iter().map(AgentRef::agent_id).collect::<Vec<_>>(), ["fine"]);
+        assert_eq!(faults.len(), 1);
+        assert!(
+            faults[0].id == "agent-zqpanics" && faults[0].reason.contains("a scan that fails"),
+            "{faults:?}"
+        );
     }
 
     #[test]
