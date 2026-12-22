@@ -63,6 +63,8 @@ pub use emit::emit;
 pub(crate) use emit::emit_staged;
 mod lifecycle;
 #[cfg(feature = "sqlite")]
+mod live;
+#[cfg(feature = "sqlite")]
 mod merge;
 #[cfg(feature = "sqlite")]
 mod native;
@@ -560,6 +562,16 @@ impl Adapter for Antigravity {
                     .map(|desc| desc.path)
             })
         })
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_affordances(&self, r: &SessionRef) -> Result<Vec<crate::affordance::Affordance>> {
+        live::affordances(r)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_sessions(&self) -> Result<Vec<String>> {
+        live::sessions(&self.roots)
     }
 
     fn has_subagent_forest(&self) -> bool {

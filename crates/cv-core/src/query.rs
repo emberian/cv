@@ -124,7 +124,11 @@ pub const HAS_FLAGS: &[(&str, &str, Cost)] = &[
         "wrote or holds a todo list / plan, or switched plan mode",
         Cost::Counted,
     ),
-    ("goal", "set or holds a standing goal", Cost::Counted),
+    (
+        "goal",
+        "set or holds a standing goal, as its transcript tells (`cv ls --now` reads the goals Codex keeps apart)",
+        Cost::Counted,
+    ),
     (
         "schedule",
         "created, holds or was fired by a cron job, wakeup or loop",

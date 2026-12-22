@@ -13,6 +13,7 @@ pub(crate) mod doctor;
 pub(crate) mod events;
 pub(crate) mod formats;
 pub(crate) mod hooks;
+pub(crate) mod now;
 pub(crate) mod overview;
 pub(crate) mod pack;
 pub(crate) mod place;

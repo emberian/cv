@@ -820,6 +820,21 @@ pub trait Adapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// What the harness's live stores say of `r` at this moment: the turn it is in, its goal, the
+    /// messages waiting for it, what was remembered of it. Unlike [`Self::store_affordances`]
+    /// these change without the transcript, so nothing counts, indexes, exports or keeps them:
+    /// [`crate::affordance::live`] reads them when someone looks. A row names its store and when
+    /// that store last wrote it. Default: the harness keeps none that cv reads.
+    fn live_affordances(&self, _r: &SessionRef) -> anyhow::Result<Vec<crate::affordance::Affordance>> {
+        Ok(Vec::new())
+    }
+
+    /// The ids of the sessions those stores name as having something open, however long ago their
+    /// transcripts changed. Default: none.
+    fn live_sessions(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The affordances the session's own harness bag records once per session (a permission
     /// mode, a todo state, a ruleset), in the order [`crate::affordance::session_rows`] lists them
     /// after the shared mode row. Default: the bag records none.

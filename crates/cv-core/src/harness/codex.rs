@@ -41,6 +41,8 @@ mod emit;
 mod hook;
 mod legacy;
 mod lifecycle;
+#[cfg(feature = "sqlite")]
+mod live;
 mod record;
 pub use emit::emit;
 pub(crate) use emit::emit_staged;
@@ -341,6 +343,16 @@ impl Adapter for Codex {
     /// byte prefix is not a logical prefix.
     fn append_only(&self, r: &SessionRef) -> bool {
         r.path.extension().is_some_and(|e| e == "jsonl")
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_affordances(&self, r: &SessionRef) -> Result<Vec<crate::affordance::Affordance>> {
+        live::affordances(r)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_sessions(&self) -> Result<Vec<String>> {
+        live::sessions(&self.roots)
     }
 
     fn has_subagent_forest(&self) -> bool {

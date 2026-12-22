@@ -1147,6 +1147,15 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     .is_ok()
 }
 
+/// [`table_exists`] for a reader that must tell an unreadable database from one without the table.
+pub(crate) fn holds_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
 /// Every file in a store directory: name, inode, size, mtime and bytes (`-shm` included).
 #[cfg(test)]
 pub(crate) fn store_state(dir: &Path) -> Vec<(std::ffi::OsString, u64, u64, std::time::SystemTime, Vec<u8>)> {

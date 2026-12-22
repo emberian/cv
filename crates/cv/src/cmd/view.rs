@@ -40,6 +40,8 @@ pub(super) enum KindView {
     /// `plan`, `schedule`, `background_job`, … (or `affordances`, all of them): the affordance rows
     /// (`cv_core::affordance`, `docs/design/AFFORDANCES.md`).
     Affordances(std::collections::HashSet<cv_core::affordance::Kind>),
+    /// `now`: what the harness's live stores say the session is doing (`cv_core::affordance::live`).
+    Now,
 }
 
 pub(super) fn parse_kinds(spec: &str) -> Result<KindView> {
@@ -51,6 +53,7 @@ pub(super) fn parse_kinds(spec: &str) -> Result<KindView> {
         Context,
         Files,
         Affordances,
+        Now,
     }
     const SAID: [&str; 2] = ["prompt", "answer"];
     const SEAMS: [&str; 2] = ["compaction_boundary", "compaction_summary"];
@@ -58,7 +61,7 @@ pub(super) fn parse_kinds(spec: &str) -> Result<KindView> {
     let words: Vec<&str> = cv_core::affordance::Kind::ALL.iter().map(|k| k.as_str()).collect();
     let accepted = format!(
         "`--kind` takes `overview`, `prompt,answer` (what the person said), \
-         `compaction_boundary,compaction_summary` (the compaction seams), `context` (recorded usage), `files` (reads, writes and edits), or affordances: {} (`affordances` is all of them)",
+         `compaction_boundary,compaction_summary` (the compaction seams), `context` (recorded usage), `files` (reads, writes and edits), `now` (what it is doing, by its harness's live stores), or affordances: {} (`affordances` is all of them)",
         words.join(",")
     );
     let family = |k: &str| {
@@ -72,6 +75,8 @@ pub(super) fn parse_kinds(spec: &str) -> Result<KindView> {
             Some(Family::Files)
         } else if SEAMS.contains(&k) {
             Some(Family::Compactions)
+        } else if k == "now" {
+            Some(Family::Now)
         } else if k == "affordances" || cv_core::affordance::Kind::parse(k).is_some() {
             Some(Family::Affordances)
         } else {
@@ -92,6 +97,7 @@ pub(super) fn parse_kinds(spec: &str) -> Result<KindView> {
         [Family::Compactions] => Ok(KindView::Compactions),
         [Family::Context] => Ok(KindView::Context),
         [Family::Files] => Ok(KindView::Files),
+        [Family::Now] => Ok(KindView::Now),
         [Family::Affordances] => Ok(KindView::Affordances(
             cv_core::affordance::parse_kinds(&kinds).expect("every word checked above"),
         )),
@@ -152,8 +158,17 @@ fn format_affordance_row(a: &cv_core::affordance::Affordance) -> String {
         .map(|t| crate::util::fmt_local(t, "%Y-%m-%d %H:%M"))
         .unwrap_or_else(|| "----------------".into());
     let tool = a.tool.as_deref().map(|t| format!("  {t}")).unwrap_or_default();
+    let status = a
+        .status
+        .as_deref()
+        .map(|s| format!("  [{}]", sanitize_line(s)))
+        .unwrap_or_default();
+    let written = a
+        .as_of
+        .map(|t| format!("  (written {})", crate::util::fmt_local(t, "%Y-%m-%d %H:%M")))
+        .unwrap_or_default();
     let mut out = format!(
-        "{at} {ts}  {}/{}{}  {}\n",
+        "{at} {ts}  {}/{}{}{status}  {}{written}\n",
         a.kind.as_str(),
         a.action,
         sanitize_line(&tool),
@@ -449,6 +464,24 @@ pub(crate) fn cmd_show(
                 };
                 print_affordances(&r, adapter.as_ref(), &kinds, win, json)
             }
+            KindView::Now => {
+                if selector || window.max_bytes.is_some() || pre_compaction.is_some() {
+                    return usage("`--kind now` reads the harness's live stores, not messages; drop the window flags");
+                }
+                if super::place::current().is_some() {
+                    return usage("`--kind now` reads this machine's live stores; drop the place flags");
+                }
+                let rows = cv_core::affordance::live::now(adapter.as_ref(), &r)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    return Ok(());
+                }
+                if rows.is_empty() {
+                    println!("no live store of {} says anything of {}", r.harness, short_id(&r.id));
+                }
+                rows.iter().for_each(|row| print!("{}", format_affordance_row(row)));
+                Ok(())
+            }
             KindView::Context => {
                 let win = KindWindow {
                     pre_compaction: pre_compaction_span(&r, adapter.as_ref(), pre_compaction)?,
@@ -487,7 +520,16 @@ pub(crate) fn cmd_show(
     if let Some(sub) = &sub {
         print_subagent_banner(sub);
     }
-    render_text(adapter.as_ref(), &r, range, window.max_bytes)
+    render_text(adapter.as_ref(), &r, range, window.max_bytes)?;
+    // The transcript ends at its last record; what is under way or waiting comes after it.
+    if super::place::current().is_none() {
+        let open = super::now::open_rows(adapter.as_ref(), &r);
+        if !open.is_empty() {
+            println!("── now ──");
+            super::now::print_rows(&open, "");
+        }
+    }
+    Ok(())
 }
 
 fn pre_compaction_span(

@@ -128,6 +128,15 @@ pub(crate) fn data_schema_json() -> Value {
             "nulls": "all keys remain present: unknown or inapplicable values are null; index and kind are always present. Empty selection or no usable records returns []",
             "windows": "CLI first/last/range and API first/last/start-end select projected rows; around=N|ID selects an original message index or ID with context rows on either side (default 5). API start/end is half-open; mixed selectors are rejected",
         },
+        "live_row": {
+            "description": "one row of `show --kind now --json`, of `now` in `ls --now --json`, and of `now` in lanes and doctor: an affordance row a harness's live store gave when cv looked",
+            "keys": ["kind", "action", "timestamp", "tool", "summary", "items", "status", "as_of", "source"],
+            "kind": ["activity", "goal", "queued", "schedule"],
+            "status": "the state in the harness's own word (running, busy, idle, waiting, active, paused, …); absent when the store records none",
+            "as_of": "when the store last wrote it. A dead writer's last word stays: this is not evidence that it still holds",
+            "timestamp": "since when: the turn, goal or oldest waiting message began",
+            "tool": "the store it was read from",
+        },
         "file_touch": {
             "description": "one row of `show --kind files --json` or GET /api/session/{harness}/{id}/files; both return arrays in transcript order",
             "keys": ["msg_idx", "timestamp", "op", "path", "tool", "tool_use_id", "succeeded", "lines_changed", "verification"],
@@ -171,6 +180,7 @@ pub(crate) fn data_schema_json() -> Value {
             "endpoint_source": ["state", "transcript"],
             "tasks": "with --tasks: [{id, title, state, last_note?, last_ts}] the endpoint holds (assignee), newest first",
             "lineage": "optional {ancestors?, descendants?} multi-generation cross-session LineageEdge graph from state.db",
+            "now": "optional live_row array: what is open in the harness's live stores for a lane with a session of its own, unfinished lanes only",
             "parent_id": "with --recent or --follow: the session whose forest the lane belongs to",
             "follow": "--follow emits initial and changed rows as NDJSON, adding parent_id, parent_harness, parent_path; duration-only changes are suppressed",
         },

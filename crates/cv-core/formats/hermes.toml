@@ -94,4 +94,6 @@ env = "HERMES_HOME"
 "an index or copy of the sessions cv reads from their own store" = [
   "state.db#messages_fts*", "state.db#conversation_generations", "backups",
 ]
-"says something about agents, and cv does not read it yet" = ["memories", "cron", "state.db#async_delegations"]
+"about agents, and holding nothing on the machine this was written on: not read until there is something to read against" = [
+  "memories", "cron", "state.db#async_delegations",
+]

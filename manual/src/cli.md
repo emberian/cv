@@ -183,6 +183,8 @@ cv ls --asc --limit 80        # the newest 80, printed oldest-first: the corpus 
 cv ls -q "harness:claude msgs>=50"
 cv ls --json                  # the same rows as one JSON array
 cv ls --json --enrich         # + display_title and git per row
+cv ls --now                   # what is under way: each session's turn, goal and queued messages
+cv ls --now --harness codex --json
 ```
 
 ```text
@@ -199,6 +201,14 @@ Spans are local time; an untitled row shows its cwd. `--asc` flips order, not me
 `--json` keeps `title` **raw**. `--enrich` parses one transcript per row to add `git` (the branch
 it ran on) and `display_title` (`title`, else the first real user prompt, skipping injected
 context; `null` if neither), or `enrich_error`.
+
+`--now` keeps the sessions under way and prints what their harness's own live stores say of each
+(`now` in `--json`): `activity` (in a turn, idle, waiting), `goal`, `queued` messages and `schedule`, for Codex,
+Claude Code and Antigravity. `status` is the harness's word and `as_of` is when its store last
+wrote it, which is not a promise that it still holds: a process that dies says nothing more. A
+session is under way when a turn runs, a goal is active or a message waits. A session no live store
+names is listed while its transcript changes. These rows are read when you look: cv does not index,
+count (`has:goal` answers from transcripts), archive or export them.
 
 #### Freshness — what `ls` guarantees
 
@@ -243,7 +253,9 @@ on a terminal or a pipe; a window or `--max-bytes` bounds it.
 `--kind` takes one view family: `prompt,answer`; `compaction_boundary,compaction_summary`; affordances
 (`plan`, `goal`, `schedule`, `background_job`, `skill`, `hook`, `question`, `approval`,
 `checkpoint`, `branch`, `fork`, `model_change`, `subagent_spawn`, `subagent_return`, or all as
-`affordances`); `context`; or `files`. Unknown or mixed exits 2. Compaction views cover the whole session
+`affordances`); `context`; `files`; or `now` (the live stores' `activity`, `goal`, `queued` and `schedule`, as
+[`cv ls --now`](#cv-ls) reads them, without reading the conversation). `activity`, `queued` and
+`memory` (what the harness kept of the session, or for its project) are affordances too. Unknown or mixed exits 2. Compaction views cover the whole session
 and reject window flags. A slash-loaded Claude skill counts once per activation.
 
 #### The threading: `--tree`
@@ -490,6 +502,9 @@ cv lanes 0c315aee --follow --json # one changed row per line, including parent_i
 cv lanes --recent 10 --unfinished # the project's 10 most recent sessions: every lane not finished for real
 ```
 
+A session or lane with something open in its harness's live stores shows it (`now` in a lane's
+`--json`), as [`cv ls --now`](#cv-ls) does.
+
 `--follow` follows one parent; `--for` implies it and sets a deadline. Each JSON line is the
 normal lane row plus `parent_id`, `parent_harness`, and `parent_path`. Unchanged workers are not
 repeated as time passes. Filters select workers to start following, then their final changes
@@ -613,7 +628,9 @@ written after the commit are scanned. Rebased, cherry-picked or silenced (`-q`) 
 Why does context keep filling up? `cv doctor` sizes the transcript by source against recorded
 prompt sizes and compactions. It also shows **Writer versions** (newest Claude/Codex writer seen
 versus newest verified, plus unknown-version sessions) and skipped sources (`skipped_sources` in
-`--json`; the previous list if recording failed). Use `harness:/transcript/path` or
+`--json`; the previous list if recording failed), and what the session is doing now (`now`).
+`--store` also names any file, directory or table in a harness's home that cv does not know
+(`new_harness_stores`; see [`cv formats`](#cv-formats)). Use `harness:/transcript/path` or
 `--harness H /transcript/path` to select a particular file when several stores contain the same
 session ID. Shared database paths need `harness:ID` instead. Explicit file reads omit the
 ID-only lineage lookup, which cannot distinguish copied sessions.
@@ -1118,7 +1135,8 @@ It counts the record vocabulary in recent sessions, uninterpreted records includ
 Then it accounts for each harness's homes (`homes` in `--json`): every file, directory and database
 table there is **read** (with where cv shows it), **not read** (with the reason), or `NEW`, a store
 no manifest names. Only names, sizes, times and table names are looked at, never contents. Of a
-harness's project and session directories it looks inside the `N` most recently changed.
+harness's project and session directories it looks inside the `N` most recently changed. A second
+home beside the first (`~/.codex-work`) is named and not read; point the harness's variable at it.
 
 ### `cv recipes`
 

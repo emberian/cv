@@ -112,6 +112,11 @@ pub(crate) fn cmd_doctor(id: Option<String>, harness: Option<String>, recent: us
         .map(|(rr, include_state)| cv_core::lanes::session_lineage_for_ref(rr, *include_state))
         .filter(|l| !l.is_empty());
 
+    let now = single_session_ref
+        .as_ref()
+        .and_then(|(rr, _)| Some(super::now::open_rows(cv_core::harness::rootless(rr.harness)?, rr)))
+        .unwrap_or_default();
+
     if json {
         let mut v = rep.to_json();
         if let Some(obj) = v.as_object_mut() {
@@ -119,6 +124,9 @@ pub(crate) fn cmd_doctor(id: Option<String>, harness: Option<String>, recent: us
             obj.insert("store_health".into(), serde_json::to_value(&store_health)?);
             if let Some(lin) = &lineage {
                 obj.insert("lineage".into(), serde_json::to_value(lin)?);
+            }
+            if !now.is_empty() {
+                obj.insert("now".into(), serde_json::to_value(&now)?);
             }
             let skipped = cv_core::catalog::skipped_sources();
             if !skipped.is_empty() {
@@ -129,7 +137,24 @@ pub(crate) fn cmd_doctor(id: Option<String>, harness: Option<String>, recent: us
         return Ok(());
     }
     print_report(&rep, &store_health, lineage.as_ref(), &label, n_targets);
+    if !now.is_empty() {
+        println!("\nNow:");
+        super::now::print_rows(&now, "  ");
+    }
     Ok(())
+}
+
+/// What the harnesses on this machine keep that no manifest names, as `harness: path`.
+fn new_stores() -> Vec<String> {
+    cv_core::formats::census_homes(None, cv_core::formats::HOME_SAMPLE)
+        .iter()
+        .flat_map(|(harness, homes)| {
+            homes.iter().flat_map(move |home| {
+                let at = |s: &cv_core::formats::stores::NewStore| crate::util::home_rel(&home.path.join(&s.path));
+                home.new.iter().map(move |s| format!("{harness}: {}", at(s)))
+            })
+        })
+        .collect()
 }
 
 /// Standalone store & system health command entrypoint (`cv doctor --store [--json]`), ready for
@@ -137,11 +162,23 @@ pub(crate) fn cmd_doctor(id: Option<String>, harness: Option<String>, recent: us
 #[allow(dead_code)]
 pub(crate) fn cmd_doctor_store(json: bool) -> Result<()> {
     let health = cv_core::doctor::collect_store_health();
+    let new_stores = new_stores();
     if json {
-        println!("{}", serde_json::to_string_pretty(&health)?);
+        let mut v = serde_json::to_value(&health)?;
+        v["new_harness_stores"] = serde_json::to_value(&new_stores)?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     print_store_health(&health);
+    if !new_stores.is_empty() {
+        println!(
+            "\nHarness stores cv does not know: {} (cv formats --recent 0 accounts for the rest)",
+            new_stores.len()
+        );
+        for path in &new_stores {
+            println!("  {}", cv_core::sanitize::sanitize_line(path));
+        }
+    }
     Ok(())
 }
 

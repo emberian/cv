@@ -231,6 +231,7 @@ pub(crate) struct LsArgs<'a> {
     pub fresh: bool,
     pub json: bool,
     pub enrich: bool,
+    pub now: bool,
     pub authority: crate::AuthorityArgs,
 }
 
@@ -245,6 +246,7 @@ pub(crate) fn cmd_ls(args: LsArgs<'_>) -> Result<()> {
         fresh,
         json,
         enrich,
+        now,
         authority,
     } = args;
     let want = parse_harness(&harness)?;
@@ -314,6 +316,10 @@ pub(crate) fn cmd_ls(args: LsArgs<'_>) -> Result<()> {
             }
         })
         .collect();
+    if now {
+        apply_query(&mut refs, &query)?;
+        return super::now::list(refs, limit, json);
+    }
     // Queried windows still require ordered predicate/error evaluation; text needs exact totals.
     // Heapify only a small unqueried machine window, preserving the existing row stat seam.
     let heap_window =

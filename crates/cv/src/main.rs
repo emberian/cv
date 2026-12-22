@@ -202,6 +202,12 @@ enum Cmd {
         /// row whose transcript cannot be read carries `enrich_error` instead.
         #[arg(long)]
         enrich: bool,
+        /// Only sessions under way now, each with what its harness's live stores say of it: the
+        /// turn it is in, its goal, the messages queued for it, and when each store last said so
+        /// (`--json`: the session row plus `now`, rows as `show --kind now` prints them). A
+        /// harness cv reads no such store of is listed while its transcript changes.
+        #[arg(long, conflicts_with_all = ["enrich", "place", "as_of", "sort_by", "asc"])]
+        now: bool,
         #[command(flatten)]
         authority: AuthorityArgs,
     },
@@ -248,6 +254,9 @@ enum Cmd {
         /// `approval`, `checkpoint`, `branch`, `fork`, `model_change`, or `affordances` for all —
         /// lists those rows across harnesses, side stores included (`--json`: `kind, action,
         /// index, timestamp, tool, tool_use_id, summary, items, source` rows).
+        /// `now`: what the session is doing by its harness's live stores — `activity`, `goal`,
+        /// `queued` — with the state in the harness's word (`status`) and when the store last
+        /// wrote it (`as_of`); the conversation is not read. `memory`: what was kept of it.
         /// `context`: saved per-call usage, context limits and compaction boundaries; window
         /// flags select context rows, retaining original message indices for --around.
         /// `files`: every file read, write and edit with its result and how far it is verified
@@ -1564,6 +1573,7 @@ fn run() -> Result<()> {
             fresh,
             json,
             enrich,
+            now,
             authority,
         } => browse::cmd_ls(browse::LsArgs {
             harness,
@@ -1575,6 +1585,7 @@ fn run() -> Result<()> {
             fresh,
             json,
             enrich,
+            now,
             authority,
         }),
         Cmd::Search {

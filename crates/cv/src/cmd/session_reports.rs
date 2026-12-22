@@ -520,6 +520,22 @@ fn print_scoped_workers(rows: &[serde_json::Value], json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The open live rows of each lane that has not finished, by its transcript.
+fn lanes_now(
+    sessions: &[SessionRef],
+    lanes: &[&Lane],
+) -> std::collections::HashMap<std::path::PathBuf, Vec<cv_core::affordance::Affordance>> {
+    let Some(adapter) = sessions.first().and_then(|r| cv_core::harness::rootless(r.harness)) else {
+        return Default::default();
+    };
+    let of = |lane: &&Lane| {
+        let child = SessionRef::new(&lane.session_id, adapter.harness(), &lane.path);
+        let rows = super::now::open_rows(adapter, &child);
+        (!rows.is_empty()).then(|| (lane.path.clone(), rows))
+    };
+    lanes.iter().filter(|lane| !lane.is_done()).filter_map(of).collect()
+}
+
 pub(crate) fn cmd_lanes(
     scope: LaneScope,
     filter: LaneFilter,
@@ -592,16 +608,23 @@ pub(crate) fn cmd_lanes(
         cv_core::lanes::attach_tasks(&mut all, &outcome.model);
     }
     let lanes: Vec<&Lane> = all.iter().filter(|lane| lane_passes(lane, filter)).collect();
+    // A lane with a session of its own has what its harness's live stores say of that session.
+    let now = lanes_now(&sessions, &lanes);
 
     if json {
-        if multi {
+        if multi || !now.is_empty() {
             // `--recent` rows carry the forest they came from as `parent_id`; one session's rows
             // keep the plain `lane` shape.
             let rows: Vec<serde_json::Value> = lanes
                 .iter()
                 .map(|l| {
                     let mut v = serde_json::to_value(l).unwrap_or_default();
-                    v["parent_id"] = serde_json::json!(parent_of.get(&l.path));
+                    if multi {
+                        v["parent_id"] = serde_json::json!(parent_of.get(&l.path));
+                    }
+                    if let Some(rows) = now.get(&l.path) {
+                        v["now"] = serde_json::json!(rows);
+                    }
                     v
                 })
                 .collect();
@@ -661,6 +684,15 @@ pub(crate) fn cmd_lanes(
         "# {title} — {} sub-agents: {running} running · {done} completed{lost} · {other} other{why} · {stranded} STRANDED{scope}\n",
         all.len(),
     );
+    for r in &sessions {
+        let open = cv_core::harness::rootless(r.harness).map(|a| super::now::open_rows(a, r));
+        let open = open.unwrap_or_default();
+        if !open.is_empty() {
+            println!("{} now:", short_id(&r.id));
+            super::now::print_rows(&open, "    ");
+            println!();
+        }
+    }
     if lanes.is_empty() {
         println!("(none match)");
         return Ok(());
@@ -785,6 +817,9 @@ pub(crate) fn cmd_lanes(
                 truncate(&sanitize_line(l.failure_detail.as_deref().unwrap_or("context")), 80)
             ),
             _ => {}
+        }
+        if let Some(rows) = now.get(&l.path) {
+            super::now::print_rows(rows, indent);
         }
         if let Some(tasks) = &l.tasks {
             print_lane_tasks(l, tasks);

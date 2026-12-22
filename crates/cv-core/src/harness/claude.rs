@@ -21,6 +21,8 @@ pub(crate) mod emit;
 mod fork;
 mod hook;
 mod lifecycle;
+#[cfg(feature = "sqlite")]
+mod live;
 mod metadata;
 mod notification;
 pub(crate) mod record;
@@ -748,6 +750,16 @@ impl Adapter for Claude {
     /// `<config>/tasks/<session id>/<n>.json`.
     fn store_affordances(&self, r: &SessionRef) -> anyhow::Result<Vec<crate::affordance::Affordance>> {
         Ok(task_list(&r.path, &r.id)?.into_iter().collect())
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_affordances(&self, r: &SessionRef) -> anyhow::Result<Vec<crate::affordance::Affordance>> {
+        live::affordances(r)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live_sessions(&self) -> anyhow::Result<Vec<String>> {
+        live::sessions(&self.roots())
     }
 
     fn copied_before(&self, r: &SessionRef, sink: &mut dyn MessageSink) -> Option<chrono::DateTime<chrono::Utc>> {

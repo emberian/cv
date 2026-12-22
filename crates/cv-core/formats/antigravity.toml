@@ -8,6 +8,7 @@ harness = "antigravity"
 source_files = [
   "harness/antigravity.rs",
   "harness/antigravity/lifecycle.rs",
+  "harness/antigravity/live.rs",
   "harness/antigravity/merge.rs",
   "harness/antigravity/native.rs",
   "harness/antigravity/native/account.rs",
@@ -124,6 +125,7 @@ path = "~/.gemini/antigravity-cli"
 "brain/*/.system_generated/logs" = "sessions"
 "brain/*/.system_generated/subagents" = "show --subagents, lanes"
 "brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"brain/*/.system_generated/messages" = "ls --now, show --kind queued"
 "annotations/*.pbtxt" = "the session's title"
 "conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
 "conversations/*.db#steps" = "sessions"
@@ -141,7 +143,7 @@ path = "~/.gemini/antigravity-cli"
 "the program itself, and what it downloaded or built" = [
   "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
 ]
-"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"empty files a running process holds locked: only taking the lock would tell, and cv takes none" = ["presence"]
 "encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
 "the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
 "media and documents a session names by path" = [
@@ -157,9 +159,7 @@ path = "~/.gemini/antigravity-cli"
   "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
   "conversations/*.jsonl",
 ]
-"says something about agents, and cv does not read it yet" = [
-  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
-]
+"empty wherever it was seen, so its shape is not known" = ["persistent_terminals", "knowledge", "context_state"]
 
 [[home]]
 path = "~/.gemini/antigravity"
@@ -167,6 +167,7 @@ path = "~/.gemini/antigravity"
 "brain/*/.system_generated/logs" = "sessions"
 "brain/*/.system_generated/subagents" = "show --subagents, lanes"
 "brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"brain/*/.system_generated/messages" = "ls --now, show --kind queued"
 "annotations/*.pbtxt" = "the session's title"
 "conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
 "conversations/*.db#steps" = "sessions"
@@ -184,7 +185,7 @@ path = "~/.gemini/antigravity"
 "the program itself, and what it downloaded or built" = [
   "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
 ]
-"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"empty files a running process holds locked: only taking the lock would tell, and cv takes none" = ["presence"]
 "encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
 "the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
 "media and documents a session names by path" = [
@@ -200,9 +201,7 @@ path = "~/.gemini/antigravity"
   "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
   "conversations/*.jsonl",
 ]
-"says something about agents, and cv does not read it yet" = [
-  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
-]
+"empty wherever it was seen, so its shape is not known" = ["persistent_terminals", "knowledge", "context_state"]
 
 [[home]]
 path = "~/.gemini/antigravity-ide"
@@ -210,6 +209,7 @@ path = "~/.gemini/antigravity-ide"
 "brain/*/.system_generated/logs" = "sessions"
 "brain/*/.system_generated/subagents" = "show --subagents, lanes"
 "brain/*/.system_generated/swarm" = "show --subagents, lanes"
+"brain/*/.system_generated/messages" = "ls --now, show --kind queued"
 "annotations/*.pbtxt" = "the session's title"
 "conversation_summaries.db#conversation_summaries" = "the session's title, directory and parent"
 "conversations/*.db#steps" = "sessions"
@@ -227,7 +227,7 @@ path = "~/.gemini/antigravity-ide"
 "the program itself, and what it downloaded or built" = [
   "bin", "builtin", "lib", "updater", "last_check.timestamp", "cache",
 ]
-"locks, sockets and markers: they name a process, never its work" = ["presence"]
+"empty files a running process holds locked: only taking the lock would tell, and cv takes none" = ["presence"]
 "encrypted: cv never asks the Keychain for a key" = ["implicit", "conversations/*.pb"]
 "the person's typed input history: what reached an agent is in its session" = ["history.jsonl"]
 "media and documents a session names by path" = [
@@ -243,9 +243,7 @@ path = "~/.gemini/antigravity-ide"
   "conversation_summaries.db#conversation_parents", "jetbox_summaries_proto.pb", "agyhub_summaries_proto.pb",
   "conversations/*.jsonl",
 ]
-"says something about agents, and cv does not read it yet" = [
-  "brain/*/.system_generated/messages", "persistent_terminals", "knowledge", "context_state",
-]
+"empty wherever it was seen, so its shape is not known" = ["persistent_terminals", "knowledge", "context_state"]
 
 [[home]]
 path = "~/.gemini/antigravity-backup"

@@ -162,7 +162,8 @@ pub trait Adapter: Send + Sync {
 `adapter.parse(&r)` is `stream::collect` over `stream`, so streaming and whole reads cannot
 diverge. Defaulted methods: `try_stream`, `transcript` (whole, from a verified checkpoint, or an
 append-only file's prefix), `dependencies` (side files freshness watches), `store_affordances`
-(plans, goals, schedules in a side store), `copied_before` (turns a fork copied). Shared pieces:
+(plans, goals, schedules in a side store), `live_affordances` (what a store that changes without the
+transcript says now), `copied_before` (turns a fork copied). Shared pieces:
 `harness/wire/{anthropic,openai}` (the two common content shapes, both directions) and
 `harness/store` (`jsonl::Read` and `jsonl::drive`, the one JSONL reader and transcript lifecycle;
 `json::validate_value`; `sqlite::Cells` and read-only `open_ro`; staged JSONL writes;

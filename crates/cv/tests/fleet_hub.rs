@@ -37,6 +37,9 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/live.rs"]
+mod live;
+
 struct Reaper(Child);
 impl Drop for Reaper {
     fn drop(&mut self) {
@@ -2199,6 +2202,47 @@ fn cli_archive_sync_to_hub_ships_scrubbed_packs_and_respects_frozen() {
         hydrated_a_str.contains("[REDACTED:"),
         "expected redaction marker in hydrated session: {hydrated_a_str}"
     );
+}
+
+/// What a session is doing now, by its harness's live stores, never reaches a hub: not in what it
+/// serves, nor in any payload of the packs it was sent.
+#[test]
+fn a_hub_is_sent_no_row_of_a_live_store() {
+    use live::{plant, CANARY, WORKING};
+    let hub_w = World::new("fleet-hub-live-hub");
+    let (hub_url, _port, _reaper) = spawn_hub_serve(&hub_w, Some("live-tok"));
+    let host = World::new("fleet-hub-live-host");
+    plant(&host);
+    let (seen, _) = host.cv_ok(&["show", WORKING, "--kind", "now"]);
+    assert!(seen.contains(CANARY), "the store is read here: {seen}");
+    host.cv_ok(&["archive", "sync", "--to", &hub_url, "--token", "live-tok"]);
+
+    let client = reader(&hub_url);
+    let rows: Vec<Value> = client.get("/api/sessions").unwrap().0.json().unwrap();
+    assert!(rows.len() >= 3, "{rows:?}");
+    for row in &rows {
+        let (harness, id) = (row["harness"].as_str().unwrap(), row["id"].as_str().unwrap());
+        let (session, _) = client.get(&format!("/api/session/{harness}/{id}")).unwrap();
+        assert_eq!(session.status, 200);
+        assert!(!row.to_string().contains(CANARY) && !String::from_utf8_lossy(&session.body).contains(CANARY));
+    }
+    let packs = hub_w.cv_home.join("hub/packs");
+    let mut sent = String::new();
+    for entry in fs::read_dir(&packs).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let Some(pack_id) = name.strip_suffix(".pack.zst") else {
+            continue;
+        };
+        let index = fs::read_to_string(packs.join(format!("{pack_id}.pack.idx.json"))).unwrap();
+        assert!(!index.contains(CANARY));
+        let pack = SealedPack::open(&packs, pack_id).unwrap();
+        for span in pack.record_index().records() {
+            let payload = pack.read_payload(&span.clone().into_addr(pack_id)).unwrap();
+            sent.push_str(&String::from_utf8_lossy(&payload));
+        }
+    }
+    assert!(sent.contains("carry on"), "what the person said was sent");
+    assert!(!sent.contains(CANARY));
 }
 
 #[test]

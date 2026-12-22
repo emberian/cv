@@ -73,8 +73,10 @@ path = "~/.grok"
   "projects/*/agent-tools", "projects/*/terminals", "sessions/*/*/terminal", "sessions/*/*/mcp",
   "sessions/*/*/web_fetch",
 ]
+"about agents, and holding nothing on the machine this was written on: not read until there is something to read against" = [
+  "active_sessions.json*", "process-records",
+]
 "says something about agents, and cv does not read it yet" = [
-  "active_sessions.json*", "process-records", "memory", "memory-v2", "sessions/*/*/plan_mode.json",
-  "sessions/*/*/prompt_context.json", "sessions/*/*/tool_definitions.json", "sessions/*/*/resources_state.json",
-  "sessions/*/*/signals.json",
+  "memory", "memory-v2", "sessions/*/*/plan_mode.json", "sessions/*/*/prompt_context.json",
+  "sessions/*/*/tool_definitions.json", "sessions/*/*/resources_state.json", "sessions/*/*/signals.json",
 ]

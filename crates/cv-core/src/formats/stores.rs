@@ -191,6 +191,10 @@ pub struct HomeCensus {
     /// Directories and databases that could not be listed, `path: error`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
+    /// Directories beside this one named after it (`~/.codex-work` beside `~/.codex`): other homes of
+    /// the same harness, or copies. cv reads one only when the home's variable points at it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
     /// Sibling directories (one per project, per session) not looked inside, being older than the
     /// ones that were.
     pub not_sampled: u64,
@@ -253,12 +257,30 @@ fn census(home: &Home, sample: usize) -> Option<HomeCensus> {
         })
         .collect();
     Some(HomeCensus {
+        beside: home.env.as_ref().map(|_| beside(&root)).unwrap_or_default(),
         path: root,
         stores,
         new,
         unreadable: walk.unreadable,
         not_sampled: walk.not_sampled,
     })
+}
+
+/// The directories beside `root` whose name is its own, a dash and more.
+fn beside(root: &Path) -> Vec<String> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let own = format!("{name}-");
+    let mut found: Vec<String> = crate::io_admission::read_dir_bulk(parent)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.file_type == BulkFileType::Dir)
+        .filter_map(|entry| entry.name.into_string().ok())
+        .filter(|entry| entry.starts_with(&own))
+        .collect();
+    found.sort();
+    found
 }
 
 fn at(mtime_ns: u64) -> Option<DateTime<Utc>> {
@@ -472,7 +494,10 @@ mod tests {
     use super::*;
 
     fn manifest(home: &str) -> Manifest {
-        toml::from_str(&format!("harness = \"test\"\n[[home]]\npath = \"~/.h\"\n{home}")).unwrap()
+        toml::from_str(&format!(
+            "harness = \"test\"\n[[home]]\npath = \"~/.h\"\nenv = \"H_HOME\"\n{home}"
+        ))
+        .unwrap()
     }
 
     /// Every file, directory and table is read, not read with its reason, or new, and nothing in
@@ -486,6 +511,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         };
+        std::fs::create_dir_all(world.base.join(".h-work")).unwrap();
         put("auth.json", "CANARY-SECRET");
         put("sessions/a/one.jsonl", "{}");
         put("sessions/a/one.jsonl.sketch", "CANARY-SECRET");
@@ -539,6 +565,7 @@ mod tests {
                 ("sessions/*/one.jsonl.sketch", "file", 1)
             ]
         );
+        assert_eq!(census.beside, [".h-work"]);
         assert!(!serde_json::to_string(&census).unwrap().contains("CANARY"));
         assert_eq!(std::fs::read(&db).unwrap(), before);
         assert!(!home.join("goals_1.sqlite-shm").exists());

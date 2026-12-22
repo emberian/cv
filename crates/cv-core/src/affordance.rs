@@ -14,6 +14,8 @@
 #[cfg(test)]
 use crate::json::{ReadInput, Validation};
 pub(crate) mod input;
+#[cfg(feature = "sqlite")]
+pub mod live;
 mod text;
 
 use crate::ir::{Block, Harness, Message, MessageKind, Origin, Role, Session};
@@ -72,9 +74,22 @@ kinds! {
     Fork => "fork",
     /// The model or effort changed.
     ModelChange => "model_change",
+    /// What the session is doing now, in its harness's own word: in a turn, idle, waiting.
+    Activity => "activity",
+    /// Messages waiting for the agent to take them.
+    Queued => "queued",
+    /// What the harness kept from this session, or for its project, for later ones.
+    Memory => "memory",
 }
 
 impl Kind {
+    /// The kinds only a live store shows ([`crate::harness::Adapter::live_affordances`]): never
+    /// counted, so no `has:` flag answers for them.
+    pub const LIVE: &'static [Kind] = &[Kind::Activity, Kind::Queued, Kind::Memory];
+
+    /// What `--kind now` shows of the live stores.
+    pub const NOW: &'static [Kind] = &[Kind::Activity, Kind::Goal, Kind::Queued, Kind::Schedule];
+
     pub fn parse(s: &str) -> Option<Kind> {
         Kind::ALL.iter().copied().find(|k| k.as_str() == s)
     }
@@ -125,6 +140,12 @@ pub struct Affordance {
     /// A plan's or goal's entries, when the call or store carries them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Item>,
+    /// The state a live store records, in the harness's own word (`active`, `running`, `waiting`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// When a live store last wrote the row: it says nothing about later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<DateTime<Utc>>,
     pub source: Source,
 }
 
@@ -140,6 +161,8 @@ impl Affordance {
             tool_use_id: None,
             summary: summary.into(),
             items,
+            status: None,
+            as_of: None,
             source: Source::Store,
         }
     }
@@ -1450,6 +1473,8 @@ pub(crate) fn session_row(
         tool_use_id: None,
         summary: crate::ir::truncate(&summary, 120),
         items,
+        status: None,
+        as_of: None,
         source: Source::Message,
     }
 }
@@ -1550,6 +1575,8 @@ fn message_rows(harness: Harness, m: &Message, i: usize, resolver: &crate::lazy:
                     tool_use_id: Some(id.to_string()),
                     summary: input.with_view(|view| call_summary(kind, view, &items))?,
                     items,
+                    status: None,
+                    as_of: None,
                     source: Source::ToolCall,
                 }
             }
@@ -1569,6 +1596,8 @@ fn message_rows(harness: Harness, m: &Message, i: usize, resolver: &crate::lazy:
                 tool_use_id: Some(id.to_string()),
                 summary,
                 items,
+                status: None,
+                as_of: None,
                 source: Source::ToolCall,
             },
             Hit::Message { kind, action, tool } => Affordance {
@@ -1583,6 +1612,8 @@ fn message_rows(harness: Harness, m: &Message, i: usize, resolver: &crate::lazy:
                     _ => text_head(m, resolver)?,
                 },
                 items: Vec::new(),
+                status: None,
+                as_of: None,
                 source: Source::Message,
             },
             Hit::Detail {
@@ -1600,6 +1631,8 @@ fn message_rows(harness: Harness, m: &Message, i: usize, resolver: &crate::lazy:
                 tool_use_id: tool_use_id.map(str::to_string),
                 summary,
                 items: Vec::new(),
+                status: None,
+                as_of: None,
                 source: Source::Message,
             },
         });
@@ -1710,6 +1743,7 @@ pub fn read_evidence(
     rows.extend(messages);
     if with_stores {
         rows.extend(adapter.store_affordances(r)?);
+        rows.extend(adapter.live_affordances(r)?);
     }
     Ok(rows)
 }

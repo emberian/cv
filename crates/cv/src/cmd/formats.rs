@@ -152,6 +152,12 @@ fn print_home(home: &HomeCensus) {
     for why in &home.unreadable {
         println!("    could not list {}", sanitize_line(why));
     }
+    if !home.beside.is_empty() {
+        println!(
+            "    beside it, and not read unless the harness's own variable points there: {}",
+            sanitize_line(&home.beside.join("  "))
+        );
+    }
     if home.not_sampled > 0 {
         println!(
             "    ({} older project or session directories were not looked inside; --recent N looks inside N of each)",

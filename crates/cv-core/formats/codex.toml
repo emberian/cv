@@ -5,7 +5,7 @@
 # tests/formats_manifest.rs holds it to the adapter source.
 
 harness = "codex"
-source_files = ["harness/codex.rs", "harness/codex/record.rs", "harness/codex/legacy.rs", "harness/wire/openai.rs", "harness/wire/mod.rs"]
+source_files = ["harness/codex.rs", "harness/codex/live.rs", "harness/codex/record.rs", "harness/codex/legacy.rs", "harness/wire/openai.rs", "harness/wire/mod.rs"]
 ignore_literals = ["jsonl"]
 store = [
   "~/.codex/sessions/YYYY/MM/DD/rollout-<local ts>-<uuid>.jsonl[.zst]",
@@ -75,6 +75,11 @@ env = "CODEX_HOME"
 [home.read]
 "sessions" = "sessions"
 "archived_sessions" = "sessions"
+"goals_1.sqlite#thread_goals" = "ls --now, show --kind goal"
+"goals_1.sqlite#thread_goal_continuation_deferrals" = "show --kind goal"
+"queue_1.sqlite#queued_items" = "ls --now, show --kind queued"
+"memories_1.sqlite#stage1_outputs" = "show --kind memory"
+"sqlite/codex.db#automations" = "ls --now, show --kind schedule"
 [home.unread]
 "credentials and account identity: never opened" = [
   "auth*", "mcp-oauth-locks", "installation_id", ".codex-global-state*", "..codex-global-state*",
@@ -112,27 +117,33 @@ env = "CODEX_HOME"
 ]
 "media and documents a session names by path" = ["attachments", "generated_images", "visualizations"]
 "an index or copy of the sessions cv reads from their own store" = [
-  "session_index.jsonl", "thread_history_1.sqlite#thread_*", "turn_metadata_1.sqlite#turns",
-  "turn_metadata_1.sqlite#facts", "state_5.sqlite#threads", "state_5.sqlite#session_model_ids",
-  "state_5.sqlite#thread_attachments", "state_5.sqlite#thread_dynamic_tools",
+  "session_index.jsonl", "turn_metadata_1.sqlite#turns", "turn_metadata_1.sqlite#facts", "state_5.sqlite#threads",
+  "state_5.sqlite#session_model_ids", "state_5.sqlite#thread_attachments", "state_5.sqlite#thread_dynamic_tools",
+]
+"a projection of the rollouts cv reads; its tables are not listed, since a private copy of its 15 GB could be needed to look" = [
+  "thread_history_1.sqlite",
 ]
 "superseded: the harness no longer writes it" = [
   "sqlite/goals_1.sqlite", "sqlite/memories_1.sqlite", "sqlite/state_5.sqlite", "sqlite/codex-dev.db",
 ]
 "the database's own bookkeeping" = [
   "goals_1.sqlite#_sqlx_migrations", "memories_1.sqlite#_sqlx_migrations", "queue_1.sqlite#_sqlx_migrations",
-  "thread_history_1.sqlite#_sqlx_migrations", "state_5.sqlite#_sqlx_migrations", "state_5.sqlite#backfill_state",
-  "state_5.sqlite#rollout_migration_*", "sqlite/codex.db#codex_schema_migrations",
-  "sqlite/codex.db#local_app_server_feature_enablement", "sqlite/codex.db#local_thread_catalog*",
+  "state_5.sqlite#_sqlx_migrations", "memories_1.sqlite#jobs", "memories_1.sqlite#consolidation_progress",
+  "queue_1.sqlite#queued_thread_revisions", "state_5.sqlite#backfill_state", "state_5.sqlite#rollout_migration_*",
+  "sqlite/codex.db#codex_schema_migrations", "sqlite/codex.db#local_app_server_feature_enablement",
+  "sqlite/codex.db#local_thread_catalog*",
 ]
-"says something about agents, and cv does not read it yet" = [
-  "goals_1.sqlite#thread_*", "queue_1.sqlite#queued_*", "memories_1.sqlite#stage1_outputs",
-  "memories_1.sqlite#jobs", "memories_1.sqlite#consolidation_progress", "memories", "process_manager",
-  "automations", "state_5.sqlite#thread_spawn_edges", "state_5.sqlite#guardian_review_feedback",
-  "sqlite/codex.db#inbox_items", "sqlite/codex.db#automations", "sqlite/codex.db#automation_runs",
+"which children were ever closed: spawns and returns are in the rollouts" = ["state_5.sqlite#thread_spawn_edges"]
+"commands the desktop app started, without which still run; last written 2026-07, and the commands are in the rollouts" = [
+  "process_manager",
+]
+"a second copy of the automations cv reads from sqlite/codex.db" = ["automations"]
+"about agents, and holding nothing on the machine this was written on: not read until there is something to read against" = [
+  "memories", "sqlite/codex.db#inbox_items", "sqlite/codex.db#automation_runs",
   "sqlite/codex.db#thread_timeline_ledger", "sqlite/codex.db#live_visualization_suggestions",
   "sqlite/codex.db#active_chat_turns", "sqlite/codex.db#local_heartbeat_runs",
 ]
+"says something about agents, and cv does not read it yet" = ["state_5.sqlite#guardian_review_feedback"]
 
 [[home]]
 path = "~/Library/Application Support/Codex"

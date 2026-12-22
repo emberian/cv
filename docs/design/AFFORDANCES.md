@@ -48,6 +48,38 @@ and cv will not invent the asks. No corpus store records a per-call *allow*: Kim
 `permission.record_approval_result` is never written in auto mode, Devin's `tool_call_state`
 holds a completion status, not a decision, so neither is read.
 
+Three more words have no transcript reader, only a **live store** one: `activity` (in a turn,
+idle, waiting: the harness's own word), `queued` (messages waiting for the agent) and `memory`
+(what the harness kept of the session, or for its project).
+
+**Live stores are not side stores.** A side store changes when the session does, so its rows are
+counted with a full read and go stale with it. A Codex goal, a queued message or a running process
+changes while the transcript stands still, and one database holds every session's: counting them
+would answer from an old copy, and watching that database would invalidate every session at each
+write. So `Adapter::live_affordances(&SessionRef)` is a second method: read when someone looks,
+never counted (`has:` does not answer for them), indexed, distilled, exported, shared or archived.
+A row has `status`, the state in the harness's own word, and `as_of`, when the store last wrote it;
+a store whose writer died keeps its last word forever, so the time is shown rather than the word
+believed. `Adapter::live_sessions()` names the sessions with something open, so `cv ls --now`
+need not ask all of them. `crates/cv/tests/live_stores.rs` holds that no such row reaches a share,
+an export, a pack, a dataset, the index, the archive or a hub.
+
+| store | row | what its fields mean |
+|---|---|---|
+| Codex rollout end | `activity` | the last `task_started` / `task_complete` / `turn_aborted`; `as_of` is the file's mtime |
+| Codex `goals_1.sqlite` | `goal` | `thread_goals`; a row in `thread_goal_continuation_deferrals` means Codex will not continue it before the next turn someone starts |
+| Codex `queue_1.sqlite` | `queued` | `queued_items` in `queue_order` |
+| Codex `sqlite/codex.db` | `schedule` | the desktop app's `automations` whose `target_thread_id` is the thread |
+| Codex `memories_1.sqlite` | `memory` | `stage1_outputs` (empty on the machine it was written on) |
+| Claude `sessions/<pid>.json` | `activity` | `status` while that pid runs and began when the file says; `ended` otherwise. `busy` and `idle` say what they mean; what makes a session `shell` is not established |
+| Claude `jobs/<id>/state.json` | `activity` | `state`, `needs`, `detail`, `intent`; its `providerEnv` is never kept |
+| Claude `projects/<p>/memory/` | `memory` | file names; every session of the project is given them |
+| Antigravity `conversation_summaries.db` | `activity` | `status`; `waiting` when an unfinished step of `conversations/<id>.db` is; `not_fully_idle` is shown under its own name, its meaning not established |
+| Antigravity `messages/undelivered/` | `queued` | the message each marker names |
+
+Not read: Claude's `queue-operation` records. Replaying them over 150 recent transcripts left five
+or more messages waiting in 20, sessions long over, so a leftover is not evidence of a queue.
+
 ## Where it lives: a derived view over the IR, plus three IR corrections
 
 **A view, not new IR.** `cv_core::affordance::of_session(&Session) -> Vec<Affordance>` derives the

@@ -120,7 +120,10 @@ path = "~/.local/share/devin"
 ]
 "the person's typed input history: what reached an agent is in its session" = ["cli/sessions.db#prompt_history"]
 "says something about agents, and cv does not read it yet" = [
-  "memory", "cli/summaries", "cli/sessions.db#tool_call_state", "cli/sessions.db#rendered_commits",
+  "memory", "cli/summaries", "cli/sessions.db#tool_call_state",
+]
+"about agents, and holding nothing on the machine this was written on: not read until there is something to read against" = [
+  "cli/sessions.db#rendered_commits",
 ]
 
 [[home]]

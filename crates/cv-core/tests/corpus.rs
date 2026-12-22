@@ -965,6 +965,7 @@ fn query_facts_match_collected_corpus() {
                 queries.extend(
                     cv_core::affordance::Kind::ALL
                         .iter()
+                        .filter(|kind| !cv_core::affordance::Kind::LIVE.contains(kind))
                         .map(|kind| format!("has:{}", kind.as_str())),
                 );
                 if let Some(model) = full

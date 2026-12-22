@@ -560,6 +560,72 @@ fn list_directory(stage: &Stage, dir: &Proto, out: &mut impl Write) -> Result<bo
     Ok(true)
 }
 
+/// `(Step member, CortexStepType, name)`; type 0 is a member no type names.
+const KINDS: [(u32, u64, &str); 25] = [
+    (19, 14, "USER_INPUT"),
+    (20, 15, "PLANNER_RESPONSE"),
+    (140, 132, "GENERIC"),
+    (114, 101, "SYSTEM_MESSAGE"),
+    (30, 23, "CHECKPOINT"),
+    (24, 17, "ERROR_MESSAGE"),
+    (28, 21, "RUN_COMMAND"),
+    (14, 8, "VIEW_FILE"),
+    (15, 9, "LIST_DIRECTORY"),
+    (10, 5, "CODE_ACTION"),
+    (23, 0, "WRITE_TO_FILE"),
+    (98, 86, "FILE_CHANGE"),
+    (13, 7, "GREP_SEARCH"),
+    (34, 25, "FIND"),
+    (37, 28, "COMMAND_STATUS"),
+    (40, 31, "READ_URL_CONTENT"),
+    (42, 33, "SEARCH_WEB"),
+    (47, 38, "MCP_TOOL"),
+    (62, 51, "LIST_RESOURCES"),
+    (63, 52, "READ_RESOURCE"),
+    (12, 2, "FINISH"),
+    (143, 127, "INVOKE_SUBAGENT"),
+    (154, 138, "ASK_QUESTION"),
+    (103, 90, "EPHEMERAL_MESSAGE"),
+    (111, 98, "CONVERSATION_HISTORY"),
+];
+
+/// `CortexStepStatus`.
+fn status_name(status: u64) -> &'static str {
+    match status {
+        1 => "PENDING",
+        2 => "RUNNING",
+        3 => "DONE",
+        4 => "INVALID",
+        5 => "CLEARED",
+        6 => "CANCELED",
+        7 => "ERROR",
+        8 => "GENERATING",
+        9 => "WAITING",
+        11 => "QUEUED",
+        12 => "INTERRUPTED",
+        _ => "UNSPECIFIED",
+    }
+}
+
+/// The newest `limit` steps that have not ended: `(index, kind, status)`, by the row's own columns.
+#[cfg(feature = "sqlite")]
+pub(super) fn unfinished_steps(path: &Path, limit: usize) -> Result<Vec<(i64, &'static str, &'static str)>> {
+    crate::harness::store::sqlite::open_ro(path)?.read_snapshot(|conn, _| {
+        let mut stmt = conn.prepare(
+            "SELECT idx, step_type, status FROM steps WHERE status IN (1, 2, 8, 9, 11) ORDER BY idx DESC LIMIT ?1",
+        )?;
+        let steps = stmt
+            .query_map([limit as i64], |row| {
+                let (ty, status): (i64, i64) = (row.get(1)?, row.get(2)?);
+                let kind = KINDS.iter().find(|(_, of, _)| *of != 0 && *of == ty as u64);
+                let kind = kind.map_or("NATIVE_UNKNOWN", |(_, _, name)| name);
+                Ok((row.get(0)?, kind, status_name(status as u64)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(steps)
+    })
+}
+
 fn project(
     stage: &Stage,
     step: &Proto,
@@ -573,33 +639,6 @@ fn project(
     let file = &stage.file;
     // The `step` member set names the type. A cleared row can lose its member and keep
     // only `Step.type` (CortexStepType) or SQLite `steps.step_type`.
-    const KINDS: [(u32, u64, &str); 25] = [
-        (19, 14, "USER_INPUT"),
-        (20, 15, "PLANNER_RESPONSE"),
-        (140, 132, "GENERIC"),
-        (114, 101, "SYSTEM_MESSAGE"),
-        (30, 23, "CHECKPOINT"),
-        (24, 17, "ERROR_MESSAGE"),
-        (28, 21, "RUN_COMMAND"),
-        (14, 8, "VIEW_FILE"),
-        (15, 9, "LIST_DIRECTORY"),
-        (10, 5, "CODE_ACTION"),
-        (23, 0, "WRITE_TO_FILE"),
-        (98, 86, "FILE_CHANGE"),
-        (13, 7, "GREP_SEARCH"),
-        (34, 25, "FIND"),
-        (37, 28, "COMMAND_STATUS"),
-        (40, 31, "READ_URL_CONTENT"),
-        (42, 33, "SEARCH_WEB"),
-        (47, 38, "MCP_TOOL"),
-        (62, 51, "LIST_RESOURCES"),
-        (63, 52, "READ_RESOURCE"),
-        (12, 2, "FINISH"),
-        (143, 127, "INVOKE_SUBAGENT"),
-        (154, 138, "ASK_QUESTION"),
-        (103, 90, "EPHEMERAL_MESSAGE"),
-        (111, 98, "CONVERSATION_HISTORY"),
-    ];
     let declared = scalar(step, 1).or(side.step_type);
     let (kind, payload) = KINDS
         .iter()
@@ -610,20 +649,7 @@ fn project(
         })
         .unwrap_or(("NATIVE_UNKNOWN", None));
     let payload = payload.map(|payload| payload.message(file)).transpose()?;
-    let status = match scalar(step, 4).or(side.status).unwrap_or(0) {
-        1 => "PENDING",
-        2 => "RUNNING",
-        3 => "DONE",
-        4 => "INVALID",
-        5 => "CLEARED",
-        6 => "CANCELED",
-        7 => "ERROR",
-        8 => "GENERATING",
-        9 => "WAITING",
-        11 => "QUEUED",
-        12 => "INTERRUPTED",
-        _ => "UNSPECIFIED",
-    };
+    let status = status_name(scalar(step, 4).or(side.status).unwrap_or(0));
     write!(
         out,
         "{{\"step_index\":{index},\"type\":\"{kind}\",\"status\":\"{status}\",\"native_store\":true"

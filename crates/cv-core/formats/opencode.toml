@@ -82,7 +82,7 @@ path = "~/.local/share/opencode"
 "media and documents a session names by path" = ["opencode.db#blob*"]
 "superseded: the harness no longer writes it" = ["storage/*"]
 "what a shell printed" = ["shell"]
-"says something about agents, and cv does not read it yet" = [
+"about agents, and holding nothing on the machine this was written on: not read until there is something to read against" = [
   "opencode.db#session_inbox", "opencode.db#job", "opencode.db#schedule",
 ]
 

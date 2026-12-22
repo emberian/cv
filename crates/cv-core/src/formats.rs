@@ -787,12 +787,23 @@ pub fn census_homes(harness: Option<Harness>, sample: usize) -> BTreeMap<String,
         .filter(|h| harness.is_none_or(|want| want == *h))
         .collect();
     #[cfg(feature = "parallel")]
-    {
+    let mut found: BTreeMap<_, _> = {
         use rayon::prelude::*;
         wanted.par_iter().filter_map(of).collect()
-    }
+    };
     #[cfg(not(feature = "parallel"))]
-    wanted.iter().filter_map(of).collect()
+    let mut found: BTreeMap<_, _> = wanted.iter().filter_map(of).collect();
+    // `~/.kimi-code` is beside `~/.kimi` and is another harness's own.
+    let named: BTreeSet<String> = manifests()
+        .into_iter()
+        .filter_map(|(_, m)| m.ok())
+        .flat_map(|m| m.home)
+        .filter_map(|home| Some(home.path.rsplit('/').next()?.to_owned()))
+        .collect();
+    for home in found.values_mut().flatten() {
+        home.beside.retain(|name| !named.contains(name));
+    }
+    found
 }
 
 /// The record type a carrier message stands for: `extra[<harness>]["record_type"]` (the v2

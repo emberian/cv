@@ -5,7 +5,7 @@
 # tests/formats_manifest.rs holds it to the adapter source.
 
 harness = "claude"
-source_files = ["harness/claude.rs", "harness/claude/record.rs", "harness/claude_workflow.rs", "harness/wire/anthropic.rs", "harness/wire/mod.rs"]
+source_files = ["harness/claude.rs", "harness/claude/live.rs", "harness/claude/record.rs", "harness/claude_workflow.rs", "harness/wire/anthropic.rs", "harness/wire/mod.rs"]
 ignore_literals = ["jsonl", "json"]
 store = [
   "~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl",
@@ -143,6 +143,9 @@ env = "CLAUDE_CONFIG_DIR"
 "projects/*/*/workflows" = "workflow"
 "projects/*/*/tool-results" = "the tool result that names the file"
 "tasks/*/*.json" = "show --kind plan"
+"sessions/*.json" = "ls --now, show --kind now"
+"jobs/*/state.json" = "show --kind now"
+"projects/*/memory" = "show --kind memory (names, not text)"
 [home.unread]
 "credentials and account identity: never opened" = [
   "sessions/*.key", "daemon/control.key", ".credentials.json", "mcp-needs-auth-cache.json",
@@ -173,9 +176,10 @@ env = "CLAUDE_CONFIG_DIR"
 "written by a model about a session, later (/insights): an opinion, not a record" = ["usage-data"]
 "written by cv beside the session it reshaped" = ["projects/*/*.flat.jsonl", "projects/*/*.rewind.json"]
 "feedback the person sent the vendor" = ["feedback"]
-"says something about agents, and cv does not read it yet" = [
-  "sessions/*.json", "jobs", "plans", "projects/*/memory",
-]
+"written by a tool call the transcript records whole" = ["plans"]
+"what a background job said on its way to the state cv reads" = ["jobs/*/timeline.jsonl"]
+"work files of a background job" = ["jobs/*/tmp", "jobs/*/parent-transcript.jsonl", "jobs/*/recap.trigger"]
+"the app's window and interface state" = ["jobs/pins.json"]
 
 [[home]]
 path = "~/Library/Application Support/Claude"
