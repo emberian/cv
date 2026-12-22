@@ -313,7 +313,8 @@ pub(crate) struct WhoArgs {
     /// as a Claude Code session and its sub-agents do.
     #[arg(long = "as", value_name = "NAME")]
     pub as_: Option<String>,
-    /// The channel, when you joined more than one.
+    /// The channel, when you joined more than one. While no hub has been reached, one that you joined at
+    /// two hubs is written with the start of the hub database's id, as the refusal shows it: `1f3c9a2b:cv`.
     #[arg(long)]
     pub channel: Option<String>,
     /// The harness process, when cv cannot find it: a process that runs for as long as you do,
@@ -392,16 +393,11 @@ impl Caller {
     }
 
     /// The agent this call is from, at the hub whose database is `db`. A place that has not reached a hub
-    /// yet names none.
+    /// yet names none, and then it must be the only one that the call can mean.
     pub fn who(&self, who: &WhoArgs, db: Option<&str>) -> Result<Joined> {
         let all = self.read()?;
-        let latest = all.iter().max_by_key(|me| me.joined_at).map(|me| me.actor.db.clone());
-        let db = db.map(str::to_owned).or(latest);
-        let here: Vec<Joined> = all
-            .iter()
-            .filter(|me| Some(&me.actor.db) == db.as_ref())
-            .cloned()
-            .collect();
+        let at_hand = |me: &&Joined| db.is_none_or(|db| me.actor.db == db);
+        let here: Vec<Joined> = all.iter().filter(at_hand).cloned().collect();
         if here.is_empty() && !all.is_empty() {
             return usage(format!("{ELSEWHERE}. First: {JOIN}"));
         }
@@ -648,8 +644,23 @@ const JOIN: &str = "cv bus join <name> \"<your goal>\" --channel <project>";
 pub(super) const ELSEWHERE: &str = "you joined the bus at another hub, and this machine's place is linked to a hub \
                                     with another database, where nobody knows you";
 
+/// How much of a database's id tells it from another.
+const DB_SHOWN: usize = 8;
+
+/// Whether `me` joined `channel`, which is a name, or `<start of a database's id>:<name>`: no channel's name
+/// has a colon.
+fn is_in(me: &Joined, channel: &str) -> bool {
+    match channel.split_once(':') {
+        None => me.actor.channel == channel,
+        Some((db, name)) => !db.is_empty() && me.actor.db.starts_with(db) && me.actor.channel == name,
+    }
+}
+
 fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joined> {
-    let in_channel = |me: &&Joined| who.channel.as_ref().is_none_or(|c| *c == me.actor.channel);
+    let in_channel = |me: &&Joined| who.channel.as_ref().is_none_or(|channel| is_in(me, channel));
+    // A main conversation may speak for a sub-agent of its own process, to finish it when it has ended. No
+    // one else may use another's name.
+    let may = |me: &&Joined| known.is_none_or(|k| k.is(me) || (k.agent.is_none() && me.agent.is_some()));
     let names = |of: &[&Joined]| {
         let names: Vec<String> = of
             .iter()
@@ -662,11 +673,17 @@ fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joine
         return usage(format!("you have not joined the bus. First: {JOIN}"));
     }
     let candidates: Vec<&Joined> = match (&who.as_, known) {
-        (Some(name), _) => joined
-            .iter()
-            .filter(in_channel)
-            .filter(|me| me.actor.name == *name)
-            .collect(),
+        (Some(name), _) => {
+            let (own, others): (Vec<&Joined>, Vec<&Joined>) = joined
+                .iter()
+                .filter(in_channel)
+                .filter(|me| me.actor.name == *name)
+                .partition(may);
+            if let ([], [other, ..], Some(known)) = (own.as_slice(), others.as_slice(), known) {
+                return usage(known.is_not(name, other));
+            }
+            own
+        }
         (None, Some(known)) => joined.iter().filter(in_channel).filter(|me| known.is(me)).collect(),
         (None, None) => {
             return usage(format!(
@@ -677,15 +694,7 @@ fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joine
         }
     };
     match (candidates.as_slice(), &who.as_) {
-        ([me], Some(name)) => {
-            // A main conversation may speak for a sub-agent of its own process, to finish it when it
-            // has ended. No one else may use another's name.
-            match known {
-                Some(k) if !(k.is(me) || (k.agent.is_none() && me.agent.is_some())) => usage(k.is_not(name, me)),
-                _ => Ok((*me).clone()),
-            }
-        }
-        ([me], None) => Ok((*me).clone()),
+        ([me], _) => Ok((*me).clone()),
         ([], Some(name)) => usage(format!(
             "{name} has not joined from this process. Joined from here: {}. First: {JOIN}",
             names(&all)
@@ -693,6 +702,25 @@ fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joine
         ([], None) => usage(format!(
             "you have not joined the bus, or not that channel. First: {JOIN}"
         )),
+        ([first, rest @ ..], _) if rest.iter().any(|me| me.actor.db != first.actor.db) => {
+            let each: Vec<String> = candidates
+                .iter()
+                .map(|me| {
+                    let db: String = me.actor.db.chars().take(DB_SHOWN).collect();
+                    let (name, channel) = (&me.actor.name, &me.actor.channel);
+                    format!(
+                        "{name}, joined {}: --channel {db}:{channel}",
+                        super::clock(me.joined_at)
+                    )
+                })
+                .collect();
+            usage(format!(
+                "you joined the bus at more than one hub, and this machine's place has not reached any since it \
+                 started, so which one you mean is not known. Nothing was said. Add the one you mean, or try again \
+                 when the hub is back:\n  {}",
+                each.join("\n  ")
+            ))
+        }
         (some, Some(name)) => usage(format!(
             "{name} joined several channels: {}. Add --channel",
             names(some)
@@ -1037,13 +1065,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Nothing says at which hub the caller is while the place has not reached one.
+    #[test]
+    fn a_caller_without_a_hub_is_known_or_refused_but_never_guessed() {
+        let at = |db: &str, name: &str, channel: &str, session: &str, joined_at| {
+            let mut joined = me(name, channel, Some(session));
+            joined.actor.db = db.into();
+            Joined { joined_at, ..joined }
+        };
+        let bus = std::env::temp_dir().join(format!("cv-bus-{}", uuid::Uuid::new_v4()));
+        let s = "claude:s";
+        let caller = Caller {
+            process: Process {
+                pid: 1,
+                started: 1,
+                boot: "b".into(),
+            },
+            session: Some(s.into()),
+            kind: Kind::Claude,
+            known: Some(known(s, None)),
+            transcript: None,
+            bus: bus.clone(),
+        };
+        let all = vec![
+            at("first-database", "ann", "cv", s, 1),
+            at("other-database", "ann", "cv", s, 3),
+            at("first-database", "ann", "lean", s, 1),
+            // The latest of all, and another conversation of the same process.
+            at("third-database", "ann", "sig", "claude:t", 9),
+        ];
+        joined::change(&bus, &caller.file(), |joined| {
+            *joined = all;
+            Ok(())
+        })
+        .unwrap();
+        let db = |channel, db| match caller.who(&who(Some("ann"), channel), db) {
+            Ok(me) => me.actor.db,
+            Err(e) => format!("no: {e}"),
+        };
+        assert_eq!(db(Some("cv"), Some("first-database")), "first-database");
+        assert_eq!(db(Some("lean"), None), "first-database");
+        let refused = db(Some("cv"), None);
+        for named in ["--channel first-da:cv", "--channel other-da:cv"] {
+            assert!(refused.contains(named), "{refused}");
+        }
+        assert!(!refused.contains("third"), "{refused}");
+        assert_eq!(db(Some("first-da:cv"), None), "first-database");
+        assert_eq!(db(Some("other-da:cv"), Some("other-database")), "other-database");
+        assert!(db(Some("sig"), None).contains("--resume"));
+        std::fs::remove_dir_all(&bus).unwrap();
+    }
+
     #[test]
     fn a_running_command_line_can_be_read() {
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5 # it's \"cv bus wait\""])
             .spawn()
             .unwrap();
-        let read = shell_of(child.id() as i64);
+        // Linux shows a process that is just starting its program with an empty command line.
+        let began = std::time::Instant::now();
+        let mut read = shell_of(child.id() as i64);
+        while read.as_ref().is_none_or(|shell| shell.command_line.is_empty()) && began.elapsed().as_secs() < 5 {
+            read = shell_of(child.id() as i64);
+        }
         let _ = child.kill();
         let _ = child.wait();
         let shell = read.expect("a child of this process can be read");

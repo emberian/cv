@@ -299,6 +299,10 @@ Each verb is a new process, so `caller.rs` looks for what outlives it. Seen on m
   harness, the call is refused and names `--pid`.
 - **Session.** Only that harness's own variable: `CLAUDE_CODE_SESSION_ID` if `CLAUDE_PID` is that
   process, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`.
+- **Hub.** The place's hello names the database it is linked to, or was last, and only what the caller joined
+  there counts. A place that has reached no hub since it started names none. The call then stands if just one
+  joined record fits its caller, name and channel. If records at several hubs fit, it is refused, and the
+  refusal shows how to name each: `--channel <start of the database's id>:<channel>`.
 - **Name.** `join` records the name and incarnation in `bus/agents/<pid>-<start>.json`. A Codex
   thread or an Antigravity conversation is then known by its session.
 - **Claude Code sub-agents** have their parent's process and session, and nothing in their shell names
