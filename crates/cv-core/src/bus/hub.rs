@@ -69,11 +69,11 @@ pub(super) fn now_ms() -> i64 {
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Whether a waiter should look again. A queued lock must not count: the waiters it woke would ask
-/// for their own locks and wake it in turn, for ever.
+/// Whether a waiter should look again. Asking for a turn that has not come must not count: the waiters
+/// it woke would ask for their own and wake it in turn, for ever.
 fn others_can_see(request: &Request, outcome: &Outcome) -> bool {
     match (&request.op, outcome) {
-        (_, Outcome::Refused(_) | Outcome::Ok(Reply::Queued { .. })) => false,
+        (_, Outcome::Refused(_)) | (Op::Collect { .. }, Outcome::Ok(Reply::Queued { .. })) => false,
         (_, Outcome::Ok(Reply::Present { changed, .. })) => *changed,
         (Op::Ack { .. } | Op::Renew { .. }, _) => false,
         (op, _) => !op.is_read(),

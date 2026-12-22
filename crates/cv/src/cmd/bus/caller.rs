@@ -480,8 +480,15 @@ impl Caller {
         }
     }
 
-    pub fn set_queued(&self, me: &Joined, queued: Option<Queued>) -> Result<()> {
-        self.change(me, |all, at| all[at].queued = queued)
+    pub fn set_turn(&self, me: &Joined, queued: Queued) -> Result<()> {
+        self.change(me, |all, at| all[at].queued = Some(queued))
+    }
+
+    /// Another call of the same agent may have begun a newer one, which stays.
+    pub fn end_turn(&self, me: &Joined, turn: i64) -> Result<()> {
+        self.change(me, |all, at| {
+            all[at].queued.take_if(|queued| queued.turn == turn);
+        })
     }
 
     /// The hub no longer knows this incarnation: the name must be joined again.

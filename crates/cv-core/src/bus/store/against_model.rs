@@ -7,9 +7,13 @@
 use super::*;
 use std::fmt::Write as _;
 
-const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
-const RESOURCES: [&str; 5] = ["p", "q", "r", "s", "t"];
+/// Two projects that use the same names.
+const AGENTS: [(&str, &str); 6] = [("c", "a"), ("d", "a"), ("c", "b"), ("c", "e"), ("d", "b"), ("d", "e")];
+/// `file:/x` and `file:mac:/x` are one file for some of the agents.
+const RESOURCES: [&str; 5] = ["p", "file:/x", "concept:k", "q", "file:mac:/x"];
+/// The names the homes go by at first. The first and the last are on one machine.
 const PLACES: [&str; 3] = ["mac", "hbox", "bb2"];
+const HOMES: [&str; 3] = ["m1:/one", "m2:/one", "m1:/two"];
 const DAY: i64 = 86_400_000;
 
 /// SplitMix64.
@@ -49,9 +53,11 @@ enum Step {
         set: usize,
         ttl: i64,
     },
-    /// Ask again for whatever this agent is queued for.
+    /// Ask again for a turn this agent was once given: the last, or an earlier one that some wait of
+    /// its own never heard the end of.
     Poll {
         who: usize,
+        back: usize,
     },
     Release {
         who: usize,
@@ -161,14 +167,17 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 },
                 ttl,
             },
-            5..=7 => Step::Poll { who },
+            5..=7 => Step::Poll {
+                who,
+                back: if rng.one_in(3) { 1 + rng.below(3) } else { 0 },
+            },
             8 | 9 => Step::Release {
                 who,
                 set: if rng.one_in(3) { 0 } else { set(rng) },
             },
             10 => Step::Wait([1, 900, 6_000, 31_000, 61_000, DAY][rng.below(if only_locks { 5 } else { 6 })]),
             11 if clock_moves => Step::SetClock([-3_600_000, -5_000, -1, 7_000, 365 * DAY, -365 * DAY][rng.below(6)]),
-            11 => Step::Poll { who },
+            11 => Step::Poll { who, back: 0 },
             12 => Step::Renew {
                 who,
                 set: if rng.one_in(3) { 0 } else { set(rng) },
@@ -259,6 +268,9 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
 
 // The model. Everything is a list searched from the front, and a deadline is the time that is left.
 
+// An agent is known by one string, `<channel>/<name>`, and a thing by what it is: a file on a machine,
+// a concept of a channel.
+
 #[derive(Clone)]
 struct MAgent {
     name: String,
@@ -281,15 +293,20 @@ struct MLease {
     holder: String,
     fence: i64,
     left: i64,
+    /// The turn that brought it.
+    turn: i64,
 }
 #[derive(Clone)]
 struct MTurn {
+    id: i64,
     name: String,
     wants: Vec<String>,
+    ttl: i64,
     left: i64,
 }
 #[derive(Clone)]
 struct MMessage {
+    channel: String,
     at: i64,
     kind: MessageKind,
     from: String,
@@ -326,9 +343,14 @@ struct Model {
     fences: Vec<(String, i64)>,
     /// In the order they were asked.
     turns: Vec<MTurn>,
+    /// How many turns were ever begun.
+    begun: i64,
+    /// Who once held what, and has not been told that it ran out.
+    lapsed: Vec<(String, String)>,
     /// `seq` is the position, from 1.
     messages: Vec<MMessage>,
     answered: Vec<(String, Reply)>,
+    /// In the order they were first heard.
     homes: Vec<MHome>,
     known: Vec<Known>,
     /// What the request at hand says about its time, and whether somebody waits for its answer.
@@ -351,6 +373,9 @@ impl Model {
         self.leases.iter_mut().for_each(|l| l.left -= elapsed);
         self.turns.iter_mut().for_each(|t| t.left -= elapsed);
         self.homes.iter_mut().for_each(|h| h.unheard += elapsed);
+        for l in self.leases.iter().filter(|l| l.left <= 0) {
+            self.lapsed.push((l.holder.clone(), l.resource.clone()));
+        }
         self.leases.retain(|l| l.left > 0);
         self.turns.retain(|t| t.left > 0);
         // BUS.md: a name another home has is refused, and changes nothing.
@@ -373,39 +398,46 @@ impl Model {
                 agent.turn = AgentState::Unseen;
             }
         }
-        self.homes.retain(|h| h.home != request.home);
         for agent in &mut self.agents {
             agent.ended_at = agent.ended_at.map(|at| at.min(wall));
         }
-        self.homes.push(MHome {
+        let heard = MHome {
             home: request.home.clone(),
             place: request.place.clone(),
             unheard: 0,
-        });
+        };
+        match self.homes.iter_mut().find(|h| h.home == request.home) {
+            Some(home) => *home = heard,
+            None => self.homes.push(heard),
+        }
 
         let kept = !matches!(
             request.op,
-            Op::Inbox { .. } | Op::Check { .. } | Op::Overview { .. } | Op::Presence { .. }
+            Op::Inbox { .. }
+                | Op::Check { .. }
+                | Op::Overview { .. }
+                | Op::Presence { .. }
+                | Op::Collect { .. }
+                | Op::Renew { .. }
         );
         let earlier = self.answered.iter().find(|(id, _)| *id == request.op_id);
         if let (true, Some((_, reply))) = (kept, earlier) {
-            if let Reply::Granted { leases } | Reply::Renewed { leases } = reply {
-                let live = |l: &Lease| {
-                    self.leases
-                        .iter()
-                        .any(|m| m.resource == l.resource && m.fence == l.fence)
+            // A lock sent again is still the one turn it was given.
+            if let (Op::Lock { actor, .. }, Reply::Granted { turn, .. } | Reply::Queued { turn, .. }) =
+                (&request.op, reply)
+            {
+                let turn = *turn;
+                return match self.collect(actor, turn) {
+                    Ok(reply) => Outcome::Ok(reply),
+                    Err(refusal) => Outcome::Refused(refusal),
                 };
-                let resources: Vec<_> = leases.iter().filter(|l| !live(l)).map(|l| l.resource.clone()).collect();
-                if !resources.is_empty() {
-                    return Outcome::Refused(Refusal::NotHeld { resources });
-                }
             }
             return Outcome::Ok(reply.clone());
         }
         let before = self.clone();
         match self.run(&request.home, &request.op) {
             Ok(reply) => {
-                if kept && !matches!(reply, Reply::Queued { .. }) {
+                if kept {
                     self.answered.push((request.op_id.clone(), reply.clone()));
                 }
                 Outcome::Ok(reply)
@@ -415,12 +447,14 @@ impl Model {
                 let (true, Op::Say { actor, .. }) = (request.spooled, &request.op) else {
                     return Outcome::Refused(refusal);
                 };
-                let seq = self.find(&actor.name).map(|_| {
+                let name = key(actor);
+                let seq = self.find(&name).map(|_| {
                     self.messages.push(MMessage {
+                        channel: actor.channel.clone(),
                         at: self.wall,
                         kind: MessageKind::Bounce,
                         from: format!("place:{}", request.place),
-                        to: Some(actor.name.clone()),
+                        to: Some(name.clone()),
                         re: None,
                         body: String::new(),
                         session: None,
@@ -463,12 +497,12 @@ impl Model {
             .agents
             .iter()
             .filter(|a| a.conversation == Conversation::Main && a.ended.is_none() && a.home == me.home)
-            .filter(|a| a.process.is_some() && a.process == me.process)
+            .filter(|a| a.process.is_some() && a.process == me.process && channel(&a.name) == channel(name))
             .collect();
         mains.sort_by_key(|a| (a.session != me.session, a.name.clone()));
         let main = mains.first()?;
         Some(Waker {
-            name: main.name.clone(),
+            name: short(&main.name),
             state: self.state(main),
             agent: id.clone(),
         })
@@ -480,6 +514,7 @@ impl Model {
     }
     fn hub_writes(&mut self, kind: MessageKind, about: &str, to: &str, re: i64) {
         self.messages.push(MMessage {
+            channel: channel(about),
             at: self.wall,
             kind,
             from: about.into(),
@@ -522,8 +557,9 @@ impl Model {
             let stop = Known::Stop { seq: *seq };
             if *state == AgentState::Stopped && !self.known.contains(&stop) {
                 self.known.push(stop);
-                if let Some(waker) = self.waker(to).filter(|w| w.name == *asker) {
-                    self.waker_knows(to, &waker.name, *seq); // The one notice says both.
+                if let Some(waker) = self.waker(to).filter(|w| in_channel_of(to, &w.name) == *asker) {
+                    self.waker_knows(to, &in_channel_of(to, &waker.name), *seq);
+                    // The one notice says both.
                 }
                 self.hub_writes(MessageKind::Notice, to, asker, *seq);
                 return true;
@@ -532,12 +568,11 @@ impl Model {
         let mut names: Vec<String> = self.agents.iter().map(|a| a.name.clone()).collect();
         names.sort();
         for name in names {
-            let Some(waker) = self.waker(&name) else { continue };
+            let Some(waker) = self.waker(&name).map(|w| in_channel_of(&name, &w.name)) else {
+                continue;
+            };
             let waiting = self.waiting(&name);
-            let who = (
-                waker.name.clone(),
-                self.agents[self.find(&waker.name).unwrap()].incarnation,
-            );
+            let who = (waker.clone(), self.agents[self.find(&waker).unwrap()].incarnation);
             let knows = |k: &Known| {
                 matches!(k, Known::Waits { agent, waker, seq }
                     if *agent == name && *waker == who && waiting.contains(seq))
@@ -546,12 +581,12 @@ impl Model {
                 continue;
             }
             let news = waiting.iter().find(|seq| {
-                let own = self.messages[**seq as usize - 1].from == waker.name;
+                let own = self.messages[**seq as usize - 1].from == waker;
                 !(own && self.known.contains(&Known::Stop { seq: **seq }))
             });
             if let Some(seq) = news.copied() {
-                self.waker_knows(&name, &waker.name, seq);
-                self.hub_writes(MessageKind::Notice, &name, &waker.name, seq);
+                self.waker_knows(&name, &waker, seq);
+                self.hub_writes(MessageKind::Notice, &name, &waker, seq);
                 return true;
             }
         }
@@ -605,7 +640,7 @@ impl Model {
     }
     fn speaker(&self, actor: &Actor) -> Result<usize, Refusal> {
         let name = actor.name.clone();
-        let Some(i) = self.find(&name) else {
+        let Some(i) = self.find(&key(actor)) else {
             return Err(Refusal::NotJoined { name });
         };
         if self.agents[i].incarnation != actor.incarnation {
@@ -628,11 +663,12 @@ impl Model {
     fn recipient(&self, name: &str) -> Result<AgentState, Refusal> {
         match self.find(name) {
             Some(i) => Ok(self.state(&self.agents[i])),
-            None => Err(Refusal::NoSuchRecipient { name: name.into() }),
+            None => Err(Refusal::NoSuchRecipient { name: short(name) }),
         }
     }
     fn post(&mut self, i: usize, kind: MessageKind, to: Option<&str>, re: Option<i64>, body: &str) -> i64 {
         self.messages.push(MMessage {
+            channel: channel(&self.agents[i].name),
             at: self.wall,
             kind,
             from: self.agents[i].name.clone(),
@@ -648,6 +684,7 @@ impl Model {
     fn forget_claims(&mut self, name: &str) {
         self.leases.retain(|l| l.holder != name);
         self.turns.retain(|t| t.name != name);
+        self.lapsed.retain(|(who, _)| who != name);
     }
     fn depart(&mut self, i: usize, state: AgentState) {
         self.agents[i].ended = Some(state);
@@ -662,7 +699,12 @@ impl Model {
                 let m = &self.messages[*seq as usize - 1];
                 match &m.to {
                     Some(to) => *to == agent.name && *seq > agent.direct,
-                    None => !direct_only && m.from != agent.name && *seq > agent.broadcast,
+                    None => {
+                        !direct_only
+                            && m.channel == channel(&agent.name)
+                            && m.from != agent.name
+                            && *seq > agent.broadcast
+                    }
                 }
             })
             .collect()
@@ -670,20 +712,58 @@ impl Model {
     fn lease(&self, resource: &str) -> Option<&MLease> {
         self.leases.iter().find(|l| l.resource == resource)
     }
+    /// What a name means, said by `home` in `channel`: a thing there is only one of.
+    fn thing(&self, home: &str, channel: &str, name: &str) -> Result<String, Refusal> {
+        let machine = |home: &str| home.split(':').next().unwrap().to_owned();
+        if let Some(path) = name.strip_prefix("file:") {
+            let (place, path) = path.split_at(path.find('/').unwrap());
+            let on = match place.strip_suffix(':') {
+                None => machine(home),
+                Some(place) => match self.homes.iter().find(|h| h.place == place) {
+                    Some(h) => machine(&h.home),
+                    None => return Err(invalid("")),
+                },
+            };
+            return Ok(format!("{on} has {path}"));
+        }
+        Ok(match name.strip_prefix("concept:") {
+            Some(what) => format!("concept:{channel}:{what}"),
+            None => name.to_owned(),
+        })
+    }
+    fn things(&self, home: &str, channel: &str, names: &[String]) -> Result<Vec<String>, Refusal> {
+        let things: Result<BTreeSet<String>, Refusal> = names.iter().map(|n| self.thing(home, channel, n)).collect();
+        Ok(things?.into_iter().collect())
+    }
+    /// How people read it: a machine goes by its first home's name.
+    fn read(&self, thing: &str) -> String {
+        match thing.split_once(" has ") {
+            None => thing.to_owned(),
+            Some((machine, path)) => {
+                let of = |h: &&MHome| h.home.starts_with(&format!("{machine}:"));
+                format!("file:{}:{path}", self.homes.iter().find(of).unwrap().place)
+            }
+        }
+    }
+    fn all_read(&self, things: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut names: Vec<String> = things.into_iter().map(|t| self.read(&t)).collect();
+        names.sort();
+        names
+    }
     fn shown(&self, resources: &[String]) -> Vec<Lease> {
-        resources
+        let mut leases: Vec<Lease> = resources
             .iter()
             .map(|r| {
                 let l = self.lease(r).unwrap();
                 Lease {
-                    resource: l.resource.clone(),
-                    holder: l.holder.clone(),
+                    resource: self.read(&l.resource),
                     fence: l.fence,
                     expires_at: self.wall + l.left,
-                    intent: None,
                 }
             })
-            .collect()
+            .collect();
+        leases.sort_by(|a, b| a.resource.cmp(&b.resource));
+        leases
     }
     fn needs(&self, turn: &MTurn) -> Vec<String> {
         let mine = |r: &String| self.lease(r).is_some_and(|l| l.holder == turn.name);
@@ -729,15 +809,17 @@ impl Model {
         found
     }
 
-    fn lock(&mut self, me: &str, resources: &[String], ttl: i64) -> Result<Reply, Refusal> {
-        let wants: Vec<String> = resources.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    fn lock(&mut self, me: &str, wants: Vec<String>, ttl: i64) -> Result<Reply, Refusal> {
         match self.turns.iter_mut().find(|t| t.name == me && t.wants == wants) {
-            Some(turn) => turn.left = QUEUE_KEEP_MS,
+            Some(turn) => turn.ttl = ttl,
             None => {
                 self.turns.retain(|t| t.name != me);
+                self.begun += 1;
                 self.turns.push(MTurn {
+                    id: self.begun,
                     name: me.into(),
-                    wants: wants.clone(),
+                    wants,
+                    ttl,
                     left: QUEUE_KEEP_MS,
                 });
             }
@@ -746,12 +828,34 @@ impl Model {
             // The names are checked by the caller: any circle will do.
             return Err(Refusal::Deadlock { with: vec![] });
         }
-        let mine = self.turns.iter().find(|t| t.name == me).unwrap();
-        let needs = self.needs(mine);
+        Ok(self.serve(me))
+    }
+
+    /// BUS.md, *Turns*: only a turn that is still there can be asked for, or what it brought.
+    fn collect(&mut self, actor: &Actor, turn: i64) -> Result<Reply, Refusal> {
+        self.worker(actor)?;
+        let me = key(actor);
+        if self.turns.iter().any(|t| t.id == turn && t.name == me) {
+            return Ok(self.serve(&me));
+        }
+        let brought = |l: &&MLease| l.turn == turn && l.holder == me;
+        let brought: Vec<String> = self.leases.iter().filter(brought).map(|l| l.resource.clone()).collect();
+        if brought.is_empty() {
+            return Err(Refusal::TurnOver { turn });
+        }
+        Ok(Reply::Granted {
+            turn,
+            leases: self.shown(&brought),
+        })
+    }
+
+    fn serve(&mut self, me: &str) -> Reply {
+        let mine = self.turns.iter().find(|t| t.name == me).unwrap().clone();
+        let needs = self.needs(&mine);
         let mut behind: Vec<Blocker> = Vec::new();
         for r in &needs {
             if let Some(l) = self.lease(r) {
-                behind.push(blocker(r, &l.holder, true));
+                behind.push(blocker(&self.read(r), &l.holder, true));
             }
         }
         for other in self.serving_order() {
@@ -760,18 +864,21 @@ impl Model {
             }
             for r in self.needs(other) {
                 if needs.contains(&r) {
-                    behind.push(blocker(&r, &other.name, false));
+                    behind.push(blocker(&self.read(&r), &other.name, false));
                 }
             }
         }
         if !behind.is_empty() {
-            behind.sort_by(|a, b| (!a.holds, &a.resource, &a.name).cmp(&(!b.holds, &b.resource, &b.name)));
-            return Ok(Reply::Queued { behind });
+            behind.sort_by(|a, b| (!a.holds, &a.resource, &a.who).cmp(&(!b.holds, &b.resource, &b.who)));
+            self.turns.iter_mut().find(|t| t.name == me).unwrap().left = QUEUE_KEEP_MS;
+            return Reply::Queued { turn: mine.id, behind };
         }
         self.turns.retain(|t| t.name != me);
-        for r in &wants {
+        self.lapsed.retain(|(who, r)| who != me || !mine.wants.contains(r));
+        for r in &mine.wants {
             if let Some(l) = self.leases.iter_mut().find(|l| l.resource == *r) {
-                l.left = l.left.max(ttl);
+                l.left = l.left.max(mine.ttl);
+                l.turn = mine.id;
                 continue;
             }
             if !self.fences.iter().any(|f| f.0 == *r) {
@@ -784,23 +891,28 @@ impl Model {
                 resource: r.clone(),
                 holder: me.into(),
                 fence,
-                left: ttl,
+                left: mine.ttl,
+                turn: mine.id,
             });
         }
-        Ok(Reply::Granted {
-            leases: self.shown(&wants),
-        })
+        Reply::Granted {
+            turn: mine.id,
+            leases: self.shown(&mine.wants),
+        }
     }
 
     fn run(&mut self, home: &str, op: &Op) -> Result<Reply, Refusal> {
         match op {
             Op::Join {
+                channel,
                 name,
                 session,
                 process,
                 conversation,
                 ..
             } => {
+                let short = name;
+                let name = &format!("{channel}/{name}");
                 if session.is_none() && process.is_none() {
                     return Err(invalid("join with a session or a process, so the name has an owner"));
                 }
@@ -819,7 +931,7 @@ impl Model {
                         direct: now,
                         broadcast: now,
                     });
-                    return Ok(joined(name, 1, false, 0));
+                    return Ok(joined(channel, short, 1, false, 0));
                 };
                 let old = self.agents[i].clone();
                 let same_one = old.conversation == *conversation;
@@ -827,7 +939,7 @@ impl Model {
                 let same_session = same_one && session.is_some() && old.session == *session;
                 if old.ended.is_none() && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
-                        name: name.clone(),
+                        name: short.clone(),
                         session: old.session.clone(),
                         place: self.home(&old).place.clone(),
                     });
@@ -850,10 +962,17 @@ impl Model {
                 let agent = self.agents[i].clone();
                 self.works(name);
                 let unread = self.unread(&agent, false).len() as i64;
-                Ok(joined(name, agent.incarnation, same_process || same_session, unread))
+                Ok(joined(
+                    channel,
+                    short,
+                    agent.incarnation,
+                    same_process || same_session,
+                    unread,
+                ))
             }
             Op::Say { actor, to, body } => {
                 let i = self.speaker(actor)?;
+                let to = to.as_ref().map(|to| format!("{}/{to}", actor.channel));
                 let recipient = to.as_ref().map(|to| self.recipient(to)).transpose()?;
                 let seq = self.post(i, MessageKind::Say, to.as_deref(), None, body);
                 Ok(self.sent(to.as_deref(), seq, recipient))
@@ -863,6 +982,7 @@ impl Model {
                 if *to == actor.name {
                     return Err(invalid("that is a question to yourself"));
                 }
+                let to = &format!("{}/{to}", actor.channel);
                 let state = self.recipient(to)?;
                 let seq = self.post(i, MessageKind::Ask, Some(to), None, body);
                 Ok(self.sent(Some(to), seq, Some(state)))
@@ -873,7 +993,7 @@ impl Model {
                 let Some(question) = usize::try_from(*ask - 1).ok().and_then(|n| self.messages.get_mut(n)) else {
                     return Err(refusal);
                 };
-                if question.to.as_ref() != Some(&actor.name) || !matches!(question.ask, Some("open" | "bounced")) {
+                if question.to != Some(key(actor)) || !matches!(question.ask, Some("open" | "bounced")) {
                     return Err(refusal);
                 }
                 question.ask = Some("answered");
@@ -917,29 +1037,28 @@ impl Model {
                 ..
             } => {
                 self.worker(actor)?;
-                self.lock(&actor.name, resources, *ttl_ms)
+                let wants = self.things(home, &actor.channel, resources)?;
+                self.lock(&key(actor), wants, *ttl_ms)
             }
+            Op::Collect { actor, turn } => self.collect(actor, *turn),
             Op::Renew {
                 actor,
                 resources,
                 ttl_ms,
             } => {
                 self.worker(actor)?;
-                let mut held: Vec<String> = self
-                    .leases
-                    .iter()
-                    .filter(|l| l.holder == actor.name)
-                    .map(|l| l.resource.clone())
-                    .collect();
-                held.sort();
-                let wanted = if resources.is_empty() {
-                    held.clone()
+                let me = key(actor);
+                let held = |r: &String| self.lease(r).is_some_and(|l| l.holder == me);
+                let wanted: Vec<String> = if resources.is_empty() {
+                    let mine = self.leases.iter().map(|l| l.resource.clone());
+                    mine.filter(held).collect()
                 } else {
-                    resources.clone()
+                    self.things(home, &actor.channel, resources)?
                 };
-                let ended: Vec<String> = wanted.iter().filter(|r| !held.contains(r)).cloned().collect();
+                let ended: Vec<String> = wanted.iter().filter(|r| !held(r)).cloned().collect();
                 if !ended.is_empty() {
-                    return Err(Refusal::NotHeld { resources: ended });
+                    let resources = self.all_read(ended);
+                    return Err(Refusal::NotHeld { resources });
                 }
                 for l in self.leases.iter_mut().filter(|l| wanted.contains(&l.resource)) {
                     l.left = l.left.max(*ttl_ms);
@@ -950,36 +1069,49 @@ impl Model {
             }
             Op::Release { actor, resources } => {
                 self.speaker(actor)?;
-                let me = &actor.name;
-                let named = |r: &String| resources.is_empty() || resources.contains(r);
-                let queued: Vec<String> = self
-                    .turns
-                    .iter()
-                    .filter(|t| t.name == *me)
-                    .flat_map(|t| t.wants.clone())
-                    .collect();
-                let mut ending: Vec<String> = self
+                let me = key(actor);
+                let things = self.things(home, &actor.channel, resources)?;
+                let named = |r: &String| things.is_empty() || things.contains(r);
+                let held: Vec<String> = self
                     .leases
                     .iter()
-                    .filter(|l| l.holder == *me && named(&l.resource))
+                    .filter(|l| l.holder == me && named(&l.resource))
                     .map(|l| l.resource.clone())
                     .collect();
-                ending.sort();
-                self.leases.retain(|l| !(l.holder == *me && named(&l.resource)));
-                self.turns.retain(|t| !(t.name == *me && t.wants.iter().any(named)));
-                let lost = resources
+                let lost: Vec<String> = self
+                    .lapsed
                     .iter()
-                    .filter(|r| !ending.contains(r) && !queued.contains(r))
-                    .cloned()
+                    .filter(|(who, r)| *who == me && named(r))
+                    .map(|(_, r)| r.clone())
                     .collect();
+                let wants = |t: &MTurn| t.name == me && t.wants.iter().any(named);
+                let turn = self.turns.iter().find(|t| wants(t)).cloned();
+                let gave_up = turn.map(|t| t.wants).unwrap_or_default();
+                let unheld = things
+                    .iter()
+                    .filter(|r| !held.contains(r) && !lost.contains(r) && !gave_up.contains(r))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.leases.retain(|l| !(l.holder == me && named(&l.resource)));
+                self.lapsed.retain(|(who, r)| !(*who == me && named(r)));
+                self.turns.retain(|t| !wants(t));
                 Ok(Reply::Released {
-                    resources: ending,
-                    lost,
+                    resources: self.all_read(held),
+                    gave_up: self.all_read(gave_up),
+                    lost: self.all_read(lost),
+                    unheld: self.all_read(unheld),
                 })
             }
-            Op::Check { resource, fence, .. } => Ok(Reply::Checked {
-                live: self.lease(resource).is_some_and(|l| l.fence == *fence),
-            }),
+            Op::Check {
+                channel,
+                resource,
+                fence,
+            } => {
+                let thing = self.thing(home, channel.as_ref().unwrap(), resource)?;
+                Ok(Reply::Checked {
+                    live: self.lease(&thing).is_some_and(|l| l.fence == *fence),
+                })
+            }
             Op::Presence { dead, turns } => {
                 let mut changed = false;
                 let mut ending: Vec<usize> = (0..self.agents.len())
@@ -996,7 +1128,7 @@ impl Model {
                 if let Some(turns) = turns {
                     let mut working = Vec::new();
                     for a in self.agents.iter_mut().filter(|a| a.ended.is_none() && a.home == home) {
-                        let is = |x: &Actor| x.name == a.name && x.incarnation == a.incarnation;
+                        let is = |x: &Actor| key(x) == a.name && x.incarnation == a.incarnation;
                         let turn = if turns.working.iter().any(is) {
                             AgentState::Live
                         } else if turns.stopped.iter().any(is) {
@@ -1026,13 +1158,15 @@ impl Model {
             }
             Op::Done { actor, .. } => {
                 let i = self.speaker(actor)?;
-                for m in self.messages.iter_mut().filter(|m| m.from == actor.name) {
+                for m in self.messages.iter_mut().filter(|m| m.from == key(actor)) {
                     m.ask = m.ask.map(|state| if state == "open" { "moot" } else { state });
                 }
                 self.depart(i, AgentState::Done);
                 Ok(Reply::Done)
             }
-            Op::Status { .. } | Op::Overview { .. } | Op::Agents { .. } => unreachable!("not part of a history"),
+            Op::Status { .. } | Op::Overview { .. } | Op::Agents { .. } => {
+                unreachable!("not part of a history")
+            }
         }
     }
 
@@ -1042,8 +1176,8 @@ impl Model {
             seq,
             at: m.at,
             kind: m.kind,
-            from: m.from.clone(),
-            to: m.to.clone(),
+            from: short(&m.from),
+            to: m.to.as_deref().map(short),
             re: m.re,
             body: m.body.clone(),
             session: m.session.clone(),
@@ -1071,7 +1205,7 @@ impl Model {
             );
         }
         let mut leases: Vec<&MLease> = self.leases.iter().collect();
-        leases.sort_by(|a, b| a.resource.cmp(&b.resource));
+        leases.sort_by_key(|l| (channel(&l.holder), self.read(&l.resource)));
         for l in leases {
             let waiting: Vec<&str> = self
                 .turns
@@ -1082,31 +1216,50 @@ impl Model {
             let _ = writeln!(
                 out,
                 "{} held by {} #{} until {} waiting {waiting:?}",
-                l.resource,
+                self.read(&l.resource),
                 l.holder,
                 l.fence,
                 self.wall + l.left
             );
         }
         for (i, m) in self.messages.iter().enumerate().filter(|(_, m)| m.ask == Some("open")) {
-            let _ = writeln!(out, "open #{} {} {:?}", i + 1, m.from, m.to);
+            let _ = writeln!(out, "open #{} {} {:?}", i + 1, m.from, m.to.as_ref());
         }
         out
     }
 }
 
-fn blocker(resource: &str, name: &str, holds: bool) -> Blocker {
+fn key(actor: &Actor) -> String {
+    format!("{}/{}", actor.channel, actor.name)
+}
+fn full(who: &Who) -> String {
+    format!("{}/{}", who.channel, who.name)
+}
+fn channel(key: &str) -> String {
+    key.split('/').next().unwrap().to_owned()
+}
+/// The name alone. What is no agent (`place:mac`) has no channel.
+fn short(key: &str) -> String {
+    key.split('/').next_back().unwrap().to_owned()
+}
+fn in_channel_of(key: &str, name: &str) -> String {
+    format!("{}/{name}", channel(key))
+}
+fn blocker(resource: &str, key: &str, holds: bool) -> Blocker {
     Blocker {
         resource: resource.into(),
-        name: name.into(),
+        who: Who {
+            channel: channel(key),
+            name: short(key),
+        },
         holds,
         intent: None,
     }
 }
-fn joined(name: &str, incarnation: i64, resumed: bool, unread: i64) -> Reply {
+fn joined(channel: &str, name: &str, incarnation: i64, resumed: bool, unread: i64) -> Reply {
     Reply::Joined {
         actor: Actor {
-            channel: "c".into(),
+            channel: channel.into(),
             name: name.into(),
             incarnation,
         },
@@ -1119,19 +1272,30 @@ fn overview_text(o: &Overview) -> String {
     for a in &o.agents {
         let _ = writeln!(
             out,
-            "{} {} {:?} {:?} unread {}",
-            a.name, a.place, a.state, a.session, a.unread_direct
+            "{}/{} {} {:?} {:?} unread {}",
+            a.channel, a.name, a.place, a.state, a.session, a.unread_direct
         );
     }
-    for LeaseRow { lease: l, waiting, .. } in &o.leases {
+    for LeaseRow {
+        lease: l,
+        holder,
+        waiting,
+        ..
+    } in &o.leases
+    {
+        let waiting: Vec<String> = waiting.iter().map(full).collect();
         let _ = writeln!(
             out,
             "{} held by {} #{} until {} waiting {waiting:?}",
-            l.resource, l.holder, l.fence, l.expires_at
+            l.resource,
+            full(holder),
+            l.fence,
+            l.expires_at
         );
     }
     for q in &o.open_asks {
-        let _ = writeln!(out, "open #{} {} {:?}", q.seq, q.from, Some(&q.to));
+        let (from, to) = (format!("{}/{}", q.channel, q.from), format!("{}/{}", q.channel, q.to));
+        let _ = writeln!(out, "open #{} {from} {:?}", q.seq, Some(to));
     }
     out
 }
@@ -1147,6 +1311,8 @@ struct Run {
     /// Every handle each name was ever given, and the home it is from.
     handles: Vec<Vec<(Actor, String)>>,
     sent: Vec<Request>,
+    /// Every turn each agent was ever told it has.
+    turns: Vec<Vec<i64>>,
     /// Mark the next request as spooled.
     spooled: bool,
     trace: String,
@@ -1159,8 +1325,11 @@ impl Run {
             model: Model::default(),
             wall: 1_700_000_000_000,
             ops: 0,
-            names: PLACES.iter().map(|p| (format!("home of {p}"), p.to_string())).collect(),
-            handles: vec![Vec::new(); NAMES.len()],
+            names: std::iter::zip(HOMES, PLACES)
+                .map(|(home, place)| (home.into(), place.into()))
+                .collect(),
+            handles: vec![Vec::new(); AGENTS.len()],
+            turns: vec![Vec::new(); AGENTS.len()],
             sent: Vec::new(),
             spooled: false,
             trace: String::new(),
@@ -1178,8 +1347,25 @@ impl Run {
             "  {} {} {} {:?}\n      -> {got:?}",
             self.wall, request.place, request.op_id, request.op
         );
+        if let (
+            Op::Lock { actor, .. } | Op::Collect { actor, .. },
+            Outcome::Ok(Reply::Granted { turn, .. } | Reply::Queued { turn, .. }),
+        ) = (&request.op, &got)
+        {
+            let who = AGENTS.iter().position(|a| *a == (&actor.channel, &actor.name)).unwrap();
+            if !self.turns[who].contains(turn) {
+                self.turns[who].push(*turn);
+            }
+        }
         let turns_before = self.model.turns.clone();
         let mut expected = self.model.apply(&request, self.wall);
+        if let (
+            Outcome::Refused(Refusal::Invalid { reason }),
+            Outcome::Refused(Refusal::Invalid { reason: expected }),
+        ) = (&got, &mut expected)
+        {
+            expected.clone_from(reason);
+        }
         // The wording of a bounce is the hub's own, and so is the choice of a circle.
         if let Outcome::Ok(Reply::Inbox { messages, .. }) = &mut got {
             for m in messages
@@ -1198,7 +1384,7 @@ impl Run {
             Op::Lock { actor, resources, .. },
         ) = (&got, &mut expected, &request.op)
         {
-            self.check_circle(&turns_before, actor, resources, with)?;
+            self.check_circle(&turns_before, &request.home, actor, resources, with)?;
             *expected = with.clone();
         }
         if got != expected {
@@ -1213,7 +1399,7 @@ impl Run {
             spooled: false,
             said_at: None,
             op: Op::Overview {
-                channel: Some("c".into()),
+                channel: None,
                 ended: false,
             },
         };
@@ -1234,21 +1420,25 @@ impl Run {
     fn check_circle(
         &self,
         turns: &[MTurn],
+        home: &str,
         actor: &Actor,
         resources: &[String],
-        with: &[String],
+        with: &[Who],
     ) -> Result<(), String> {
         let mut model = self.model.clone();
-        model.turns = turns.iter().filter(|t| t.name != actor.name).cloned().collect();
+        let me = key(actor);
+        model.turns = turns.iter().filter(|t| t.name != me).cloned().collect();
         model.turns.push(MTurn {
-            name: actor.name.clone(),
-            wants: resources.to_vec(),
+            id: 0,
+            name: me.clone(),
+            wants: model.things(home, &actor.channel, resources).unwrap(),
+            ttl: 1,
             left: 1,
         });
-        let mut at = &actor.name;
-        for next in with.iter().chain([&actor.name]) {
-            let turn = model.turns.iter().find(|t| t.name == *at);
-            if !turn.is_some_and(|t| model.waits_for_holder(t, next)) {
+        let mut at = me.clone();
+        for next in with.iter().map(full).chain([me]) {
+            let turn = model.turns.iter().find(|t| t.name == at);
+            if !turn.is_some_and(|t| model.waits_for_holder(t, &next)) {
                 return Err(format!("{at} does not wait for {next}"));
             }
             at = next;
@@ -1296,8 +1486,8 @@ impl Run {
                 conversation,
             } => {
                 let op = Op::Join {
-                    channel: "c".into(),
-                    name: NAMES[who].into(),
+                    channel: AGENTS[who].0.into(),
+                    name: AGENTS[who].1.into(),
                     session: session.map(|s| format!("session-{s}")),
                     process: pid.map(process),
                     goal: None,
@@ -1338,8 +1528,8 @@ impl Run {
                     intent: None,
                 })?;
             }
-            Step::Poll { who } => {
-                self.poll(who)?;
+            Step::Poll { who, back } => {
+                self.poll(who, back)?;
             }
             Step::Release { who, set } => {
                 self.by(who, |actor| Op::Release {
@@ -1355,17 +1545,13 @@ impl Run {
                 })?;
             }
             Step::Check { what, back } => {
-                let last = self
-                    .model
-                    .fences
-                    .iter()
-                    .find(|f| f.0 == RESOURCES[what])
-                    .map_or(0, |f| f.1);
                 let home = self.names[0].0.clone();
+                let thing = self.model.thing(&home, "c", RESOURCES[what]).unwrap_or_default();
+                let last = self.model.fences.iter().find(|f| f.0 == thing).map_or(0, |f| f.1);
                 self.op(
                     &home,
                     Op::Check {
-                        channel: "c".into(),
+                        channel: Some("c".into()),
                         resource: RESOURCES[what].into(),
                         fence: last - back,
                     },
@@ -1375,7 +1561,7 @@ impl Run {
                 let body = format!("say {}", self.ops);
                 self.by(who, |actor| Op::Say {
                     actor,
-                    to: to.map(|to| NAMES[to].into()),
+                    to: to.map(|to| AGENTS[to].1.into()),
                     body,
                 })?;
             }
@@ -1383,13 +1569,13 @@ impl Run {
                 let body = format!("ask {}", self.ops);
                 self.by(who, |actor| Op::Ask {
                     actor,
-                    to: NAMES[to].into(),
+                    to: AGENTS[to].1.into(),
                     body,
                 })?;
             }
             Step::Reply { who, back } => {
                 // One of the last questions put to this name, whatever became of it.
-                let to_me = |m: &MMessage| m.ask.is_some() && m.to.as_deref() == Some(NAMES[who]);
+                let to_me = |m: &MMessage| m.ask.is_some() && m.to.as_ref() == Some(&name_of(who));
                 let asks: Vec<usize> = (0..self.model.messages.len())
                     .filter(|i| to_me(&self.model.messages[*i]))
                     .collect();
@@ -1480,34 +1666,35 @@ impl Run {
         Ok(())
     }
 
-    fn poll(&mut self, who: usize) -> Result<Option<Outcome>, String> {
-        let Some(turn) = self.model.turns.iter().find(|t| t.name == NAMES[who]).cloned() else {
+    /// As a real wait does: by the number it was given, whatever became of that turn since.
+    fn poll(&mut self, who: usize, back: usize) -> Result<Option<Outcome>, String> {
+        let Some(turn) = self.turns[who].iter().rev().nth(back).copied() else {
             return Ok(None);
         };
-        self.by(who, |actor| Op::Lock {
-            actor,
-            resources: turn.wants,
-            ttl_ms: MAX_TTL_MS,
-            intent: None,
-        })
+        self.by(who, |actor| Op::Collect { actor, turn })
     }
 
     /// Whoever is not waiting lets go, whoever is waiting keeps asking, and no time passes to
     /// rescue anyone: every round must serve somebody.
     fn drain(&mut self) -> Result<(), String> {
         let _ = writeln!(self.trace, "  -- everyone lets go and keeps asking");
+        self.step(&Step::Check { what: 0, back: 0 })?; // Both see what time it is.
         while !self.model.turns.is_empty() {
             let waiting = self.model.turns.len();
-            for (who, name) in NAMES.iter().enumerate() {
-                if !self.model.turns.iter().any(|t| t.name == *name) {
+            let waits = |run: &Self, who| run.model.turns.iter().any(|t| t.name == name_of(who));
+            for who in 0..AGENTS.len() {
+                if !waits(self, who) {
                     self.by(who, |actor| Op::Release {
                         actor,
                         resources: vec![],
                     })?;
                 }
             }
-            for who in (0..NAMES.len()).rev() {
-                if let Some(Outcome::Refused(refusal)) = self.poll(who)? {
+            for who in (0..AGENTS.len()).rev() {
+                if !waits(self, who) {
+                    continue;
+                }
+                if let Some(Outcome::Refused(refusal)) = self.poll(who, 0)? {
                     return Err(format!("refused a turn it was given: {refusal}"));
                 }
             }
@@ -1522,7 +1709,7 @@ impl Run {
 impl Run {
     /// Each inbox, whole: what a history never happened to read must agree as well.
     fn read_everything(&mut self) -> Result<(), String> {
-        for who in 0..NAMES.len() {
+        for who in 0..AGENTS.len() {
             self.by(who, |actor| Op::Inbox {
                 actor,
                 direct_only: false,
@@ -1533,6 +1720,9 @@ impl Run {
     }
 }
 
+fn name_of(who: usize) -> String {
+    format!("{}/{}", AGENTS[who].0, AGENTS[who].1)
+}
 fn process(pid: usize) -> Process {
     Process {
         pid: pid as i64,

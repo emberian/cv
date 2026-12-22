@@ -54,6 +54,22 @@ pub struct Actor {
     pub incarnation: i64,
 }
 
+/// An agent as the whole hub knows it: a name is unique only within its channel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Who {
+    pub channel: String,
+    pub name: String,
+}
+
+impl From<&Actor> for Who {
+    fn from(actor: &Actor) -> Self {
+        Self {
+            channel: actor.channel.clone(),
+            name: actor.name.clone(),
+        }
+    }
+}
+
 /// The operating-system process an agent runs in, exact across pid reuse and reboots.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Process {
@@ -136,13 +152,22 @@ pub enum Op {
         direct_only: bool,
     },
     /// All of `resources` or none, first come first served; but an agent holding what an earlier one
-    /// waits for goes before it. Ask again to keep the turn. An agent has one turn: asking for other
-    /// things gives up the first.
+    /// waits for goes before it. An agent has one turn: asking for other things gives up the first.
+    ///
+    /// A thing has one name and one holder on the whole hub. `file:/path` is on the machine that asks,
+    /// `file:<place>:/path` on that place's, `concept:` is the channel's own, and any other name is
+    /// taken as written.
     Lock {
         actor: Actor,
         resources: Vec<String>,
         ttl_ms: i64,
         intent: Option<String>,
+    },
+    /// Ask for a queued turn again, which keeps it, and take what it asked for when its time has come.
+    /// It never begins a turn: one that was given up stays so, whoever still asks for it.
+    Collect {
+        actor: Actor,
+        turn: i64,
     },
     /// Extend leases still held.
     Renew {
@@ -156,9 +181,10 @@ pub enum Op {
         actor: Actor,
         resources: Vec<String>,
     },
-    /// Whether `fence` is still the live lease on `resource`: asked just before a guarded write.
+    /// Whether `fence` is the live lease on `resource` as the hub answers. It says nothing of any later
+    /// moment. `channel` is needed only for a `concept:`.
     Check {
-        channel: String,
+        channel: Option<String>,
         resource: String,
         fence: i64,
     },
@@ -225,18 +251,25 @@ pub enum Reply {
         through: i64,
     },
     Granted {
+        turn: i64,
         leases: Vec<Lease>,
     },
     Queued {
+        /// What [`Op::Collect`] asks for.
+        turn: i64,
         behind: Vec<Blocker>,
     },
     Renewed {
         leases: Vec<Lease>,
     },
-    /// `lost` had already ended when this arrived: someone else may have written since.
     Released {
         resources: Vec<String>,
+        /// All that the turn asked for which this ended.
+        gave_up: Vec<String>,
+        /// Held once, and ended before this arrived: someone else may have written since.
         lost: Vec<String>,
+        /// Named here, and neither held nor waited for.
+        unheld: Vec<String>,
     },
     Checked {
         live: bool,
@@ -288,7 +321,12 @@ pub enum Refusal {
     #[error("#{ask} is not an open question to you")]
     NotYourAsk { ask: i64 },
     #[error("waiting here would deadlock with {with:?}; release what you hold first")]
-    Deadlock { with: Vec<String> },
+    Deadlock { with: Vec<Who> },
+    #[error(
+        "turn {turn} is over: it was given up, replaced by another, or not asked for in 60 s; \
+         or what it brought has ended"
+    )]
+    TurnOver { turn: i64 },
     #[error("not held any more: {resources:?}")]
     NotHeld { resources: Vec<String> },
     #[error(
@@ -349,18 +387,17 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
     pub resource: String,
-    pub holder: String,
     /// Rises with every grant of this resource and never repeats.
     pub fence: i64,
     /// On the hub's clock: compare it with [`Overview::now`].
     pub expires_at: i64,
-    pub intent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
     pub resource: String,
-    pub name: String,
+    #[serde(flatten)]
+    pub who: Who,
     /// Holding it, or only ahead in the queue.
     pub holds: bool,
     pub intent: Option<String>,
@@ -402,10 +439,11 @@ pub struct AgentRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRow {
-    pub channel: String,
     #[serde(flatten)]
     pub lease: Lease,
-    pub waiting: Vec<String>,
+    pub holder: Who,
+    pub intent: Option<String>,
+    pub waiting: Vec<Who>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

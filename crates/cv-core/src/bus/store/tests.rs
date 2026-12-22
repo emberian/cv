@@ -48,13 +48,22 @@ impl World {
         }
     }
     fn join(&mut self, place: &str, name: &str, pid: i64) -> Actor {
-        match self.at(place, join(name, name, pid)) {
+        self.join_in("c", place, name, pid)
+    }
+    fn join_in(&mut self, channel: &str, place: &str, name: &str, pid: i64) -> Actor {
+        match self.at(place, join_in(channel, name, pid)) {
             Outcome::Ok(Reply::Joined { actor, .. }) => actor,
             other => panic!("{other:?}"),
         }
     }
     fn lock(&mut self, who: &Actor, resources: &[&str]) -> Reply {
         self.ok(lock(who, resources))
+    }
+    fn lock_at(&mut self, place: &str, who: &Actor, resources: &[&str]) -> Reply {
+        match self.at(place, lock(who, resources)) {
+            Outcome::Ok(reply) => reply,
+            Outcome::Refused(refusal) => panic!("refused: {refusal}"),
+        }
     }
     fn inbox(&mut self, who: &Actor) -> Vec<Message> {
         match self.ok(Op::Inbox {
@@ -124,13 +133,38 @@ fn say(who: &Actor, to: Option<&str>, body: &str) -> Op {
 }
 fn fence(reply: &Reply) -> i64 {
     match reply {
-        Reply::Granted { leases } => leases[0].fence,
+        Reply::Granted { leases, .. } => leases[0].fence,
         other => panic!("not granted: {other:?}"),
     }
 }
+fn turn_of(outcome: &Outcome) -> i64 {
+    match outcome {
+        Outcome::Ok(Reply::Granted { turn, .. } | Reply::Queued { turn, .. }) => *turn,
+        other => panic!("{other:?}"),
+    }
+}
+fn collect(who: &Actor, turn: i64) -> Op {
+    Op::Collect {
+        actor: who.clone(),
+        turn,
+    }
+}
+fn who(channel: &str, name: &str) -> Who {
+    Who {
+        channel: channel.into(),
+        name: name.into(),
+    }
+}
+fn join_in(channel: &str, name: &str, pid: i64) -> Op {
+    let mut op = join(name, name, pid);
+    if let Op::Join { channel: of, .. } = &mut op {
+        *of = channel.into();
+    }
+    op
+}
 fn blockers(reply: &Reply) -> Vec<(&str, bool)> {
     match reply {
-        Reply::Queued { behind } => behind.iter().map(|b| (b.name.as_str(), b.holds)).collect(),
+        Reply::Queued { behind, .. } => behind.iter().map(|b| (b.who.name.as_str(), b.holds)).collect(),
         other => panic!("not queued: {other:?}"),
     }
 }
@@ -148,6 +182,189 @@ fn two_places_never_hold_one_lease_and_the_queue_is_first_come_first_served() {
     assert!(fence(&w.lock(&b, &["x"])) > first);
 }
 
+/// Two projects on one machine want one GPU, and each has an agent of the same name.
+#[test]
+fn a_thing_has_one_holder_across_every_channel() {
+    let mut w = World::new();
+    let ann = w.join_in("cv", "mac", "ann", 1);
+    let (other, bob) = (w.join_in("lean", "hbox", "ann", 2), w.join_in("lean", "hbox", "bob", 3));
+    w.at("mac", lock(&ann, &["gpu:hbox"]));
+    let queued = w.lock_at("hbox", &other, &["gpu:hbox"]);
+    let Reply::Queued { behind, .. } = &queued else {
+        panic!("{queued:?}")
+    };
+    assert_eq!((&behind[0].who, behind[0].holds), (&who("cv", "ann"), true));
+    assert_eq!(
+        blockers(&w.lock_at("hbox", &bob, &["gpu:hbox"])),
+        [("ann", true), ("ann", false)]
+    );
+    // Whoever looks at one channel sees what its agents wait for, and who has it.
+    let Reply::Overview(o) = w.ok(Op::Overview {
+        channel: Some("lean".into()),
+        ended: false,
+    }) else {
+        panic!()
+    };
+    assert_eq!(o.leases[0].holder, who("cv", "ann"));
+    assert_eq!(o.leases[0].waiting, [who("lean", "ann"), who("lean", "bob")]);
+
+    // The fence counts for the thing, whichever channel takes it.
+    w.at("mac", release(&ann, &[]));
+    assert_eq!(fence(&w.lock_at("hbox", &other, &["gpu:hbox"])), 2);
+    // A circle through two channels is a circle.
+    w.at("mac", lock(&ann, &["disk:hbox"]));
+    w.at("hbox", lock(&other, &["disk:hbox"]));
+    assert_eq!(
+        w.at("mac", lock(&ann, &["gpu:hbox"])),
+        Outcome::Refused(Refusal::Deadlock {
+            with: vec![who("lean", "ann")]
+        })
+    );
+}
+
+/// One file keeps one name through a rename of its place and for another home on that machine. On
+/// another machine the same path is another file.
+#[test]
+fn a_file_is_named_by_its_machine_and_a_concept_by_its_channel() {
+    let mut w = World::new();
+    let mut from = |home: &str, place: &str, op: Op| {
+        w.ops += 1;
+        let mut request = w.request(place, &format!("n-{}", w.ops), op);
+        request.home = home.into();
+        w.bus.apply(&request, w.now).unwrap().outcome
+    };
+    let joined = |outcome| match outcome {
+        Outcome::Ok(Reply::Joined { actor, .. }) => actor,
+        other => panic!("{other:?}"),
+    };
+    let (main, scratch, far) = ("m1:/a", "m1:/b", "m2:/a");
+    let ann = joined(from(main, "old", join_in("cv", "ann", 1)));
+    let bob = joined(from(scratch, "scratch", join_in("lean", "bob", 2)));
+    let cat = joined(from(far, "far", join_in("cv", "cat", 3)));
+    let first = |outcome: Outcome| match outcome {
+        Outcome::Ok(Reply::Granted { leases, .. }) => leases[0].resource.clone(),
+        Outcome::Ok(Reply::Queued { behind, .. }) => format!("behind {}", behind[0].resource),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first(from(main, "old", lock(&ann, &["file:/x"]))), "file:old:/x");
+    assert_eq!(first(from(far, "far", lock(&cat, &["file:/x"]))), "file:far:/x");
+    // The place has another name now, which is what everyone reads. The file is the same one.
+    let again = joined(from(main, "new", join_in("cv", "ann", 1)));
+    assert_eq!(again, ann);
+    for name in ["file:/x", "file:new:/x", "file:scratch:/x"] {
+        assert_eq!(
+            first(from(scratch, "scratch", lock(&bob, &[name]))),
+            "behind file:new:/x"
+        );
+        from(scratch, "scratch", release(&bob, &[]));
+    }
+    let refused = from(scratch, "scratch", lock(&bob, &["file:old:/x"]));
+    assert!(
+        matches!(refused, Outcome::Refused(Refusal::Invalid { .. })),
+        "{refused:?}"
+    );
+
+    assert_eq!(first(from(main, "new", lock(&ann, &["concept:p"]))), "concept:cv:p");
+    assert_eq!(
+        first(from(scratch, "scratch", lock(&bob, &["concept:p"]))),
+        "concept:lean:p"
+    );
+    assert_eq!(
+        first(from(far, "far", lock(&cat, &["concept:cv:p"]))),
+        "behind concept:cv:p",
+        "the name that was printed is the same thing"
+    );
+    let check = Op::Check {
+        channel: None,
+        resource: "concept:p".into(),
+        fence: 1,
+    };
+    assert!(matches!(
+        from(main, "new", check),
+        Outcome::Refused(Refusal::Invalid { .. })
+    ));
+}
+
+/// A wait left running in the background goes on asking for the turn it knew.
+#[test]
+fn a_turn_that_was_given_up_is_over_for_everyone_who_waits_for_it() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    w.lock(&b, &["x"]);
+    let turn = turn_of(&w.at("mac", lock(&a, &["x"])));
+    assert_eq!(
+        turn_of(&w.at("mac", lock(&a, &["x"]))),
+        turn,
+        "the same wish is the same turn"
+    );
+    let Reply::Released { gave_up, lost, .. } = w.ok(release(&a, &["x"])) else {
+        panic!()
+    };
+    assert_eq!((gave_up, lost), (vec!["x".to_owned()], vec![]));
+    w.ok(release(&b, &["x"]));
+    assert_eq!(w.refused(collect(&a, turn)), Refusal::TurnOver { turn });
+    fence(&w.lock(&b, &["x"]));
+
+    // Two waits for two things: the later turn stands, and the earlier one does not come back.
+    let c = w.join("mac", "c", 3);
+    w.lock(&c, &["y"]);
+    let (first, second) = (
+        turn_of(&w.at("mac", lock(&a, &["x"]))),
+        turn_of(&w.at("mac", lock(&a, &["y"]))),
+    );
+    assert_eq!(w.refused(collect(&a, first)), Refusal::TurnOver { turn: first });
+    assert_eq!(blockers(&w.ok(collect(&a, second))), [("c", true)]);
+    // What it brought is there for each of its waiters, until it is given back.
+    w.ok(release(&c, &[]));
+    let granted = w.ok(collect(&a, second));
+    assert_eq!(w.ok(collect(&a, second)), granted);
+    w.ok(release(&a, &[]));
+    assert_eq!(w.refused(collect(&a, second)), Refusal::TurnOver { turn: second });
+}
+
+/// The answer to a lock was lost, its turn was given up, and then the lock is sent again.
+#[test]
+fn a_lock_sent_again_does_not_begin_another_turn() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    w.lock(&b, &["x"]);
+    let turn = turn_of(&w.send("mac", "once", lock(&a, &["x"])));
+    assert_eq!(turn_of(&w.send("mac", "once", lock(&a, &["x"]))), turn);
+    w.ok(release(&a, &[]));
+    w.ok(release(&b, &[]));
+    assert_eq!(
+        w.send("mac", "once", lock(&a, &["x"])),
+        Outcome::Refused(Refusal::TurnOver { turn })
+    );
+}
+
+#[test]
+fn a_release_tells_a_lease_that_ended_from_a_turn_and_from_nothing() {
+    let mut w = World::new();
+    let (a, b) = (w.join("mac", "a", 1), w.join("mac", "b", 2));
+    w.lock(&a, &["x"]);
+    w.now += 5_000;
+    w.lock(&b, &["y"]);
+    w.lock(&a, &["x", "y"]);
+    w.now += 5_000;
+    let released = |resources: &[&str], gave_up: &[&str], lost: &[&str], unheld: &[&str]| {
+        let own = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        Reply::Released {
+            resources: own(resources),
+            gave_up: own(gave_up),
+            lost: own(lost),
+            unheld: own(unheld),
+        }
+    };
+    // It waits for x again, and still the x it held has ended.
+    assert_eq!(w.ok(release(&a, &["x"])), released(&[], &["x", "y"], &["x"], &[]));
+    // It has heard of that now. And z it never had.
+    assert_eq!(w.ok(release(&a, &["x", "z"])), released(&[], &[], &[], &["x", "z"]));
+    w.lock(&a, &["z"]);
+    w.now += 10_000;
+    assert_eq!(w.ok(release(&a, &[])), released(&[], &[], &["z"], &[]));
+}
+
 #[test]
 fn a_lease_ends_at_its_ttl_and_the_late_holder_is_told() {
     let mut w = World::new();
@@ -155,7 +372,7 @@ fn a_lease_ends_at_its_ttl_and_the_late_holder_is_told() {
     let old = fence(&w.lock(&a, &["x"]));
     let live = |w: &mut World, fence| {
         w.ok(Op::Check {
-            channel: "c".into(),
+            channel: None,
             resource: "x".into(),
             fence,
         })
@@ -169,7 +386,9 @@ fn a_lease_ends_at_its_ttl_and_the_late_holder_is_told() {
         w.ok(release(&a, &["x"])),
         Reply::Released {
             resources: vec![],
-            lost: vec!["x".into()]
+            gave_up: vec![],
+            lost: vec!["x".into()],
+            unheld: vec![]
         }
     );
     let renew = Op::Renew {
@@ -209,7 +428,9 @@ fn a_circle_of_holders_is_refused_and_a_turn_never_makes_one() {
     assert_eq!(blockers(&w.lock(&a, &["y"])), [("b", true)]);
     assert_eq!(
         w.refused(lock(&b, &["x"])),
-        Refusal::Deadlock { with: vec!["a".into()] }
+        Refusal::Deadlock {
+            with: vec![who("c", "a")]
+        }
     );
     // b lets go, and a gets both.
     w.ok(release(&b, &["y"]));
@@ -328,15 +549,15 @@ fn an_operation_sent_twice_happens_once() {
     let granted = w.send("mac", "lock-1", lock(&a, &["x"]));
     assert_eq!(w.send("mac", "lock-1", lock(&a, &["x"])), granted);
     w.send("mac", "release-1", release(&a, &["x"]));
-    let ended = Outcome::Refused(Refusal::NotHeld {
-        resources: vec!["x".into()],
+    let over = Outcome::Refused(Refusal::TurnOver {
+        turn: turn_of(&granted),
     });
-    assert_eq!(w.send("mac", "lock-1", lock(&a, &["x"])), ended);
+    assert_eq!(w.send("mac", "lock-1", lock(&a, &["x"])), over);
     let again = fence(&w.lock(&a, &["x"]));
     w.send("mac", "release-1", release(&a, &["x"]));
     assert_eq!(
         w.ok(Op::Check {
-            channel: "c".into(),
+            channel: None,
             resource: "x".into(),
             fence: again
         }),
@@ -618,7 +839,9 @@ fn a_refused_request_leaves_the_turn_it_would_have_replaced() {
     assert_eq!(blockers(&w.lock(&b, &["z"])), [("c", true)]);
     assert_eq!(
         w.refused(lock(&b, &["x"])),
-        Refusal::Deadlock { with: vec!["a".into()] }
+        Refusal::Deadlock {
+            with: vec![who("c", "a")]
+        }
     );
     let d = w.join("mac", "d", 4);
     assert_eq!(blockers(&w.lock(&d, &["z"])), [("c", true), ("b", false)]);

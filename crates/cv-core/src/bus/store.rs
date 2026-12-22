@@ -1,10 +1,11 @@
 //! The hub's state and its rules. [`Bus::apply`] is the only way in: one request, one transaction.
 //! The caller supplies the wall clock, so tests decide what time it is.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use super::model::*;
 
@@ -14,13 +15,18 @@ const OPS_KEEP_MS: i64 = 14 * DAY_MS;
 const DAY_MS: i64 = 86_400_000;
 /// An inbox answer stops growing here, as JSON, so that it fits one line of the wire.
 const PAGE_BYTES: usize = 512 * 1024;
+/// The longest name of a resource.
+const MAX_NAME_BYTES: usize = 1024;
 /// An overview over this many bytes of JSON has its long texts cut, for the same reason.
 const OVERVIEW_BYTES: usize = 900 * 1024;
 
 const SCHEMA: &str = r#"
 CREATE TABLE clock (one INTEGER PRIMARY KEY CHECK (one = 1), now INTEGER NOT NULL);
 INSERT INTO clock VALUES (1, 0);
-CREATE TABLE places (home TEXT PRIMARY KEY, place TEXT NOT NULL UNIQUE, seen_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE places (
+    id INTEGER PRIMARY KEY, home TEXT NOT NULL UNIQUE, machine TEXT NOT NULL, place TEXT NOT NULL UNIQUE,
+    seen_at INTEGER NOT NULL
+);
 CREATE TABLE ops (op_id TEXT PRIMARY KEY, reply TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX ops_at ON ops(at);
 CREATE TABLE agents (
@@ -48,17 +54,21 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_to ON messages(channel, recipient, seq);
 CREATE INDEX messages_open ON messages(channel, recipient) WHERE ask_state = 'open';
+-- One namespace for the whole hub, as `At::stored` names things. `turn` is the turn that brought it.
 CREATE TABLE leases (
-    channel TEXT NOT NULL, resource TEXT NOT NULL, holder TEXT NOT NULL, fence INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL, intent TEXT,
-    PRIMARY KEY (channel, resource)
+    resource TEXT PRIMARY KEY, turn INTEGER NOT NULL, channel TEXT NOT NULL, holder TEXT NOT NULL,
+    fence INTEGER NOT NULL, expires_at INTEGER NOT NULL, intent TEXT
 ) WITHOUT ROWID;
-CREATE TABLE fences (
-    channel TEXT NOT NULL, resource TEXT NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (channel, resource)
+CREATE INDEX leases_holder ON leases(channel, holder);
+CREATE TABLE fences (resource TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID;
+-- Leases that ran out, until their holder has heard of it.
+CREATE TABLE lapsed (
+    channel TEXT NOT NULL, name TEXT NOT NULL, resource TEXT NOT NULL, PRIMARY KEY (channel, name, resource)
 ) WITHOUT ROWID;
+-- A turn is never begun twice: its number is new, and once the row is gone it is over for all who ask.
 CREATE TABLE turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, name TEXT NOT NULL, resources TEXT NOT NULL,
-    intent TEXT, keep_until INTEGER NOT NULL, UNIQUE (channel, name)
+    ttl_ms INTEGER NOT NULL, intent TEXT, keep_until INTEGER NOT NULL, UNIQUE (channel, name)
 );
 "#;
 
@@ -165,6 +175,10 @@ impl Bus {
         }
         let now = wall_ms;
         set_clock(&tx, now)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO lapsed SELECT channel, holder, resource FROM leases WHERE expires_at <= ?1",
+            [now],
+        )?;
         tx.execute("DELETE FROM leases WHERE expires_at <= ?1", [now])?;
         tx.execute("DELETE FROM turns WHERE keep_until <= ?1", [now])?;
         // How the turns of a silent place's agents stood is old news: it must look again.
@@ -174,16 +188,27 @@ impl Bus {
             params![request.home, now - PLACE_SILENT_MS],
         )?;
         tx.execute(
-            "INSERT INTO places VALUES (?1, ?2, ?3)
-             ON CONFLICT DO UPDATE SET place = excluded.place, seen_at = excluded.seen_at",
-            params![request.home, request.place, now],
+            "INSERT INTO places (home, machine, place, seen_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (home) DO UPDATE SET place = excluded.place, seen_at = excluded.seen_at",
+            params![request.home, machine_of(&request.home), request.place, now],
         )?;
-        // Presence is not remembered: it may be repeated, and it comes every few seconds.
-        let remembered = !request.op.is_read() && !matches!(request.op, Op::Presence { .. });
+        // These may be repeated: they say how things are to be, and not what to do once.
+        let repeatable = matches!(request.op, Op::Presence { .. } | Op::Collect { .. } | Op::Renew { .. });
+        let mut remembered = !request.op.is_read() && !repeatable;
+        let mut op = Cow::Borrowed(&request.op);
         if remembered {
-            if let Some(earlier) = earlier_answer(&tx, request)? {
-                tx.commit()?;
-                return Ok(earlier.into());
+            match (&request.op, earlier_answer(&tx, &request.op_id)?) {
+                (_, None) => {}
+                // It has its turn, and asks how that stands now.
+                (Op::Lock { actor, .. }, Some(Reply::Granted { turn, .. } | Reply::Queued { turn, .. })) => {
+                    let actor = actor.clone();
+                    op = Cow::Owned(Op::Collect { actor, turn });
+                    remembered = false;
+                }
+                (_, Some(reply)) => {
+                    tx.commit()?;
+                    return Ok(Outcome::Ok(reply).into());
+                }
             }
         }
         let savepoint = tx.savepoint()?;
@@ -192,11 +217,10 @@ impl Bus {
             now,
             request,
         })
-        .run(&request.op)
+        .run(&op)
         {
             Ok(reply) => {
-                // A queued lock is not remembered: asking again is how it keeps its turn.
-                if remembered && !matches!(reply, Reply::Queued { .. }) {
+                if remembered {
                     remember(&savepoint, request, &reply, now)?;
                 }
                 savepoint.commit()?;
@@ -285,40 +309,20 @@ fn return_to_sender(
     Ok((told == 1).then(|| tx.last_insert_rowid()))
 }
 
-fn earlier_answer(tx: &Transaction<'_>, request: &Request) -> Result<Option<Outcome>, BusError> {
+fn earlier_answer(tx: &Connection, op_id: &str) -> Result<Option<Reply>, BusError> {
     let reply: Option<String> = tx
-        .query_row("SELECT reply FROM ops WHERE op_id = ?1", [&request.op_id], |r| r.get(0))
+        .query_row("SELECT reply FROM ops WHERE op_id = ?1", [op_id], |r| r.get(0))
         .optional()?;
-    let Some(reply) = reply else { return Ok(None) };
-    let reply: Reply = serde_json::from_str(&reply)?;
-    // A grant is repeated only while it is still true.
-    if let (Op::Lock { actor, .. } | Op::Renew { actor, .. }, Reply::Granted { leases } | Reply::Renewed { leases }) =
-        (&request.op, &reply)
-    {
-        let mut ended = Vec::new();
-        for lease in leases {
-            if live_fence(tx, &actor.channel, &lease.resource)? != Some(lease.fence) {
-                ended.push(lease.resource.clone());
-            }
-        }
-        if !ended.is_empty() {
-            return Ok(Some(Outcome::Refused(Refusal::NotHeld { resources: ended })));
-        }
-    }
-    Ok(Some(Outcome::Ok(reply)))
-}
-
-fn live_fence(tx: &Connection, channel: &str, resource: &str) -> rusqlite::Result<Option<i64>> {
-    tx.query_row(
-        "SELECT fence FROM leases WHERE channel = ?1 AND resource = ?2",
-        params![channel, resource],
-        |r| r.get(0),
-    )
-    .optional()
+    Ok(reply.map(|reply| serde_json::from_str(&reply)).transpose()?)
 }
 
 fn invalid(reason: impl Into<String>) -> Refusal {
     Refusal::Invalid { reason: reason.into() }
+}
+
+/// A home is `<machine>:<directory>`: two homes on one machine have the same files.
+fn machine_of(home: &str) -> &str {
+    home.split_once(':').map_or(home, |(machine, _)| machine)
 }
 
 fn check_name(what: &str, name: &str) -> Result<(), Refusal> {
@@ -357,7 +361,14 @@ struct Agent {
 
 struct Turn {
     id: i64,
-    resources: Vec<String>,
+    resources: BTreeSet<String>,
+    ttl_ms: i64,
+    intent: Option<String>,
+}
+
+struct Held {
+    who: Who,
+    intent: Option<String>,
 }
 
 /// One operation in progress.
@@ -459,6 +470,7 @@ impl At<'_> {
                 ttl_ms,
                 intent,
             } => self.lock(actor, resources, *ttl_ms, intent.as_deref()),
+            Op::Collect { actor, turn } => self.collect(actor, *turn),
             Op::Renew {
                 actor,
                 resources,
@@ -466,19 +478,19 @@ impl At<'_> {
             } => {
                 self.worker(actor)?;
                 let expires = self.now + check_ttl(*ttl_ms)?;
-                let held = self.held(&actor.channel, &actor.name)?;
+                let held = self.held(&actor.into())?;
                 let wanted = if resources.is_empty() {
-                    held.iter().cloned().collect()
+                    held.clone()
                 } else {
-                    distinct(resources)?
+                    self.stored(Some(&actor.channel), resources)?
                 };
-                let ended: Vec<String> = wanted.iter().filter(|r| !held.contains(*r)).cloned().collect();
+                let ended = self.shown(wanted.difference(&held))?;
                 if !ended.is_empty() {
                     return Err(Refusal::NotHeld { resources: ended }.into());
                 }
-                self.extend(&actor.channel, &wanted, expires)?;
+                self.extend(&wanted, expires)?;
                 Ok(Reply::Renewed {
-                    leases: self.leases(&actor.channel, &wanted)?,
+                    leases: self.leases(&wanted)?,
                 })
             }
             Op::Release { actor, resources } => self.release(actor, resources),
@@ -486,9 +498,14 @@ impl At<'_> {
                 channel,
                 resource,
                 fence,
-            } => Ok(Reply::Checked {
-                live: live_fence(self.tx, channel, resource)? == Some(*fence),
-            }),
+            } => {
+                let resource = self.stored(channel.as_deref(), std::slice::from_ref(resource))?;
+                let live = self
+                    .tx
+                    .prepare_cached("SELECT 1 FROM leases WHERE resource = ?1 AND fence = ?2")?
+                    .exists(params![resource.first(), fence])?;
+                Ok(Reply::Checked { live })
+            }
             Op::Presence { dead, turns } => {
                 let mut changed = false;
                 for process in dead {
@@ -583,6 +600,9 @@ impl At<'_> {
         conversation: &Conversation,
     ) -> Step<Reply> {
         check_name("channel", channel)?;
+        if channel.contains(':') {
+            return Err(invalid(format!("a channel's name has no colon: {channel:?}")).into());
+        }
         check_name("name", name)?;
         if session.is_none() && process.is_none() {
             return Err(invalid("join with a session or a process, so the name has an owner").into());
@@ -727,6 +747,10 @@ impl At<'_> {
         )?;
         self.tx.execute(
             "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
+            params![channel, name],
+        )?;
+        self.tx.execute(
+            "DELETE FROM lapsed WHERE channel = ?1 AND name = ?2",
             params![channel, name],
         )?;
         Ok(())
@@ -1074,167 +1098,259 @@ impl At<'_> {
         Ok(Reply::Inbox { messages, more })
     }
 
+    // What a thing is called.
+
+    /// The names things have for the hub, whoever asks and from wherever: a file by its machine, which
+    /// outlasts any name a place goes by, and a concept by its channel.
+    fn stored(&self, channel: Option<&str>, resources: &[String]) -> Step<BTreeSet<String>> {
+        let mut stored = BTreeSet::new();
+        for name in resources {
+            if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+                return Err(invalid(format!("not a resource name: {name:?}")).into());
+            }
+            stored.insert(match name.split_once(':') {
+                Some(("file", path)) => self.stored_file(name, path)?,
+                Some(("concept", what)) => match channel {
+                    Some(channel) if what.strip_prefix(channel).is_some_and(|rest| rest.starts_with(':')) => {
+                        name.clone()
+                    }
+                    Some(channel) => format!("concept:{channel}:{what}"),
+                    None => return Err(invalid(format!("{name} belongs to a channel; say which")).into()),
+                },
+                _ => name.clone(),
+            });
+        }
+        Ok(stored)
+    }
+
+    fn stored_file(&self, name: &str, path: &str) -> Step<String> {
+        if path.starts_with('/') {
+            return Ok(format!("file:{}:{path}", machine_of(&self.request.home)));
+        }
+        let Some((place, _)) = path.split_once(":/") else {
+            return Err(invalid(format!("{name}: name a file by its whole path")).into());
+        };
+        let machine: Option<String> = self
+            .tx
+            .prepare_cached("SELECT machine FROM places WHERE place = ?1")?
+            .query_row([place], |r| r.get(0))
+            .optional()?;
+        let Some(machine) = machine else {
+            return Err(invalid(format!("{name}: no place goes by the name {place}")).into());
+        };
+        Ok(format!("file:{machine}{}", &path[place.len()..]))
+    }
+
+    /// The same names as people read them, in order: a machine goes by the name of its first place.
+    fn shown<'r>(&self, stored: impl IntoIterator<Item = &'r String>) -> rusqlite::Result<Vec<String>> {
+        let mut shown: Vec<String> = stored
+            .into_iter()
+            .map(|name| self.shown_as(name))
+            .collect::<Result<_, _>>()?;
+        shown.sort_unstable();
+        Ok(shown)
+    }
+
+    fn shown_as(&self, stored: &str) -> rusqlite::Result<String> {
+        let Some((machine, path)) = stored.strip_prefix("file:").and_then(|rest| rest.split_once(':')) else {
+            return Ok(stored.to_owned());
+        };
+        let place: String = self
+            .tx
+            .prepare_cached("SELECT place FROM places WHERE machine = ?1 ORDER BY id LIMIT 1")?
+            .query_row([machine], |r| r.get(0))?;
+        Ok(format!("file:{place}:{path}"))
+    }
+
     // Leases.
 
     fn lock(&self, actor: &Actor, resources: &[String], ttl_ms: i64, intent: Option<&str>) -> Step<Reply> {
         self.worker(actor)?;
-        let (channel, me) = (actor.channel.as_str(), actor.name.as_str());
-        let wanted = distinct(resources)?;
+        let me = Who::from(actor);
+        let wanted = self.stored(Some(&me.channel), resources)?;
         if wanted.is_empty() {
             return Err(invalid("name at least one resource").into());
         }
-        let expires = self.now + check_ttl(ttl_ms)?;
-
-        let mut queue = Queue::load(self.tx, channel)?;
-        // One turn per agent. Asking for the same things keeps it; asking for others starts again.
-        if queue.turns.get(me).is_none_or(|turn| turn.resources != wanted) {
+        check_ttl(ttl_ms)?;
+        // One turn per agent. Asking for the same things keeps it; asking for others begins another.
+        let same = Queue::load(self.tx)?
+            .turns
+            .get(&me)
+            .filter(|turn| turn.resources == wanted)
+            .map(|turn| turn.id);
+        if let Some(turn) = same {
+            self.tx.execute(
+                "UPDATE turns SET ttl_ms = ?2, intent = ?3 WHERE id = ?1",
+                params![turn, ttl_ms, intent],
+            )?;
+        } else {
             self.tx.execute(
                 "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
-                params![channel, me],
+                [&me.channel, &me.name],
             )?;
             self.tx.execute(
-                "INSERT INTO turns (channel, name, resources, intent, keep_until) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO turns (channel, name, resources, ttl_ms, intent, keep_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    channel,
-                    me,
+                    me.channel,
+                    me.name,
                     serde_json::to_string(&wanted)?,
+                    ttl_ms,
                     intent,
                     self.now + QUEUE_KEEP_MS
                 ],
             )?;
-            queue.turns.insert(
-                me.into(),
-                Turn {
-                    id: self.tx.last_insert_rowid(),
-                    resources: wanted.clone(),
-                },
-            );
-        } else {
-            self.tx.execute(
-                "UPDATE turns SET keep_until = ?3, intent = ?4 WHERE channel = ?1 AND name = ?2",
-                params![channel, me, self.now + QUEUE_KEEP_MS, intent],
-            )?;
         }
-
-        let deadlocked = queue.held_in_a_circle(me);
+        let queue = Queue::load(self.tx)?;
+        let deadlocked = queue.held_in_a_circle(&me);
         if !deadlocked.is_empty() {
             return Err(Refusal::Deadlock { with: deadlocked }.into());
         }
-        let behind = queue.blockers(me);
-        if !behind.is_empty() {
-            let behind = behind
-                .into_iter()
-                .map(|(resource, name, holds)| {
-                    let sql = if holds {
-                        "SELECT intent FROM leases WHERE channel = ?1 AND holder = ?2 AND resource = ?3"
-                    } else {
-                        "SELECT intent FROM turns WHERE channel = ?1 AND name = ?2 AND ?3 = ?3"
-                    };
-                    let intent = self.tx.query_row(sql, params![channel, name, resource], |r| r.get(0))?;
-                    Ok(Blocker {
-                        resource,
-                        name,
-                        holds,
-                        intent,
-                    })
-                })
-                .collect::<rusqlite::Result<_>>()?;
-            return Ok(Reply::Queued { behind });
-        }
+        self.serve(&me, &queue)
+    }
 
-        self.tx.execute(
-            "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
-            params![channel, me],
-        )?;
-        for resource in &wanted {
-            if queue.holder.contains_key(resource) {
-                continue; // Already mine: same fence, extended below.
+    fn collect(&self, actor: &Actor, turn: i64) -> Step<Reply> {
+        self.worker(actor)?;
+        let me = Who::from(actor);
+        let queue = Queue::load(self.tx)?;
+        if queue.turns.get(&me).is_some_and(|mine| mine.id == turn) {
+            return self.serve(&me, &queue);
+        }
+        // Someone else who waits for the same turn may have collected it.
+        let brought: Vec<String> = self
+            .tx
+            .prepare_cached("SELECT resource FROM leases WHERE channel = ?1 AND holder = ?2 AND turn = ?3")?
+            .query_map(params![me.channel, me.name, turn], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if brought.is_empty() {
+            return Err(Refusal::TurnOver { turn }.into());
+        }
+        Ok(Reply::Granted {
+            turn,
+            leases: self.leases(&brought)?,
+        })
+    }
+
+    /// Grant the turn `me` has, or keep it in the queue for another while.
+    fn serve(&self, me: &Who, queue: &Queue) -> Step<Reply> {
+        let turn = &queue.turns[me];
+        let mut behind = queue.blockers(me);
+        if !behind.is_empty() {
+            self.tx.execute(
+                "UPDATE turns SET keep_until = ?2 WHERE id = ?1",
+                params![turn.id, self.now + QUEUE_KEEP_MS],
+            )?;
+            for blocker in &mut behind {
+                blocker.resource = self.shown_as(&blocker.resource)?;
+            }
+            behind.sort_by(|a, b| (!a.holds, &a.resource, &a.who).cmp(&(!b.holds, &b.resource, &b.who)));
+            return Ok(Reply::Queued { turn: turn.id, behind });
+        }
+        self.tx.execute("DELETE FROM turns WHERE id = ?1", [turn.id])?;
+        let expires = self.now + turn.ttl_ms;
+        for resource in &turn.resources {
+            if queue.held.contains_key(resource) {
+                // Already mine: the same fence, extended below.
+                self.tx.execute(
+                    "UPDATE leases SET turn = ?2 WHERE resource = ?1",
+                    params![resource, turn.id],
+                )?;
+                continue;
             }
             let fence: i64 = self.tx.query_row(
-                "INSERT INTO fences VALUES (?1, ?2, 1) ON CONFLICT DO UPDATE SET last = last + 1 RETURNING last",
-                params![channel, resource],
+                "INSERT INTO fences VALUES (?1, 1) ON CONFLICT DO UPDATE SET last = last + 1 RETURNING last",
+                [resource],
                 |r| r.get(0),
             )?;
             self.tx.execute(
-                "INSERT INTO leases VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![channel, resource, me, fence, expires, intent],
+                "INSERT INTO leases VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![resource, turn.id, me.channel, me.name, fence, expires, turn.intent],
             )?;
+            self.heard_of_loss(me, resource)?;
         }
-        self.extend(channel, &wanted, expires)?;
+        self.extend(&turn.resources, expires)?;
         Ok(Reply::Granted {
-            leases: self.leases(channel, &wanted)?,
+            turn: turn.id,
+            leases: self.leases(&turn.resources)?,
         })
     }
 
     fn release(&self, actor: &Actor, resources: &[String]) -> Step<Reply> {
         self.speaker(actor)?;
-        let (channel, me) = (&actor.channel, &actor.name);
-        let held = self.held(channel, me)?;
-        let asked = distinct(resources)?;
-        let queued: Option<String> = self
+        let me = Who::from(actor);
+        let held = self.held(&me)?;
+        let lapsed: BTreeSet<String> = self
             .tx
-            .query_row(
-                "SELECT resources FROM turns WHERE channel = ?1 AND name = ?2",
-                params![channel, me],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let queued: Vec<String> = queued
-            .map(|q| serde_json::from_str(&q))
-            .transpose()?
-            .unwrap_or_default();
-        if asked.is_empty() || asked.iter().any(|r| queued.contains(r)) {
-            self.tx.execute(
-                "DELETE FROM turns WHERE channel = ?1 AND name = ?2",
-                params![channel, me],
-            )?;
+            .prepare_cached("SELECT resource FROM lapsed WHERE channel = ?1 AND name = ?2")?
+            .query_map([&me.channel, &me.name], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let queue = Queue::load(self.tx)?;
+        let turn = queue.turns.get(&me);
+        let queued = turn.map(|turn| turn.resources.clone()).unwrap_or_default();
+        let named = if resources.is_empty() {
+            &(&held | &lapsed) | &queued
+        } else {
+            self.stored(Some(&me.channel), resources)?
+        };
+        let gives_up = turn.filter(|_| !named.is_disjoint(&queued));
+        if let Some(turn) = gives_up {
+            self.tx.execute("DELETE FROM turns WHERE id = ?1", [turn.id])?;
         }
-        let ending: Vec<String> = held
-            .iter()
-            .filter(|r| asked.is_empty() || asked.contains(r))
-            .cloned()
-            .collect();
-        for resource in &ending {
-            self.tx.execute(
-                "DELETE FROM leases WHERE channel = ?1 AND resource = ?2 AND holder = ?3",
-                params![channel, resource, me],
-            )?;
+        for resource in named.intersection(&held) {
+            self.tx.execute("DELETE FROM leases WHERE resource = ?1", [resource])?;
         }
-        let lost = asked
-            .into_iter()
-            .filter(|r| !held.contains(r) && !queued.contains(r))
-            .collect();
+        for resource in named.intersection(&lapsed) {
+            self.heard_of_loss(&me, resource)?;
+        }
         Ok(Reply::Released {
-            resources: ending,
-            lost,
+            resources: self.shown(named.intersection(&held))?,
+            gave_up: self.shown(gives_up.iter().flat_map(|turn| &turn.resources))?,
+            lost: self.shown(named.intersection(&lapsed))?,
+            unheld: self.shown(
+                named
+                    .iter()
+                    .filter(|r| !held.contains(*r) && !lapsed.contains(*r) && !queued.contains(*r)),
+            )?,
         })
     }
 
-    fn held(&self, channel: &str, name: &str) -> rusqlite::Result<BTreeSet<String>> {
+    fn heard_of_loss(&self, who: &Who, resource: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM lapsed WHERE channel = ?1 AND name = ?2 AND resource = ?3",
+            [&who.channel, &who.name, resource],
+        )?;
+        Ok(())
+    }
+
+    fn held(&self, who: &Who) -> rusqlite::Result<BTreeSet<String>> {
         self.tx
             .prepare_cached("SELECT resource FROM leases WHERE channel = ?1 AND holder = ?2")?
-            .query_map(params![channel, name], |r| r.get(0))?
+            .query_map([&who.channel, &who.name], |r| r.get(0))?
             .collect()
     }
 
-    fn extend(&self, channel: &str, resources: &[String], expires: i64) -> rusqlite::Result<()> {
+    fn extend(&self, resources: &BTreeSet<String>, expires: i64) -> rusqlite::Result<()> {
         for resource in resources {
             self.tx.execute(
-                "UPDATE leases SET expires_at = max(expires_at, ?3) WHERE channel = ?1 AND resource = ?2",
-                params![channel, resource, expires],
+                "UPDATE leases SET expires_at = max(expires_at, ?2) WHERE resource = ?1",
+                params![resource, expires],
             )?;
         }
         Ok(())
     }
 
-    fn leases(&self, channel: &str, resources: &[String]) -> rusqlite::Result<Vec<Lease>> {
-        let mut find = self.tx.prepare_cached(
-            "SELECT resource, holder, fence, expires_at, intent FROM leases WHERE channel = ?1 AND resource = ?2",
-        )?;
-        resources
-            .iter()
-            .map(|resource| find.query_row(params![channel, resource], lease_from))
-            .collect()
+    fn leases<'r>(&self, resources: impl IntoIterator<Item = &'r String>) -> rusqlite::Result<Vec<Lease>> {
+        let mut find = self
+            .tx
+            .prepare_cached("SELECT resource, fence, expires_at FROM leases WHERE resource = ?1")?;
+        let mut leases = Vec::new();
+        for resource in resources {
+            let mut lease = find.query_row([resource], lease_from)?;
+            lease.resource = self.shown_as(&lease.resource)?;
+            leases.push(lease);
+        }
+        leases.sort_by(|a, b| a.resource.cmp(&b.resource));
+        Ok(leases)
     }
 
     // The whole picture.
@@ -1290,27 +1406,22 @@ impl At<'_> {
             |r| r.get(0),
         )?;
         let hidden = all - agents.len() as i64;
-        let held: Vec<(String, Lease)> = self
-            .tx
-            .prepare(
-                "SELECT resource, holder, fence, expires_at, intent, channel FROM leases
-                 WHERE ?1 IS NULL OR channel = ?1 ORDER BY channel, resource",
-            )?
-            .query_map([channel], |r| Ok((r.get(5)?, lease_from(r)?)))?
-            .collect::<Result<_, _>>()?;
-        let mut queues: BTreeMap<String, Queue> = BTreeMap::new();
-        let mut leases = Vec::with_capacity(held.len());
-        for (channel, lease) in held {
-            if !queues.contains_key(&channel) {
-                queues.insert(channel.clone(), Queue::load(self.tx, &channel)?);
+        let queue = Queue::load(self.tx)?;
+        let mut leases = Vec::new();
+        for (resource, held) in &queue.held {
+            let waiting = queue.waiting_for(resource);
+            // Another channel's agent may hold what someone here waits for, and the other way round.
+            if channel.is_some_and(|c| held.who.channel != c && !waiting.iter().any(|who| who.channel == c)) {
+                continue;
             }
-            let waiting = queues[&channel].waiting_for(&lease.resource);
             leases.push(LeaseRow {
-                channel,
-                lease,
+                lease: self.leases([resource])?.remove(0),
+                holder: held.who.clone(),
+                intent: held.intent.clone(),
                 waiting,
             });
         }
+        leases.sort_by(|a, b| (&a.holder.channel, &a.lease.resource).cmp(&(&b.holder.channel, &b.lease.resource)));
         // `+seq` keeps SQLite to the index of open questions; in `seq` order it would read every message.
         let open_asks = self
             .tx
@@ -1359,109 +1470,121 @@ impl At<'_> {
     }
 }
 
-/// Who holds and who waits in one channel.
+/// Who holds and who waits, on the whole hub.
 struct Queue {
-    holder: BTreeMap<String, String>,
-    turns: BTreeMap<String, Turn>,
+    held: BTreeMap<String, Held>,
+    turns: BTreeMap<Who, Turn>,
 }
 
 impl Queue {
-    fn load(tx: &Connection, channel: &str) -> Step<Self> {
-        let holder = tx
-            .prepare_cached("SELECT resource, holder FROM leases WHERE channel = ?1")?
-            .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?)))?
+    fn load(tx: &Connection) -> Step<Self> {
+        let who = |r: &Row<'_>| -> rusqlite::Result<Who> {
+            Ok(Who {
+                channel: r.get(0)?,
+                name: r.get(1)?,
+            })
+        };
+        let held = tx
+            .prepare_cached("SELECT channel, holder, resource, intent FROM leases")?
+            .query_map([], |r| {
+                let (who, intent) = (who(r)?, r.get(3)?);
+                Ok((r.get(2)?, Held { who, intent }))
+            })?
             .collect::<Result<_, _>>()?;
-        let rows: Vec<(String, i64, String)> = tx
-            .prepare_cached("SELECT name, id, resources FROM turns WHERE channel = ?1")?
-            .query_map([channel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
+        let mut find = tx.prepare_cached("SELECT channel, name, id, resources, ttl_ms, intent FROM turns")?;
+        let mut rows = find.query([])?;
         let mut turns = BTreeMap::new();
-        for (name, id, resources) in rows {
-            turns.insert(
-                name,
-                Turn {
-                    id,
-                    resources: serde_json::from_str(&resources)?,
-                },
-            );
+        while let Some(r) = rows.next()? {
+            let turn = Turn {
+                id: r.get(2)?,
+                resources: serde_json::from_str(&r.get::<_, String>(3)?)?,
+                ttl_ms: r.get(4)?,
+                intent: r.get(5)?,
+            };
+            turns.insert(who(r)?, turn);
         }
-        Ok(Self { holder, turns })
+        Ok(Self { held, turns })
     }
 
-    /// What `name` waits for and does not already hold.
-    fn needs<'q>(&'q self, name: &'q str) -> impl Iterator<Item = &'q String> + 'q {
+    /// What `who` waits for and does not already hold.
+    fn needs<'q>(&'q self, who: &'q Who) -> impl Iterator<Item = &'q String> + 'q {
         self.turns
-            .get(name)
+            .get(who)
             .into_iter()
             .flat_map(|turn| &turn.resources)
-            .filter(move |r| self.holder.get(*r).map(String::as_str) != Some(name))
+            .filter(move |r| self.holder(r) != Some(who))
     }
 
-    /// The agents holding something `name` waits for.
-    fn holders(&self, name: &str) -> BTreeSet<&str> {
-        self.needs(name)
-            .filter_map(|r| self.holder.get(r))
-            .map(String::as_str)
-            .collect()
+    fn holder(&self, resource: &str) -> Option<&Who> {
+        self.held.get(resource).map(|held| &held.who)
+    }
+
+    /// The agents holding something `who` waits for.
+    fn holders<'q>(&'q self, who: &'q Who) -> BTreeSet<&'q Who> {
+        self.needs(who).filter_map(|r| self.holder(r)).collect()
     }
 
     /// Everyone waiting, in the order they are served: the order they asked, except that an agent
     /// holding what an earlier one waits for comes just before it. So everyone waits only for agents
     /// earlier in this one order, or for a holder that waits for nobody, and never in a circle.
-    fn serving_order(&self) -> Vec<&str> {
-        fn place<'q>(queue: &'q Queue, name: &'q str, placed: &mut BTreeSet<&'q str>, order: &mut Vec<&'q str>) {
-            if !queue.turns.contains_key(name) || !placed.insert(name) {
+    fn serving_order(&self) -> Vec<&Who> {
+        fn place<'q>(queue: &'q Queue, who: &'q Who, placed: &mut BTreeSet<&'q Who>, order: &mut Vec<&'q Who>) {
+            if !queue.turns.contains_key(who) || !placed.insert(who) {
                 return;
             }
-            let mut first: Vec<&str> = queue.holders(name).into_iter().collect();
+            let mut first: Vec<&Who> = queue.holders(who).into_iter().collect();
             first.sort_by_key(|holder| queue.turns.get(*holder).map(|turn| turn.id));
             for holder in first {
                 place(queue, holder, placed, order);
             }
-            order.push(name);
+            order.push(who);
         }
-        let mut asked: Vec<(i64, &str)> = self.turns.iter().map(|(name, turn)| (turn.id, name.as_str())).collect();
+        let mut asked: Vec<(i64, &Who)> = self.turns.iter().map(|(who, turn)| (turn.id, who)).collect();
         asked.sort_unstable();
         let (mut placed, mut order) = (BTreeSet::new(), Vec::with_capacity(asked.len()));
-        for (_, name) in asked {
-            place(self, name, &mut placed, &mut order);
+        for (_, who) in asked {
+            place(self, who, &mut placed, &mut order);
         }
         order
     }
 
-    /// `(resource, agent, holds)` for each thing between `name` and its grant.
-    fn blockers(&self, name: &str) -> Vec<(String, String, bool)> {
-        let needs: BTreeSet<&String> = self.needs(name).collect();
-        let mut found: Vec<_> = needs
+    /// Everything between `who` and its grant.
+    fn blockers(&self, who: &Who) -> Vec<Blocker> {
+        let blocker = |resource: &str, who: &Who, holds, intent: &Option<String>| Blocker {
+            resource: resource.to_owned(),
+            who: who.clone(),
+            holds,
+            intent: intent.clone(),
+        };
+        let needs: BTreeSet<&String> = self.needs(who).collect();
+        let mut found: Vec<Blocker> = needs
             .iter()
-            .filter_map(|r| self.holder.get(*r).map(|holder| ((*r).clone(), holder.clone(), true)))
+            .filter_map(|r| self.held.get(*r).map(|held| blocker(r, &held.who, true, &held.intent)))
             .collect();
-        let held = found.len();
-        for other in self.serving_order().into_iter().take_while(|other| *other != name) {
+        for other in self.serving_order().into_iter().take_while(|other| *other != who) {
             let shared = self.needs(other).filter(|r| needs.contains(r));
-            found.extend(shared.map(|r| (r.clone(), other.to_owned(), false)));
+            found.extend(shared.map(|r| blocker(r, other, false, &self.turns[other].intent)));
         }
-        found[held..].sort_unstable();
         found
     }
 
     /// The other agents in a circle of holders through `name`, each waiting for what the next holds.
     /// Only the one asking can close such a circle, since whoever is granted something waits for
     /// nothing; and [`Self::serving_order`] rules out every other kind.
-    fn held_in_a_circle(&self, name: &str) -> Vec<String> {
+    fn held_in_a_circle(&self, who: &Who) -> Vec<Who> {
         fn walk<'q>(
             queue: &'q Queue,
-            at: &'q str,
-            home: &str,
-            seen: &mut BTreeSet<&'q str>,
-            path: &mut Vec<String>,
+            at: &'q Who,
+            home: &Who,
+            seen: &mut BTreeSet<&'q Who>,
+            path: &mut Vec<Who>,
         ) -> bool {
             for next in queue.holders(at) {
                 if next == home {
                     return true;
                 }
                 if seen.insert(next) {
-                    path.push(next.to_owned());
+                    path.push(next.clone());
                     if walk(queue, next, home, seen, path) {
                         return true;
                     }
@@ -1471,40 +1594,29 @@ impl Queue {
             false
         }
         let mut path = Vec::new();
-        if walk(self, name, name, &mut BTreeSet::new(), &mut path) {
+        if walk(self, who, who, &mut BTreeSet::new(), &mut path) {
             path
         } else {
             Vec::new()
         }
     }
 
-    fn waiting_for(&self, resource: &str) -> Vec<String> {
-        let mut waiting: Vec<(i64, &String)> = self
+    fn waiting_for(&self, resource: &str) -> Vec<Who> {
+        let mut waiting: Vec<(i64, &Who)> = self
             .turns
             .iter()
-            .filter(|(name, turn)| {
-                turn.resources.iter().any(|r| r == resource) && self.holder.get(resource) != Some(name)
-            })
-            .map(|(name, turn)| (turn.id, name))
+            .filter(|(who, turn)| turn.resources.contains(resource) && self.holder(resource) != Some(who))
+            .map(|(who, turn)| (turn.id, who))
             .collect();
         waiting.sort_unstable();
-        waiting.into_iter().map(|(_, name)| name.clone()).collect()
+        waiting.into_iter().map(|(_, who)| who.clone()).collect()
     }
-}
-
-fn distinct(resources: &[String]) -> Result<Vec<String>, Refusal> {
-    for resource in resources {
-        if resource.is_empty() || resource.len() > 1024 || resource.chars().any(char::is_control) {
-            return Err(invalid(format!("not a resource name: {resource:?}")));
-        }
-    }
-    Ok(resources.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect())
 }
 
 /// Cut every free text to `longest` bytes, marked with an ellipsis.
 fn shorten(overview: &mut Overview, longest: usize) {
     let agents = overview.agents.iter_mut().flat_map(|a| [&mut a.goal, &mut a.status]);
-    let leases = overview.leases.iter_mut().map(|l| &mut l.lease.intent);
+    let leases = overview.leases.iter_mut().map(|l| &mut l.intent);
     let asks = overview.open_asks.iter_mut().map(|q| &mut q.body);
     for text in agents.chain(leases).flatten().chain(asks) {
         if text.len() > longest {
@@ -1535,10 +1647,8 @@ fn process_of(r: &Row<'_>, at: usize) -> rusqlite::Result<Option<Process>> {
 fn lease_from(r: &Row<'_>) -> rusqlite::Result<Lease> {
     Ok(Lease {
         resource: r.get(0)?,
-        holder: r.get(1)?,
-        fence: r.get(2)?,
-        expires_at: r.get(3)?,
-        intent: r.get(4)?,
+        fence: r.get(1)?,
+        expires_at: r.get(2)?,
     })
 }
 

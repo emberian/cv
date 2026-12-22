@@ -634,7 +634,9 @@ impl State {
         }
         self.fault = (!was_up).then(|| why.to_owned());
         for (number, mut waiting) in std::mem::take(&mut self.waiting) {
-            let Asker::Agent(agent) = &waiting.asker else { continue };
+            let Asker::Agent(agent) = &waiting.asker else {
+                continue;
+            };
             if waiting.request.op.said().is_some() {
                 let said = self.keep(waiting.request);
                 let _ = agent.send(said);

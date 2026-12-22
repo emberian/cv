@@ -12,12 +12,12 @@ use super::serve::log;
 use super::{Actor, Turns};
 use crate::lanes::{Parents, TurnWatch};
 
-/// A lock an agent is queued for. `cv bus wait` asks for it again, which keeps its turn.
+/// The turn an agent has in the queue. `cv bus wait` asks for it again, which keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queued {
+    pub turn: i64,
+    /// As the agent named them, to tell it what the turn is for.
     pub resources: Vec<String>,
-    pub ttl_ms: i64,
-    pub intent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

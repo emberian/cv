@@ -143,8 +143,9 @@ pub(crate) enum BusCmd {
     /// Hold things, all or none, in the order asked: `cv bus lock file:src/a.rs --why "new parser"`.
     /// Exits 0 only when you hold them.
     Lock {
-        /// `file:<path>` for a file on this machine; `<kind>:<name>` for anything else
-        /// (`build:hbox`, `gpu:hbox`, `concept:parser`).
+        /// `file:<path>` for a file on this machine; `concept:<name>` for something your project must not
+        /// build twice; `<kind>:<name>` for anything else (`build:hbox`, `gpu:hbox`). One agent holds a
+        /// thing at a time, whichever channel it is in.
         #[arg(required = true)]
         resources: Vec<String>,
         /// What you will do with it, for whoever has to wait.
@@ -171,7 +172,8 @@ pub(crate) enum BusCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Give locks back, or give up a queued turn. Exits 4 when one had already ended.
+    /// Give locks back, or give up a queued turn, for every wait that still asks for it. Exits 4 when a
+    /// lock had already ended, or was never yours.
     Release {
         #[arg(required_unless_present = "all")]
         resources: Vec<String>,
@@ -183,8 +185,11 @@ pub(crate) enum BusCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Whether a lock is still yours, just before a write that must not collide:
-    /// `cv bus check file:src/a.rs 7 && mv new.rs src/a.rs`.
+    /// Whether a lock was still yours when the hub answered: `cv bus check file:src/a.rs 7`.
+    ///
+    /// This finds a lock that is already lost, so that you do not go on. It does not make the next write
+    /// safe: any time can pass between the answer and the write (a laptop sleeps, a disk hangs), and in
+    /// that time the lock can end and another agent can write.
     Check {
         resource: String,
         /// The fence `lock` printed.
@@ -303,8 +308,9 @@ fn said_no(refusal: &Refusal) -> String {
         Refusal::Deadlock { with } => format!(
             "{} waits for something you hold, so waiting here would stop you both. Release what you hold, \
              then lock everything you need in one call",
-            with.join(", ")
+            with.iter().map(|w| format!("{} in {}", clean(&w.name), clean(&w.channel))).collect::<Vec<_>>().join(", ")
         ),
+        Refusal::TurnOver { .. } => TURN_OVER.into(),
         Refusal::NotHeld { resources } => format!(
             "no longer yours: {}. Someone else may have written there since. Lock again and read it again before writing",
             resources.join(", ")
@@ -512,12 +518,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let within = for_.as_deref().map(parse_for).transpose()?;
             let ttl_ms = ttl_ms(&ttl)?;
             let mut s = Session::open(&who, json)?;
-            let queued = Queued {
-                resources: s.resources(&resources)?,
-                ttl_ms,
-                intent: why,
-            };
-            return s.lock(queued, within);
+            return s.lock(qualified(&resources)?, ttl_ms, why, within);
         }
         BusCmd::Renew {
             resources,
@@ -529,7 +530,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let mut s = Session::open(&who, json)?;
             let op = Op::Renew {
                 actor: s.actor(),
-                resources: s.resources(&resources)?,
+                resources: qualified(&resources)?,
                 ttl_ms,
             };
             let reply = s.call(op)?;
@@ -555,40 +556,29 @@ fn run(action: BusCmd) -> Result<i32> {
             resources, who, json, ..
         } => {
             let mut s = Session::open(&who, json)?;
-            let resources = s.resources(&resources)?;
             let op = Op::Release {
                 actor: s.actor(),
-                resources: resources.clone(),
+                resources: qualified(&resources)?,
             };
             let reply = s.call(op)?;
-            let Some(Reply::Released { resources: given, lost }) = &reply else {
+            let Some(Reply::Released {
+                resources: given,
+                gave_up,
+                lost,
+                unheld,
+            }) = &reply
+            else {
                 return unexpected(&reply);
             };
-            let queued = s.me.queued.take();
-            let gave_up = queued.filter(|q| resources.is_empty() || q.resources.iter().any(|r| resources.contains(r)));
-            if gave_up.is_some() {
-                s.caller.set_queued(&s.me, None)?;
+            if let Some(queued) = s.me.queued.clone().filter(|_| !gave_up.is_empty()) {
+                s.end_turn(queued.turn)?;
             }
             if json {
                 print_json(&reply)?;
             } else {
-                for resource in given {
-                    println!("Released {}.", clean(resource));
-                }
-                if let Some(q) = &gave_up {
-                    println!("Gave up the turn for {}.", clean(&q.resources.join(", ")));
-                }
-                if given.is_empty() && lost.is_empty() && gave_up.is_none() {
-                    println!("You held nothing.");
-                }
-                for resource in lost {
-                    println!(
-                        "{} was no longer yours. Someone else may have written there since: check that your change stands.",
-                        clean(resource)
-                    );
-                }
+                print!("{}", released_text(given, gave_up, lost, unheld));
             }
-            let code = if lost.is_empty() { 0 } else { NO };
+            let code = if lost.is_empty() && unheld.is_empty() { 0 } else { NO };
             s.hint_unread();
             return Ok(code);
         }
@@ -599,12 +589,14 @@ fn run(action: BusCmd) -> Result<i32> {
             json,
         } => {
             let mut link = connect()?;
-            // A guarded script may be told the channel instead of running under an agent.
+            // Only a concept is one channel's own. A script may be told the channel instead of running
+            // under an agent, and needs neither for anything else.
             let channel = match (&who.channel, &who.as_) {
-                (Some(channel), None) => channel.clone(),
-                _ => Caller::find(who.pid)?.who(&who)?.actor.channel,
+                (None, None) if !resource.starts_with("concept:") => None,
+                (Some(channel), None) => Some(channel.clone()),
+                _ => Some(Caller::find(who.pid)?.who(&who)?.actor.channel),
             };
-            let resource = qualify(link.place(), &resource)?;
+            let resource = qualify(&resource)?;
             let op = Op::Check {
                 channel,
                 resource: resource.clone(),
@@ -617,7 +609,10 @@ fn run(action: BusCmd) -> Result<i32> {
             if json {
                 print_json(&reply)?;
             } else if live {
-                println!("Fence {fence} is live on {}.", clean(&resource));
+                println!(
+                    "Fence {fence} was live on {} when the hub answered. Nothing holds it for you after that but the time it has left.",
+                    clean(&resource)
+                );
             } else {
                 println!(
                     "Fence {fence} is not live on {}: do not write. Lock it again and read it again before you do.",
@@ -693,10 +688,6 @@ impl Session {
         answer
     }
 
-    fn resources(&self, raw: &[String]) -> Result<Vec<String>> {
-        raw.iter().map(|r| qualify(self.link.place(), r)).collect()
-    }
-
     fn plain(&self, reply: &Option<Reply>, text: &str) -> Result<()> {
         match reply {
             _ if self.json => print_json(&spooled_or(reply)),
@@ -752,11 +743,26 @@ impl Session {
         }
     }
 
-    fn lock(&mut self, queued: Queued, within: Option<Duration>) -> Result<i32> {
-        let reply = self.call(lock_op(&self.me.actor, &queued))?;
+    fn lock(
+        &mut self,
+        resources: Vec<String>,
+        ttl_ms: i64,
+        intent: Option<String>,
+        within: Option<Duration>,
+    ) -> Result<i32> {
+        let op = Op::Lock {
+            actor: self.actor(),
+            resources: resources.clone(),
+            ttl_ms,
+            intent,
+        };
+        let reply = self.call(op)?;
         match &reply {
-            Some(Reply::Granted { leases }) => {
-                self.queue(None)?;
+            Some(Reply::Granted { leases, .. }) => {
+                // An agent has one turn, and this lock had it.
+                if let Some(before) = self.me.queued.clone() {
+                    self.end_turn(before.turn)?;
+                }
                 self.show(&Woken {
                     granted: leases.clone(),
                     ..Woken::default()
@@ -764,8 +770,10 @@ impl Session {
                 self.hint_unread();
                 Ok(0)
             }
-            Some(Reply::Queued { behind }) => {
-                self.queue(Some(queued))?;
+            Some(Reply::Queued { turn, behind }) => {
+                let queued = Queued { turn: *turn, resources };
+                self.caller.set_turn(&self.me, queued.clone())?;
+                self.me.queued = Some(queued);
                 match within {
                     Some(within) => self.wait(Goal::Lock, Vec::new(), within, true),
                     None => {
@@ -774,7 +782,7 @@ impl Session {
                         } else {
                             println!(
                                 "{} Your turn is kept for 60s after each time you ask. To wait for it: cv bus wait{}",
-                                queued_text(behind),
+                                queued_text(behind, &self.me.actor.channel),
                                 self.suffix
                             );
                         }
@@ -787,13 +795,10 @@ impl Session {
         }
     }
 
-    /// Remember what this agent is queued for, so that `wait` keeps its turn.
-    fn queue(&mut self, queued: Option<Queued>) -> Result<()> {
-        if self.me.queued != queued {
-            self.caller.set_queued(&self.me, queued.clone())?;
-            self.me.queued = queued;
-        }
-        Ok(())
+    /// A turn is over: later waits must not ask for it. A newer one stays.
+    fn end_turn(&mut self, turn: i64) -> Result<()> {
+        self.me.queued.take_if(|queued| queued.turn == turn);
+        self.caller.end_turn(&self.me, turn)
     }
 
     fn wait(&mut self, goal: Goal, agents: Vec<String>, within: Duration, direct: bool) -> Result<i32> {
@@ -822,23 +827,24 @@ impl Session {
             direct,
             deadline,
         );
-        if woken.as_ref().is_err_and(|e| e.is::<Refused>()) {
-            // The hub has not queued this again, so later waits must not ask for it.
-            self.queue(None)?;
-        }
         let woken = self.noting_loss(woken)?;
         if !woken.happened() && !self.json {
-            println!("{}", timeout_text(&woken, &agents, within, &self.suffix));
+            println!(
+                "{}",
+                timeout_text(&woken, &self.me.actor.channel, &agents, within, &self.suffix)
+            );
         } else {
             self.show(&woken)?;
         }
-        if !woken.granted.is_empty() {
-            self.queue(None)?;
+        if let Some(queued) = queued.filter(|_| !woken.granted.is_empty() || woken.turn_over.is_some()) {
+            self.end_turn(queued.turn)?;
         }
         Ok(match goal {
             Goal::Anything if woken.only_stopped() => STOPPED,
+            Goal::Anything if woken.only_turn_over() => NO,
             Goal::Anything if woken.happened() => 0,
             Goal::Lock if !woken.granted.is_empty() => 0,
+            Goal::Lock if woken.turn_over.is_some() => NO,
             Goal::Answer(seq) => {
                 let about = |kind| woken.mail.messages.iter().any(|m| m.re == Some(seq) && m.kind == kind);
                 if about(MessageKind::Reply) {
@@ -861,7 +867,7 @@ impl Session {
         if self.json {
             writeln!(out, "{}", serde_json::to_string_pretty(&woken.json())?)?;
         } else {
-            out.write_all(woken.text(&self.suffix).as_bytes())?;
+            out.write_all(woken.text(&self.me.actor.channel, &self.suffix).as_bytes())?;
         }
         out.flush()?;
         drop(out);
@@ -878,6 +884,9 @@ impl Session {
         Ok(())
     }
 }
+
+const TURN_OVER: &str = "That turn is over: it was given up, another lock took its place (an agent has one turn), or \
+                         nobody asked for it in 60s. To wait again, lock again";
 
 const SPOOLED: &str =
     "Spooled: the hub cannot be reached now. This machine's place keeps this and sends it when the hub is back.";
@@ -1000,6 +1009,8 @@ struct Woken {
     ended: Vec<AgentRow>,
     stopped: Vec<AgentRow>,
     behind: Vec<Blocker>,
+    /// What the turn was for that this waited for, and which is over: given up, replaced or lapsed.
+    turn_over: Option<Vec<String>>,
     /// Agents waited for that have not joined.
     absent: Vec<String>,
     /// Why the last question to the hub failed, when it did.
@@ -1008,7 +1019,13 @@ struct Woken {
 
 impl Woken {
     fn happened(&self) -> bool {
-        self.only_stopped() || !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+        self.only_stopped()
+            || self.turn_over.is_some()
+            || !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+    }
+
+    fn only_turn_over(&self) -> bool {
+        self.turn_over.is_some() && self.mail.messages.is_empty() && self.ended.is_empty() && self.stopped.is_empty()
     }
 
     fn only_stopped(&self) -> bool {
@@ -1024,12 +1041,16 @@ impl Woken {
             "ended": self.ended,
             "stopped": self.stopped,
             "queued_behind": self.behind,
+            "turn_over": self.turn_over,
             "unreachable": self.unreachable,
         }))
     }
 
-    fn text(&self, suffix: &str) -> String {
+    fn text(&self, channel: &str, suffix: &str) -> String {
         let mut out = String::new();
+        if let Some(resources) = &self.turn_over {
+            out += &format!("Not locked: {}. {TURN_OVER}.\n", clean(&resources.join(", ")));
+        }
         for lease in &self.granted {
             out += &format!(
                 "Locked {}, fence {}, until {} unless renewed.\n",
@@ -1051,7 +1072,9 @@ impl Woken {
         }
         for agent in &self.ended {
             out += &match (agent.state, &agent.status) {
-                (AgentState::Done, Some(status)) => format!("{} has finished: {}\n", clean(&agent.name), body(status)),
+                (AgentState::Done, Some(status)) => {
+                    format!("{} has finished: {}\n", clean(&agent.name), body(status))
+                }
                 (AgentState::Done, None) => format!("{} has finished.\n", clean(&agent.name)),
                 (_, Some(status)) => format!(
                     "{} is gone: its process ended without a last word. Its last status: {}\n",
@@ -1082,7 +1105,7 @@ impl Woken {
         if !self.happened() {
             out += "Nothing unread.\n";
         } else if self.granted.is_empty() && !self.behind.is_empty() {
-            out += &format!("{}\n", queued_text(&self.behind));
+            out += &format!("{}\n", queued_text(&self.behind, channel));
         }
         out
     }
@@ -1112,15 +1135,6 @@ fn message(m: &Message, suffix: &str) -> String {
         out += &format!("    to answer: cv bus reply {} \"...\"{suffix}\n", m.seq);
     }
     out
-}
-
-fn lock_op(actor: &Actor, queued: &Queued) -> Op {
-    Op::Lock {
-        actor: actor.clone(),
-        resources: queued.resources.clone(),
-        ttl_ms: queued.ttl_ms,
-        intent: queued.intent.clone(),
-    }
 }
 
 fn unread(link: &mut dyn Link, actor: &Actor, direct: bool) -> Result<Mail> {
@@ -1191,10 +1205,18 @@ fn look(
     woken: &mut Woken,
 ) -> Result<()> {
     if let Some(queued) = queued {
-        match ask_hub(link, lock_op(actor, queued))? {
-            Some(Reply::Granted { leases }) => woken.granted = leases,
-            Some(Reply::Queued { behind }) => woken.behind = behind,
-            other => return unexpected(&other),
+        let op = Op::Collect {
+            actor: actor.clone(),
+            turn: queued.turn,
+        };
+        match link.call(op)? {
+            Answer::Hub(Outcome::Ok(Reply::Granted { leases, .. })) => woken.granted = leases,
+            Answer::Hub(Outcome::Ok(Reply::Queued { behind, .. })) => woken.behind = behind,
+            Answer::Hub(Outcome::Refused(Refusal::TurnOver { .. })) => {
+                woken.turn_over = Some(queued.resources.clone());
+            }
+            Answer::Hub(Outcome::Refused(refusal)) => return Err(Refused(refusal).into()),
+            other => bail!("the hub answered something else: {other:?}"),
         }
     }
     woken.mail = unread(link, actor, direct)?;
@@ -1219,7 +1241,30 @@ fn look(
     Ok(())
 }
 
-fn timeout_text(woken: &Woken, agents: &[String], within: Duration, suffix: &str) -> String {
+fn released_text(given: &[String], gave_up: &[String], lost: &[String], unheld: &[String]) -> String {
+    let mut out = String::new();
+    for resource in given {
+        out += &format!("Released {}.\n", clean(resource));
+    }
+    if !gave_up.is_empty() {
+        out += &format!("Gave up the turn for {}.\n", clean(&gave_up.join(", ")));
+    }
+    for resource in lost {
+        out += &format!(
+            "Your lock on {} had already ended. Someone else may have written there since: check that your change stands.\n",
+            clean(resource)
+        );
+    }
+    for resource in unheld {
+        out += &format!("You neither held {} nor waited for it.\n", clean(resource));
+    }
+    if out.is_empty() {
+        out += "You held nothing.\n";
+    }
+    out
+}
+
+fn timeout_text(woken: &Woken, channel: &str, agents: &[String], within: Duration, suffix: &str) -> String {
     let mut out = format!(
         "Time ran out: nothing happened for you in {}.",
         fmt_duration(within.as_millis() as u64)
@@ -1230,7 +1275,7 @@ fn timeout_text(woken: &Woken, agents: &[String], within: Duration, suffix: &str
     if !woken.behind.is_empty() {
         out += &format!(
             "\n{} Your turn is kept for 60s: ask again with cv bus wait{suffix}, or give it up with cv bus release.",
-            queued_text(&woken.behind)
+            queued_text(&woken.behind, channel)
         );
     }
     if !woken.absent.is_empty() {
@@ -1241,12 +1286,21 @@ fn timeout_text(woken: &Woken, agents: &[String], within: Duration, suffix: &str
     out
 }
 
-fn queued_text(behind: &[Blocker]) -> String {
+/// An agent as another in `channel` reads of it: a name alone is one of its own channel.
+fn named(who: &Who, channel: &str) -> String {
+    if who.channel == channel {
+        clean(&who.name)
+    } else {
+        format!("{} in channel {}", clean(&who.name), clean(&who.channel))
+    }
+}
+
+fn queued_text(behind: &[Blocker], channel: &str) -> String {
     let mut out = String::from("Queued, not locked.");
     for b in behind {
         out += &format!(
             " {} {} {}{}.",
-            clean(&b.name),
+            named(&b.who, channel),
             if b.holds { "holds" } else { "is ahead of you for" },
             clean(&b.resource),
             b.intent
@@ -1255,14 +1309,20 @@ fn queued_text(behind: &[Blocker]) -> String {
                 .unwrap_or_default()
         );
     }
+    if behind.iter().any(|b| b.who.channel != channel) {
+        out += " Another channel is another project: to speak to its agents, cv bus join it.";
+    }
     out
 }
 
 // Resources.
 
-/// The one name of a resource on every machine. A `file:` gets this place and its real path, since
-/// the same path on two machines is two files; anything else is taken as written.
-fn qualify(place: &str, raw: &str) -> Result<String> {
+fn qualified(raw: &[String]) -> Result<Vec<String>> {
+    raw.iter().map(|r| qualify(r)).collect()
+}
+
+/// A `file:` by its real path. The hub adds which machine that is on, and to a `concept:` its channel.
+fn qualify(raw: &str) -> Result<String> {
     let Some((kind, rest)) = raw
         .split_once(':')
         .filter(|(kind, rest)| !kind.is_empty() && !kind.contains('/') && !rest.is_empty())
@@ -1301,7 +1361,7 @@ fn qualify(place: &str, raw: &str) -> Result<String> {
         (Err(_), Some(parent), Some(name)) => parent.canonicalize()?.join(name),
         (Err(e), ..) => return Err(e).with_context(|| format!("file:{rest}")),
     };
-    Ok(format!("file:{place}:{}", real.display()))
+    Ok(format!("file:{}", real.display()))
 }
 
 fn ttl_ms(s: &str) -> Result<i64> {
@@ -1488,10 +1548,14 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
         }
 
         out += "  Held\n";
-        let held: Vec<&LeaseRow> = o.leases.iter().filter(|l| l.channel == channel).collect();
+        // What its agents hold, and what they wait for that another channel's agent holds.
+        let held: Vec<&LeaseRow> = o
+            .leases
+            .iter()
+            .filter(|l| l.holder.channel == channel || l.waiting.iter().any(|w| w.channel == channel))
+            .collect();
         for l in &held {
             let why = l
-                .lease
                 .intent
                 .as_ref()
                 .map(|why| format!(" ({})", cut(why, 80)))
@@ -1499,12 +1563,13 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
             let waiting = if l.waiting.is_empty() {
                 String::new()
             } else {
-                format!("; waiting: {}", clean(&l.waiting.join(", ")))
+                let waiting: Vec<String> = l.waiting.iter().map(|w| named(w, channel)).collect();
+                format!("; waiting: {}", waiting.join(", "))
             };
             out += &format!(
                 "    {} by {}{why}, {} left{waiting}\n",
                 clean(&l.lease.resource),
-                clean(&l.lease.holder),
+                named(&l.holder, channel),
                 span(l.lease.expires_at - o.now)
             );
         }
@@ -1540,7 +1605,9 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
 
 fn how_to_resume(conversation: &Conversation) -> String {
     match conversation {
-        Conversation::Sub(id) => format!("its parent can resume it, by SendMessage to {}.", clean(id)),
+        Conversation::Sub(id) => {
+            format!("its parent can resume it, by SendMessage to {}.", clean(id))
+        }
         _ => "its turn is over, and it goes on when a person, or a task it left running, wakes it.".into(),
     }
 }

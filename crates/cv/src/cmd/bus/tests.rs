@@ -87,11 +87,22 @@ fn say(actor: &Actor, to: Option<&str>, body: &str) -> Op {
         body: body.into(),
     }
 }
-fn queued(names: &[&str]) -> Queued {
-    Queued {
+fn lock(actor: &Actor, names: &[&str]) -> Op {
+    Op::Lock {
+        actor: actor.clone(),
         resources: names.iter().map(|n| n.to_string()).collect(),
         ttl_ms: 180_000,
         intent: Some("why".into()),
+    }
+}
+/// The turn that `actor` gets for things somebody else has.
+fn queued(hub: &mut Hub, actor: &Actor, names: &[&str]) -> Queued {
+    match hub.ask(lock(actor, names)) {
+        Reply::Queued { turn, .. } => Queued {
+            turn,
+            resources: names.iter().map(|n| n.to_string()).collect(),
+        },
+        other => panic!("{other:?}"),
     }
 }
 
@@ -102,7 +113,13 @@ fn a_wait_returns_with_what_happened() {
 
     let nothing = hub.wait(&a, None, &["b", "c"]).unwrap();
     assert!(!nothing.happened());
-    let text = timeout_text(&nothing, &["b".into(), "c".into()], Duration::from_secs(5), " --as a");
+    let text = timeout_text(
+        &nothing,
+        "cv",
+        &["b".into(), "c".into()],
+        Duration::from_secs(5),
+        " --as a",
+    );
     assert!(
         text.contains("Time ran out") && text.contains("Not joined yet: c"),
         "{text}"
@@ -111,9 +128,10 @@ fn a_wait_returns_with_what_happened() {
     hub.meanwhile = vec![say(&b, Some("a"), "first line\nsecond line")];
     let mail = hub.wait(&a, None, &[]).unwrap();
     assert!(
-        mail.text("").contains("b to you: \n    first line\n    second line\n"),
+        mail.text("cv", "")
+            .contains("b to you: \n    first line\n    second line\n"),
         "{}",
-        mail.text("")
+        mail.text("cv", "")
     );
 
     // Not acknowledged, so a wait whose process died printing gives it again.
@@ -130,19 +148,19 @@ fn a_wait_returns_with_what_happened() {
         summary: "it is in".into(),
     }];
     let ended = hub.wait(&a, None, &["b"]).unwrap();
-    assert_eq!(ended.text(""), "b has finished: it is in\n");
+    assert_eq!(ended.text("cv", ""), "b has finished: it is in\n");
 }
 
 #[test]
 fn a_wait_keeps_the_turn_and_brings_the_lock() {
     let mut hub = Hub::new();
     let (a, b) = (hub.join("a", 1), hub.join("b", 2));
-    let x = queued(&["build:x"]);
-    hub.ask(lock_op(&b, &x));
+    hub.ask(lock(&b, &["build:x"]));
+    let x = queued(&mut hub, &a, &["build:x"]);
 
     let still = hub.wait(&a, Some(&x), &[]).unwrap();
     assert!(!still.happened());
-    let text = timeout_text(&still, &[], Duration::from_secs(5), "");
+    let text = timeout_text(&still, "cv", &[], Duration::from_secs(5), "");
     assert!(text.contains("Queued, not locked. b holds build:x (why)."), "{text}");
 
     hub.meanwhile = vec![Op::Release {
@@ -150,36 +168,91 @@ fn a_wait_keeps_the_turn_and_brings_the_lock() {
         resources: Vec::new(),
     }];
     let woken = hub.wait(&a, Some(&x), &[]).unwrap();
-    assert_eq!(woken.granted[0].holder, "a");
+    assert_eq!(woken.granted[0].resource, "build:x");
     assert!(
-        woken.text(" --as a").contains("cv bus release build:x --as a"),
+        woken.text("cv", " --as a").contains("cv bus release build:x --as a"),
         "{}",
-        woken.text(" --as a")
+        woken.text("cv", " --as a")
     );
 }
 
-/// The turn is given up with it, and what the agent holds stays held.
+/// A wait left running in the background, and its agent gives the turn up from another call.
 #[test]
-fn a_deadlock_ends_the_wait_and_leaves_no_turn_behind() {
+fn a_wait_ends_with_the_turn_it_waits_for() {
     let mut hub = Hub::new();
     let (a, b) = (hub.join("a", 1), hub.join("b", 2));
-    hub.ask(lock_op(&a, &queued(&["build:x"])));
-    hub.ask(lock_op(&b, &queued(&["build:y"])));
-    let both = queued(&["build:x", "build:y"]);
-    assert!(!hub.wait(&a, Some(&both), &[]).unwrap().happened());
+    hub.ask(lock(&b, &["build:x"]));
+    let x = queued(&mut hub, &a, &["build:x"]);
+    let release = |actor: &Actor| Op::Release {
+        actor: actor.clone(),
+        resources: Vec::new(),
+    };
+    hub.meanwhile = vec![release(&a)];
+    let woken = hub.wait(&a, Some(&x), &[]).unwrap();
+    assert!(woken.only_turn_over() && woken.granted.is_empty());
+    assert!(woken.text("cv", "").contains("Not locked: build:x. That turn is over"));
+    // The thing is free now, and the old wait still gets nothing.
+    hub.ask(release(&b));
+    let again = hub.wait(&a, Some(&x), &[]).unwrap();
+    assert!(again.only_turn_over());
+    assert!(overview(&mut hub, None, false).unwrap().leases.is_empty());
+}
 
-    // The hub refuses whoever closes the circle: here b, whose turn then is not kept.
-    let refused = hub.wait(&b, Some(&both), &[]).err().expect("a deadlock");
+#[test]
+fn a_deadlock_is_refused_by_name_and_channel() {
+    let mut hub = Hub::new();
+    let (a, b) = (hub.join("a", 1), hub.join("b", 2));
+    hub.ask(lock(&a, &["build:x"]));
+    hub.ask(lock(&b, &["build:y"]));
+    queued(&mut hub, &a, &["build:x", "build:y"]);
+    let refused = ask_hub(&mut hub, lock(&b, &["build:x"])).unwrap_err();
     let text = refused.downcast_ref::<Refused>().unwrap().to_string();
-    assert!(text.contains("a waits for something you hold"), "{text}");
-    let o = overview(&mut hub, None, false).unwrap();
-    let held: Vec<_> = o
-        .leases
-        .iter()
-        .map(|l| (l.lease.resource.as_str(), l.lease.holder.as_str()))
-        .collect();
-    assert_eq!(held, [("build:x", "a"), ("build:y", "b")]);
-    assert!(o.leases[0].waiting.is_empty(), "{:?}", o.leases[0]);
+    assert!(text.contains("a in cv waits for something you hold"), "{text}");
+}
+
+/// What an agent and a person see when another project has the thing.
+#[test]
+fn a_holder_in_another_channel_is_shown_with_its_channel() {
+    let mut hub = Hub::new();
+    let theirs = match hub.ask(Op::Join {
+        channel: "lean".into(),
+        name: "a".into(),
+        session: None,
+        process: Some(process(1)),
+        goal: None,
+        conversation: Conversation::Main,
+    }) {
+        Reply::Joined { actor, .. } => actor,
+        other => panic!("{other:?}"),
+    };
+    let ours = hub.join("a", 2);
+    hub.ask(lock(&theirs, &["gpu:hbox"]));
+    let Reply::Queued { behind, .. } = hub.ask(lock(&ours, &["gpu:hbox"])) else {
+        panic!()
+    };
+    let text = queued_text(&behind, "cv");
+    assert!(text.contains("a in channel lean holds gpu:hbox (why)."), "{text}");
+    assert!(text.contains("cv bus join"), "{text}");
+    let shown = render_overview(&overview(&mut hub, Some("cv".into()), false).unwrap(), false, false);
+    assert!(
+        shown.contains("gpu:hbox by a in channel lean (why), 3m left; waiting: a\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_release_says_what_had_ended_and_what_never_was() {
+    let own = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+    let text = released_text(&own(&["a:1"]), &own(&["b:1", "b:2"]), &own(&["c:1"]), &own(&["d:1"]));
+    for line in [
+        "Released a:1.\n",
+        "Gave up the turn for b:1, b:2.\n",
+        "Your lock on c:1 had already ended.",
+        "You neither held d:1",
+    ] {
+        assert!(text.contains(line), "{line:?} is missing:\n{text}");
+    }
+    assert_eq!(released_text(&[], &[], &[], &[]), "You held nothing.\n");
 }
 
 #[test]
@@ -188,7 +261,7 @@ fn a_hub_out_of_reach_is_said_when_the_time_runs_out() {
     let a = hub.join("a", 1);
     hub.reachable = false;
     let woken = hub.wait(&a, None, &["b"]).unwrap();
-    let text = timeout_text(&woken, &["b".into()], Duration::from_secs(5), "");
+    let text = timeout_text(&woken, "cv", &["b".into()], Duration::from_secs(5), "");
     assert!(text.contains("something may have, unseen: no link"), "{text}");
     assert!(!text.contains("Not ended"), "it is not known: {text}");
 }
@@ -225,8 +298,8 @@ fn the_overview_shows_silence() {
         actor: a.clone(),
         text: "reading store.rs".into(),
     });
-    hub.ask(lock_op(&a, &queued(&["build:x"])));
-    hub.ask(lock_op(&b, &queued(&["build:x"])));
+    hub.ask(lock(&a, &["build:x"]));
+    hub.ask(lock(&b, &["build:x"]));
     hub.ask(Op::Ask {
         actor: a.clone(),
         to: "b".into(),
@@ -268,7 +341,7 @@ fn a_resource_has_one_name() {
     let world = crate::test_world("bus-names");
     let _ = &world;
     let here = std::env::current_dir().unwrap().canonicalize().unwrap();
-    let main = format!("file:mac:{}", here.join("src/main.rs").display());
+    let main = format!("file:{}", here.join("src/main.rs").display());
     let root = here.ancestors().find(|d| d.join(".git").exists()).unwrap();
     for name in [
         "file:src/main.rs",
@@ -276,20 +349,17 @@ fn a_resource_has_one_name() {
         "file:crates/cv/src/main.rs",
         &main,
     ] {
-        assert_eq!(qualify("mac", name).unwrap(), main, "{name}");
+        assert_eq!(qualify(name).unwrap(), main, "{name}");
     }
-    let new = qualify("mac", "file:crates/cv/src/not-yet.rs").unwrap();
-    assert_eq!(
-        new,
-        format!("file:mac:{}", root.join("crates/cv/src/not-yet.rs").display())
-    );
-    assert_eq!(qualify("mac", "build:hbox").unwrap(), "build:hbox");
-    assert_eq!(qualify("mac", "file:hbox:/x/y").unwrap(), "file:hbox:/x/y");
-    assert!(qualify("mac", "src/main.rs")
+    let new = qualify("file:crates/cv/src/not-yet.rs").unwrap();
+    assert_eq!(new, format!("file:{}", root.join("crates/cv/src/not-yet.rs").display()));
+    assert_eq!(qualify("build:hbox").unwrap(), "build:hbox");
+    assert_eq!(qualify("file:hbox:/x/y").unwrap(), "file:hbox:/x/y");
+    assert!(qualify("src/main.rs")
         .unwrap_err()
         .to_string()
         .contains("file:src/main.rs"));
-    assert!(qualify("mac", "file:nowhere/x.rs")
+    assert!(qualify("file:nowhere/x.rs")
         .unwrap_err()
         .to_string()
         .contains("whole path"));
@@ -371,7 +441,7 @@ fn a_stop_is_shown_from_every_side() {
     hub.meanwhile = vec![turns(&[&main, &bob], &[&child])];
     let woken = hub.wait(&bob, None, &["child"]).unwrap();
     assert!(woken.only_stopped());
-    let text = woken.text("");
+    let text = woken.text("cv", "");
     assert!(
         text.contains("child has stopped without `done`") && text.contains("SendMessage to a17"),
         "{text}"
@@ -392,7 +462,7 @@ fn a_stop_is_shown_from_every_side() {
         "child has stopped. main can resume it and has been told."
     );
     assert!(said(&mut hub, &main).contains("Resume it: SendMessage to a17"));
-    let told = hub.wait(&main, None, &[]).unwrap().text("");
+    let told = hub.wait(&main, None, &[]).unwrap().text("cv", "");
     assert!(
         told.contains("the bus tells you: child has stopped, and #1 waits for it"),
         "{told}"

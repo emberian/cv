@@ -208,7 +208,7 @@ impl Agent {
     /// The fence, once granted.
     fn lock(&mut self, resource: &str) -> Option<i64> {
         match self.try_lock(resource).unwrap() {
-            Answer::Hub(Outcome::Ok(Reply::Granted { leases })) => Some(leases[0].fence),
+            Answer::Hub(Outcome::Ok(Reply::Granted { leases, .. })) => Some(leases[0].fence),
             Answer::Hub(Outcome::Ok(Reply::Queued { .. })) => None,
             other => panic!("{other:?}"),
         }
@@ -305,8 +305,13 @@ fn a_waiting_lock_does_not_wake_other_waiters() {
     let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
     ann.lock("gpu").unwrap();
     while ann.client.changed(Duration::from_millis(300)).unwrap() {}
+    let Answer::Hub(Outcome::Ok(Reply::Queued { turn, .. })) = bob.try_lock("gpu").unwrap() else {
+        panic!()
+    };
+    while ann.client.changed(Duration::from_millis(300)).unwrap() {}
     for _ in 0..3 {
-        assert_eq!(bob.lock("gpu"), None);
+        let actor = bob.actor();
+        bob.client.call(Op::Collect { actor, turn }).unwrap();
     }
     assert!(!ann.client.changed(Duration::from_millis(500)).unwrap());
 }
