@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
+- A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
 - `cv search` takes apostrophes, brackets, `<`, `>`, backticks, `--flags` and lone dashes in a query as text; each was a syntax error.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.
 - Hermes keeps replay detection exact while bounding the memory used by consecutive large prompts.

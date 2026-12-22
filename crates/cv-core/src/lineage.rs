@@ -273,8 +273,8 @@ fn extract_harness_prefixed_id(s: &str) -> Option<String> {
     for (colon_idx, _) in s.match_indices(':') {
         let before = &s[..colon_idx];
         let h_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .map_or(0, |p| p + 1);
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '-')
+            .len();
         let h_cand = &before[h_start..];
         if h_cand.is_empty() || Harness::parse(h_cand).is_none() {
             continue;
@@ -580,6 +580,70 @@ pub fn effective_message_count(r: &SessionRef) -> Option<usize> {
         }
     }
     Some(count)
+}
+
+/// Whether the Claude Code conversation in transcript `now` is the one that had the id `before`, and goes on
+/// under another (it was pruned, compacted or forked). Two things must say so at each step back: a
+/// `derived-from` record that names the earlier session as resumed or compacted, and a message that both
+/// transcripts hold, since the record alone may name what the process had open. `/clear` leaves neither.
+pub fn claude_goes_on_from(now: &Path, before: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut steps = vec![now.to_path_buf()];
+    while let Some(path) = steps.pop() {
+        let Ok(later) = std::fs::read(&path) else { continue };
+        let messages: HashSet<&[u8]> = message_ids(&later).collect();
+        for id in claude_derived_from(&later) {
+            let earlier_path = path.with_file_name(format!("{id}.jsonl"));
+            if !seen.insert(id.clone()) || earlier_path == path {
+                continue;
+            }
+            let Ok(earlier) = std::fs::read(&earlier_path) else {
+                continue;
+            };
+            if message_ids(&earlier).any(|message| messages.contains(message)) {
+                if id == before {
+                    return true;
+                }
+                steps.push(earlier_path);
+            }
+        }
+    }
+    false
+}
+
+/// The sessions that a transcript's `derived-from` records say it goes on from, the latest last.
+fn claude_derived_from(transcript: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in transcript.split(|b| *b == b'\n') {
+        // The type is among the first things in a record, and only these few lines are parsed.
+        let head = &line[..line.len().min(200)];
+        if memchr::memmem::find(head, b"\"derived-from\"").is_none() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("derived-from") {
+            continue;
+        }
+        for session in record.get("sessions").and_then(Value::as_array).into_iter().flatten() {
+            let text = |key: &str| session.get(key).and_then(Value::as_str);
+            let plain = |id: &&str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if let (Some(id), Some("resume" | "compact")) = (text("id").filter(plain), text("via")) {
+                found.push(id.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// The ids of a transcript's records. One quoted inside a text has its quotes escaped and is not found.
+fn message_ids(transcript: &[u8]) -> impl Iterator<Item = &[u8]> {
+    const KEY: &[u8] = b"\"uuid\":\"";
+    memchr::memmem::find_iter(transcript, KEY).filter_map(|at| {
+        let id = transcript.get(at + KEY.len()..at + KEY.len() + 37)?;
+        (id[36] == b'"').then_some(&id[..36])
+    })
 }
 
 /// Head-only probe of a transcript path for explicit derivation lineage.
@@ -1041,6 +1105,19 @@ where
 mod tests {
     use super::*;
 
+    /// The character before a word can take several bytes.
+    #[test]
+    fn a_harness_name_is_found_after_any_character() {
+        for before in ["", " ", "⇒", "é", "🌙", "a⇒"] {
+            assert_eq!(
+                extract_harness_prefixed_id(&format!("{before}claude:wombatsess")).as_deref(),
+                Some("wombatsess"),
+                "{before:?}"
+            );
+            assert_eq!(extract_harness_prefixed_id(&format!("{before}: x{before}")), None);
+        }
+    }
+
     #[test]
     fn detects_explicit_opening_continuations_and_ignores_unrelated_uuids() {
         let parent = "550e8400-e29b-41d4-a716-446655440000";
@@ -1341,5 +1418,47 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A conversation pruned twice, one begun by `/clear`, and one that the record names and nothing else.
+    #[test]
+    fn a_claude_conversation_goes_on_only_where_the_record_and_the_messages_say_so() {
+        let dir = std::env::temp_dir().join(format!("cv-goes-on-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |id: &str, messages: std::ops::Range<u32>, from: &[(&str, &str)]| {
+            let mut text = String::new();
+            for n in messages {
+                text += &format!("{{\"type\":\"user\",\"uuid\":\"{n:036}\",\"message\":{{}}}}\n");
+            }
+            let sessions: Vec<Value> = from
+                .iter()
+                .map(|(id, via)| serde_json::json!({"type": "claude_code_session", "id": id, "via": via}))
+                .collect();
+            if !from.is_empty() {
+                let sessions = serde_json::to_string(&sessions).unwrap();
+                text +=
+                    &format!("{{\"type\":\"derived-from\",\"v\":1,\"sessionId\":\"{id}\",\"sessions\":{sessions}}}\n");
+            }
+            let path = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        write("first", 0..10, &[]);
+        write("second", 5..20, &[("first", "resume")]);
+        // Nothing of the first is left in the third, but the way back leads there.
+        let third = write("third", 15..30, &[("first", "resume"), ("second", "resume")]);
+        assert!(claude_goes_on_from(&third, "second"));
+        assert!(claude_goes_on_from(&third, "first"));
+        assert!(!claude_goes_on_from(&third, "third"));
+        let cleared = write("cleared", 40..50, &[]);
+        assert!(!claude_goes_on_from(&cleared, "third"));
+        let other = write("other", 60..70, &[("third", "resume")]);
+        assert!(!claude_goes_on_from(&other, "third"));
+        let child = write("child", 15..30, &[("third", "subprocess")]);
+        assert!(!claude_goes_on_from(&child, "third"));
+        let unnamed = write("unnamed", 15..30, &[]);
+        assert!(!claude_goes_on_from(&unnamed, "third"));
+        assert!(!claude_goes_on_from(&dir.join("missing.jsonl"), "third"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
