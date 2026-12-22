@@ -1,7 +1,7 @@
 //! The hub: one process that owns `bus.db`, answers on `hub.sock`, and counts what changed.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -95,9 +95,23 @@ pub(super) fn bridge_in(dir: &Path, mut input: File, mut output: File) -> Result
         .with_context(|| format!("no hub is running in {}; start one with `cv bus hub`", dir.display()))?;
     let mut to_hub = from_hub.try_clone()?;
     thread::spawn(move || {
-        let _ = io::copy(&mut input, &mut to_hub);
+        let _ = pass_on(&mut input, &mut to_hub);
         let _ = to_hub.shutdown(std::net::Shutdown::Write);
     });
-    io::copy(&mut from_hub, &mut output)?;
+    pass_on(&mut from_hub, &mut output)?;
     Ok(())
+}
+
+/// Each read is written before the next. Not `io::copy`: on Linux that splices, and a splice waiting
+/// for more keeps the pipe locked, so whoever reads it cannot take what is already there.
+fn pass_on(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => to.write_all(&buffer[..read])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
