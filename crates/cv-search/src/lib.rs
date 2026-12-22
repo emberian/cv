@@ -660,7 +660,9 @@ impl Scope {
 }
 
 pub use cv_core::{BadThreads, THREADS_VAR};
-pub use fts::{BadLiveBytes, Budget, Indexed, LiveRead, Suffix, Unreadable, LIVE_BYTES_VAR};
+pub use fts::{
+    BadLiveBytes, Budget, FrozenCoverage, Indexed, LiveRead, Suffix, Unreadable, FROZEN_COVERAGE_VAR, LIVE_BYTES_VAR,
+};
 
 /// Bounded over-fetch budget before [`collapse_hit_chains`] / [`collapse_found_hits`] so derived
 /// copies dropped during chain collapsing do not starve the caller's requested `limit`.

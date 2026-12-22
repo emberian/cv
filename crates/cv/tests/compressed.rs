@@ -133,3 +133,22 @@ fn a_plain_transcript_beside_its_compressed_copy_is_the_one_listed() {
     let alpha = raw.iter().find(|r| r["id"] == "alphasess").expect("alphasess listed");
     assert!(alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"), "{out}");
 }
+
+/// A matched session that cannot be read back is named, with why, in the error itself, not only
+/// in a skip line before it (a hook that keeps the last line of stderr showed the bare refusal).
+#[test]
+fn a_pack_that_reads_back_nothing_names_each_session_and_why() {
+    let w = World::new("zst-pack-gone");
+    plant(&w);
+    w.cv_ok(&["index"]);
+    fs::remove_file(w.transcript("alphasess")).unwrap();
+    let (_, err) = w.cv_fails(&["--frozen", "pack", "zebrafish migration"]);
+    let refusal = err
+        .lines()
+        .find(|l| l.contains("none could be read back"))
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(
+        refusal.contains("alphases (claude)") && refusal.contains("no longer on disk"),
+        "{refusal}"
+    );
+}

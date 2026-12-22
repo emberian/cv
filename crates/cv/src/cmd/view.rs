@@ -392,6 +392,9 @@ pub(crate) fn cmd_show(
     // Parse the selector (and `--kind`) before any I/O so a bad value errors immediately.
     let selector = window.selects()?;
     let kind = kind.as_deref().map(parse_kinds).transpose()?;
+    // One operation: resolving the session and reading the view share what each source costs
+    // (a compressed transcript is decoded once, not once per pass).
+    let _reads = cv_core::source::read_scope();
     if summaries && !matches!(kind, Some(KindView::Compactions)) {
         return usage("`--summaries` goes with `--kind compaction_boundary,compaction_summary`");
     }

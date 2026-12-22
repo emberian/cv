@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A frozen `search` or `pack` can answer from the index without judging every session against its source: `$CV_FROZEN_COVERAGE=index` or `[search] frozen_coverage = "index"` lists no session, and the footer states the index's age instead of how many sessions it trails (on an 18,500-session host that judgment was 15.3 s of a 15.5 s search). The default, `sessions`, is unchanged.
+- One `show` or `pack` decodes a compressed transcript (`.jsonl.zst`) once, not once per pass over it: a frozen `show --kind prompt` of a 105 MB transcript wrote its 1.33 GB decoded copy to temp twice.
+- A `pack` that reads back none of what recall matched names each session and why in its refusal, not only in the skip lines before it.
 - `cv search` reads unindexed sessions live under a wall: 20 s by default (`--wall-secs`, `$CV_SEARCH_WALL_SECS`, or `[search] wall_secs`; 0 for none). A session not started when it passes is not read, one under way is dropped, the index answers for them as it last saw them, and the footer counts them. A pack's recall reads under the pack's wall.
 - `cv pack` reads its sources under a wall: 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, or `[pack] wall_secs` in the config; 0 for none). A read still going then stops, the pack answers from what was read, and its header says how far each cut read got. A cut read is never recorded in the event catalog.
 - Reading a session's events live (`cv events`, and `pack` or `--frozen` reads of a session changed since `cv index`) streams it once without a checkpoint per record: a 456 MB Claude transcript took over 20 minutes and now takes seconds.

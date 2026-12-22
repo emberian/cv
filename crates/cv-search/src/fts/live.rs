@@ -111,6 +111,58 @@ impl LiveRead {
     }
 }
 
+/// What a `--frozen` search checks of how far the index covers the sessions on disk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenCoverage {
+    /// Every session the catalog recorded is judged against its source, and the footer counts the
+    /// ones the index trails: a stat or more per session and the catalog's rows, whatever the
+    /// query. The default.
+    #[default]
+    Sessions,
+    /// The index alone: no session is listed or judged, and the footer states how old the index
+    /// is (its last commit). For a host whose frozen readers (a hook's `cv pack`, a seat's
+    /// `cv search`) run often and `cv index` runs on a timer.
+    Index,
+}
+
+/// The variable that sets [`FrozenCoverage`]: `sessions` or `index`.
+pub const FROZEN_COVERAGE_VAR: &str = "CV_FROZEN_COVERAGE";
+
+impl FrozenCoverage {
+    /// `$CV_FROZEN_COVERAGE`, else `[search] frozen_coverage` in the config, else
+    /// [`Self::Sessions`]. A value that is neither `sessions` nor `index` is an error naming
+    /// where it was set.
+    pub fn resolve() -> Result<Self> {
+        let (raw, from) = match cv_core::env::var_os(FROZEN_COVERAGE_VAR).filter(|v| !v.is_empty()) {
+            Some(raw) => (raw.to_string_lossy().into_owned(), FROZEN_COVERAGE_VAR),
+            None => match cv_core::config::load().search.frozen_coverage {
+                Some(raw) => (raw, "config search.frozen_coverage"),
+                None => return Ok(Self::Sessions),
+            },
+        };
+        match raw.trim() {
+            "sessions" => Ok(Self::Sessions),
+            "index" => Ok(Self::Index),
+            _ => anyhow::bail!("{from}={raw:?}: expected `sessions` or `index`"),
+        }
+    }
+}
+
+/// The footer of a frozen search under [`FrozenCoverage::Index`]: nothing read or judged, the
+/// index's age from its last commit (`meta.json`'s mtime).
+pub(super) fn unjudged(dir: &Path, live: LiveRead) -> Suffix {
+    let committed = std::fs::metadata(dir.join("meta.json"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map_or(0, |age| i64::try_from(age.as_nanos()).unwrap_or(i64::MAX));
+    Suffix {
+        live,
+        as_of_ns: Some(committed),
+        ..Default::default()
+    }
+}
+
 /// What the live read beside the index covered: the facts the search footer states.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Suffix {
@@ -139,6 +191,9 @@ pub struct Suffix {
     pub wall: Option<String>,
     /// The gap between the index's newest stamp and the newest session file, ns.
     pub behind_ns: i64,
+    /// Under [`FrozenCoverage::Index`]: how long ago the index last committed, ns. No session
+    /// was judged, so `stale` is 0 and says nothing.
+    pub as_of_ns: Option<i64>,
 }
 
 impl Suffix {
@@ -171,6 +226,12 @@ impl Suffix {
 
     /// The footer line for what was left unread; `None` when every stale session was read.
     pub fn unread_line(&self) -> Option<String> {
+        if let Some(age) = self.as_of_ns {
+            return Some(format!(
+                "--frozen: the index alone answered, as of its last commit ~{} ago; no session was checked against its source (`search.frozen_coverage` index) — run `cv index` to refresh",
+                fmt_age_ns(age)
+            ));
+        }
         let unread = self.unread();
         if unread == 0 {
             return None;

@@ -47,8 +47,76 @@ impl ranges::At for Read {
 #[cfg(test)]
 thread_local! { pub(crate) static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
+#[cfg(test)]
+thread_local! { static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Compressed sources this thread has decoded ([`Read::decode`]): a test's count of the decodes an
+/// operation ran.
+#[cfg(test)]
+pub(crate) fn decodes() -> usize {
+    DECODES.with(std::cell::Cell::get)
+}
+
 thread_local! {
     static SUBSTITUTE: std::cell::RefCell<Option<Substitute>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The decoded copy of the compressed source an operation decoded last, kept while the operation's
+/// [`crate::source::ReadScope`] lives: another open of the same, unchanged file in that operation
+/// ([`Read::decode`]) reads this copy instead of decoding it again. One reader resolves a session
+/// in several passes (its metadata, then the view asked for), each opening the file: a frozen
+/// `cv show --kind prompt` of a 105 MB Claude transcript decoded its 1.33 GB twice, writing
+/// 2.67 GB to temp. One copy, never the operation's every source: an index pass over a fleet of
+/// cold transcripts holds at most one decoded copy beyond the reads under way.
+pub(crate) struct ReadScope {
+    _held: std::sync::Arc<Held>,
+}
+
+/// A decoded copy: the capture it decoded (the identity a later open must still have), its bytes
+/// and their length.
+type DecodedCopy = (crate::json::JsonSource, std::sync::Arc<super::bytes::ByteSource>, u64);
+
+/// The operation's held [`DecodedCopy`], if it decoded one.
+#[derive(Default)]
+pub(crate) struct Held(std::sync::Mutex<Option<DecodedCopy>>);
+
+impl Held {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<DecodedCopy>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn with_active<T>(f: impl FnOnce(&mut std::sync::Weak<Held>) -> T) -> T {
+    use std::sync::{Mutex, Weak};
+    #[cfg(not(test))]
+    static ACTIVE: Mutex<Weak<Held>> = Mutex::new(Weak::new());
+    // libtest runs tests concurrently in one process: one test's operation must not lend its
+    // copy to another's.
+    #[cfg(test)]
+    thread_local! {
+        static ACTIVE: Mutex<Weak<Held>> = const { Mutex::new(Weak::new()) };
+    }
+    #[cfg(test)]
+    return ACTIVE.with(|active| f(&mut active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    #[cfg(not(test))]
+    f(&mut ACTIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The scope [`crate::source::read_scope`] opens: the operation's held copy, shared by nested scopes.
+pub(crate) fn read_scope() -> ReadScope {
+    let held = with_active(|active| {
+        active.upgrade().unwrap_or_else(|| {
+            let held = std::sync::Arc::new(Held::default());
+            *active = std::sync::Arc::downgrade(&held);
+            held
+        })
+    });
+    ReadScope { _held: held }
+}
+
+/// The held copy of the operation under way, if one is.
+fn held() -> Option<std::sync::Arc<Held>> {
+    with_active(|active| active.upgrade())
 }
 
 /// Bytes standing in for a session file that is not on disk: an archived native file read from
@@ -99,7 +167,8 @@ impl Read {
     }
 
     /// A compressed source (`<name>.jsonl.zst`: a cold transcript a harness or a disk keeper
-    /// compressed in place) decoded once into a private arena ([`Self::decoded`]); any other
+    /// compressed in place) decoded once into a private arena ([`Self::decoded`]), or, within an
+    /// operation that already decoded the same unchanged file, read from that copy ([`ReadScope`]); any other
     /// source, or one already decoded, as it is. A compressed file is closed: nothing appends to
     /// it, and its decoded offsets are no file positions, so its reads neither resume from nor
     /// offer a checkpoint ([`drive_from`]). A build without the `zstd` feature fails here,
@@ -108,6 +177,19 @@ impl Read {
         if self.decoded.is_some() || !is_compressed(self.source.path()) {
             return Ok(self);
         }
+        let held = held();
+        if let Some(held) = &held {
+            let copy = held
+                .slot()
+                .as_ref()
+                .filter(|(source, _, _)| source.admits(&self.source))
+                .map(|(_, bytes, len)| (bytes.clone(), *len));
+            if let Some((bytes, len)) = copy {
+                return Ok(self.decoded(bytes, len));
+            }
+        }
+        #[cfg(test)]
+        DECODES.with(|n| n.set(n.get() + 1));
         let backing = std::sync::Arc::new(super::bytes::ByteSource::arena()?);
         let (offset, len) = backing.append(|writer| {
             let mut bytes = super::zst::decoder(self.reader()?)
@@ -117,6 +199,9 @@ impl Read {
         })?;
         self.source.check()?;
         debug_assert_eq!(offset, 0);
+        if let Some(held) = held {
+            *held.slot() = Some((self.source.clone(), backing.clone(), len));
+        }
         Ok(self.decoded(backing, len))
     }
 
@@ -1016,6 +1101,54 @@ pub(crate) mod tests {
         assert_eq!(memory, file);
         assert_eq!(memory.iter().filter(|row| row.4.is_none() && !row.3).count(), 2);
         assert!(!memory.last().unwrap().2);
+        Ok(())
+    }
+
+    /// One operation decodes a compressed source once: another open of the same, unchanged
+    /// `.jsonl.zst` under a [`crate::source::ReadScope`] reads the copy the first one decoded. A
+    /// frozen `cv show` of a 105 MB transcript (1.33 GB decoded) wrote that copy to temp twice.
+    /// A changed file decodes afresh; outside an operation every open decodes, as before.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn an_operation_decodes_an_unchanged_compressed_source_once() -> anyhow::Result<()> {
+        let world = cv_testkit::World::new("jsonl-decode-once");
+        let path = world.base.join("cold.jsonl.zst");
+        let plain = "{\"type\":\"user\",\"n\":1}\n{\"type\":\"user\",\"n\":2}\n";
+        std::fs::write(&path, zstd::encode_all(plain.as_bytes(), 1)?)?;
+        let lines = |read: &super::Read| -> anyhow::Result<usize> {
+            let mut n = 0;
+            read.lines(0, |_| {
+                n += 1;
+                Ok(Flow::Continue)
+            })?;
+            Ok(n)
+        };
+        let before = super::decodes();
+        {
+            let _operation = crate::source::read_scope();
+            let first = super::Read::open(&path)?;
+            let second = super::Read::open(&path)?;
+            assert_eq!((lines(&first)?, lines(&second)?), (2, 2));
+            drop((first, second));
+            assert_eq!(lines(&super::Read::open(&path)?)?, 2);
+            assert_eq!(
+                super::decodes() - before,
+                1,
+                "one decode per unchanged source per operation"
+            );
+            let grown = format!("{plain}{{\"type\":\"user\",\"n\":3}}\n");
+            std::fs::write(&path, zstd::encode_all(grown.as_bytes(), 1)?)?;
+            assert_eq!(
+                lines(&super::Read::open(&path)?)?,
+                3,
+                "a changed source reads its own bytes"
+            );
+            assert_eq!(super::decodes() - before, 2);
+        }
+        let outside = super::decodes();
+        assert_eq!(lines(&super::Read::open(&path)?)?, 3);
+        assert_eq!(lines(&super::Read::open(&path)?)?, 3);
+        assert_eq!(super::decodes() - outside, 2, "outside an operation every open decodes");
         Ok(())
     }
 
