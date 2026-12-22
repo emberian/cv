@@ -1261,12 +1261,6 @@ enum Cmd {
         /// Also build the trigram accelerator for `cv search --exact` (an additional source pass).
         #[arg(long)]
         exact: bool,
-        /// Also fold every session's sub-agent forest (its Task/Workflow agent transcripts) into
-        /// BOTH the full-text index and the event catalog, tagged with provenance (which agent of
-        /// which workflow of which parent). Off by default: it can add ~900MB to the index and many
-        /// hundreds of transcripts to ingest. Without it, only top-level sessions are indexed.
-        #[arg(long)]
-        subagents: bool,
         /// Skip the pass when a stat-only probe shows nothing changed since the last index —
         /// for timers and other scheduled callers that fire whether or not the corpus moved.
         /// An explicit bare `cv index` still means "run now".
@@ -1714,21 +1708,16 @@ fn run() -> Result<()> {
             skills.parse()?,
             json,
         ),
-        Cmd::Index {
-            background: true,
-            subagents,
-            ..
-        } => cv_search::refresh::run(subagents),
+        Cmd::Index { background: true, .. } => cv_search::refresh::run(),
         Cmd::Index {
             rebuild,
             exact,
-            subagents,
             if_changed,
             strict,
             threads,
             json,
             background: false,
-        } => search::cmd_index(rebuild, subagents, if_changed, strict, threads, json, exact),
+        } => search::cmd_index(rebuild, if_changed, strict, threads, json, exact),
         Cmd::Events {
             id,
             harness,

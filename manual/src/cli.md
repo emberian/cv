@@ -387,7 +387,7 @@ hits shown, never the count: the footer says `N of M matches`, M every session t
 fold, splice, distill, and rewind chains collapse to their fullest session unless `--all` is passed.
 `--json` prints `{"hits": [...],
 "total": M}`, each hit a session row plus `score` (`null` on a live scan), full `snippet`, and
-`agent_id`/`parent_id`/`workflow` (set for hits indexed with `--subagents`). `--stats` adds
+`agent_id`/`parent_id`/`workflow` (set for hits in a sub-agent). `--stats` adds
 logical read accounting (`basis = "logical_app_reads"`, `index_docs_examined`,
 `stored_previews_used`, `discovery_sessions`, `source_sessions_read`, `source_bytes_read`,
 `setup_micros`, `eval_micros`) under `"work"` in `--json` or on stderr in text mode. `--batch`
@@ -1042,9 +1042,8 @@ Refreshes the index now, at full speed. Searches and hooks start the same in the
 themselves ([building the index](search.md#building-the-index)).
 
 ```sh
-cv index                # full-text (tantivy) index (top-level sessions)
+cv index                # full-text (tantivy) index of every session and its sub-agents
 cv index --exact        # also build the trigram accelerator for `cv search --exact`
-cv index --subagents    # also fold the sub-agent / workflow forest into the index + events
 cv index --rebuild      # reread all sessions; retain old history until replacement succeeds
 cv index --if-changed   # skip the pass when nothing changed since the last index
 cv index --threads 4    # cap discovery, sweep and writer worker threads (or $CV_THREADS)
@@ -1060,8 +1059,7 @@ Incremental; `--if-changed` probes session stamps first and skips the pass on a 
 `--threads <N>` (or `$CV_THREADS`, default `min(cores, 8)`) bounds worker concurrency across
 discovery, sweep parsing, and index writers.
 `--exact` adds one source pass for literal substring trigrams (`~/.clustervision/trigram`).
-`--subagents` tags forest hits with parent, run and agent (can add hundreds of
-MB). The same pass fills the **event catalog** for [`events`](#cv-events), [`touched`](#cv-touched)
+The same pass fills the **event catalog** for [`events`](#cv-events), [`touched`](#cv-touched)
 and [`blame`](#cv-blame).
 
 ### `cv config`

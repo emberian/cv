@@ -40,7 +40,7 @@ fn native_revision_failure_retains_search_and_retry_replaces_it() {
     let refs = adapter.discover().unwrap();
     assert_eq!(refs.len(), 1);
     let index = world.base.join("index");
-    fts::index_sessions(&index, &refs[..], false, false).unwrap();
+    fts::index_sessions(&index, &refs[..], false).unwrap();
     let mut pinned = PreparedIndex::open(&index).unwrap();
     let search =
         |reader: &PreparedIndex, word: &str| reader.search(word, 10, SearchFilter::default(), None).unwrap().total;
@@ -53,7 +53,7 @@ fn native_revision_failure_retains_search_and_retry_replaces_it() {
         [planner("replacementnativeword")],
     )
     .unwrap();
-    let error = fts::index_sessions(&index, &refs[..], false, false).unwrap_err();
+    let error = fts::index_sessions(&index, &refs[..], false).unwrap_err();
     assert!(format!("{error:#}").contains("unsupported Antigravity native step format 1"));
     assert_eq!(
         fts::text_search_indexed(&index, "originalnativeword", 10)
@@ -66,7 +66,7 @@ fn native_revision_failure_retains_search_and_retry_replaces_it() {
         .is_empty());
 
     db.execute("UPDATE steps SET step_format=0 WHERE idx=0", []).unwrap();
-    fts::index_sessions(&index, &refs[..], false, false).unwrap();
+    fts::index_sessions(&index, &refs[..], false).unwrap();
     assert_eq!(
         fts::text_search_indexed(&index, "replacementnativeword", 10)
             .unwrap()

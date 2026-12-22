@@ -490,9 +490,9 @@ fn git_and_python_dash_c_and_chained_git_dir_facets_index_accurately() {
 }
 
 /// #tooth Issue #41: a dangling symlink in `subagents/agent-adead.jsonl` (paired with a valid
-/// `agent-adead.meta.json`) does not abort `cv index --subagents`: the parent and healthy sibling
+/// `agent-adead.meta.json`) does not abort `cv index`: the parent and healthy sibling
 /// `agent-good.jsonl` are indexed across FTS, trigram (`--exact`), and events, stderr names the
-/// unreadable sub-agent path, and `cv index --subagents --strict` exits 1 naming `agent-adead.jsonl`.
+/// unreadable sub-agent path, and `cv index --strict` exits 1 naming `agent-adead.jsonl`.
 #[cfg(unix)]
 #[test]
 fn subagent_dangling_symlink_warns_with_path_and_indexes_siblings_unless_strict() {
@@ -541,9 +541,9 @@ fn subagent_dangling_symlink_warns_with_path_and_indexes_siblings_unless_strict(
         "lanes error must name the broken symlink path: {lanes_err}"
     );
 
-    // Non-strict `cv index --subagents --exact --json` exits 0, indexes parent + agent-good,
+    // Non-strict `cv index --exact --json` exits 0, indexes parent + agent-good,
     // and warns naming `agent-adead` and `agent-adead.jsonl`.
-    let (ok, code, out, err) = w.cv(&["index", "--subagents", "--exact", "--json"]);
+    let (ok, code, out, err) = w.cv(&["index", "--exact", "--json"]);
     assert!(ok && code == 0, "expected exit 0, got code={code}:\n{out}\n{err}");
     assert!(
         err.contains("agent-adead.jsonl"),
@@ -583,12 +583,12 @@ fn subagent_dangling_symlink_warns_with_path_and_indexes_siblings_unless_strict(
             .unwrap()
             .iter()
             .any(|r| r["session_id"].as_str() == Some("agent-good") && r["parent_id"].as_str() == Some("parent41")),
-        "healthy sibling sub-agent file_edit event must be ingested during index --subagents: {touched_out}"
+        "healthy sibling sub-agent file_edit event must be ingested during index: {touched_out}"
     );
 
-    // `cv index --subagents --strict` exits 1 and names `agent-adead.jsonl` in stderr (even when
+    // `cv index --strict` exits 1 and names `agent-adead.jsonl` in stderr (even when
     // healthy sessions are already fresh on the second pass!).
-    let (strict_ok, strict_code, _, strict_err) = w.cv(&["index", "--subagents", "--strict"]);
+    let (strict_ok, strict_code, _, strict_err) = w.cv(&["index", "--strict"]);
     assert!(
         !strict_ok && strict_code == 1,
         "expected exit 1, got {strict_code}:\n{strict_err}"

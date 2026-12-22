@@ -339,8 +339,8 @@ pub(super) fn quick<R: AsRef<[cv_core::SessionRef]>>(
 }
 
 /// Plan the stale sessions of `refs` against the index (absent: every session is unindexed),
-/// and, unless frozen, read them live. `refs` are top-level sessions; a folded sub-agent the
-/// index holds is answered by the index as `cv index --subagents` last saw it.
+/// and, unless frozen, read them live. `refs` are top-level sessions; their
+/// sub-agents are found from them ([`forest`]).
 pub(super) fn read(
     indexed: Option<Indexed<'_>>,
     refs: &[cv_core::SessionRef],
@@ -572,16 +572,22 @@ fn plan(indexed: Option<Indexed<'_>>, refs: &[cv_core::SessionRef], suffix: &mut
         .max()
         .unwrap_or(0);
     let mut newest_on_disk = 0i64;
-    let prov = cv_core::events::Provenance::default();
+    let top = cv_core::events::Provenance::default();
+    let (agents, _) = forest(refs);
+    let candidates = refs
+        .iter()
+        .map(|r| (r, &top))
+        .chain(agents.iter().map(|(r, prov)| (r, prov)))
+        .collect();
     let mut pending = Vec::new();
     let aliases = Default::default();
-    for (r, _) in preferred_index_candidates(refs.iter().map(|r| (r, &prov)).collect()) {
+    for (r, prov) in preferred_index_candidates(candidates) {
         let Some(adapter) = cv_core::harness::for_harness(r.harness) else {
             continue;
         };
         let r = &*as_indexed(r, &metadata, &aliases);
         let source = probe.snapshot(r);
-        let fresh = Freshness::of(&existing, &metadata, &dependencies, &mut probe, r, &prov, &source);
+        let fresh = Freshness::of(&existing, &metadata, &dependencies, &mut probe, r, prov, &source);
         if fresh.fresh {
             continue;
         }

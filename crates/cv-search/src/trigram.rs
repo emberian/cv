@@ -177,7 +177,6 @@ struct SessionPointer {
 struct Manifest {
     version: u32,
     interpretation_version: u32,
-    has_subagents: bool,
     segments: Vec<SegmentEntry>,
     sessions: HashMap<String, SessionPointer>,
 }
@@ -187,7 +186,6 @@ impl Default for Manifest {
         Self {
             version: MANIFEST_VERSION,
             interpretation_version: cv_core::source::VERSION,
-            has_subagents: false,
             segments: Vec::new(),
             sessions: HashMap::new(),
         }
@@ -1449,7 +1447,6 @@ fn verify_session_exact(
 
 fn expand_sessions(
     refs: &[cv_core::SessionRef],
-    subagents: bool,
 ) -> (
     Vec<(cv_core::SessionRef, cv_core::events::Provenance)>,
     Vec<cv_core::UnreadableAgent>,
@@ -1479,20 +1476,13 @@ fn expand_sessions(
 
     for r in refs {
         insert(r.clone(), cv_core::events::Provenance::default());
-        if subagents {
-            let (subs, errs) = cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions);
-            for sub in subs {
-                let prov = cv_core::events::Provenance {
-                    parent_id: Some(r.id.clone()),
-                    agent_id: Some(sub.agent_id().to_string()),
-                    workflow: sub.workflow.clone(),
-                };
-                insert(sub.session, prov);
-            }
-            for err in errs {
-                if unreadable_seen.insert((err.harness, err.path.clone())) {
-                    unreadable.push(err);
-                }
+        let (agents, errs) = crate::fts::forest(std::slice::from_ref(r));
+        for (agent, prov) in agents {
+            insert(agent, prov);
+        }
+        for err in errs {
+            if unreadable_seen.insert((err.harness, err.path.clone())) {
+                unreadable.push(err);
             }
         }
     }
@@ -1528,16 +1518,13 @@ fn is_not_found_err(err: &anyhow::Error) -> bool {
 
 /// Stat-only probe answering whether `sync_all` at `dir` has work to do:
 /// - `None` when `manifest.json` does not exist or cannot be read;
-/// - `Some(true)` when the corpus moved (new, modified, vanished, or missing folded subagents);
+/// - `Some(true)` when the corpus moved (new, modified, vanished, or missing sub-agents);
 /// - `Some(false)` when every session in the corpus matches `manifest.json`.
-pub fn pass_needed(dir: &Path, subagents: bool) -> Option<bool> {
+pub fn pass_needed(dir: &Path) -> Option<bool> {
     let _sources = cv_core::source::read_scope();
     let manifest = Manifest::load(dir).ok()??;
-    if subagents && !manifest.has_subagents {
-        return Some(true);
-    }
     let refs = cv_core::sessions();
-    let (candidates, unreadable_subs) = expand_sessions(&refs, subagents);
+    let (candidates, unreadable_subs) = expand_sessions(&refs);
     let mut probe = cv_core::source::Probe::default();
     let mut seen_ids: HashSet<String> = unreadable_subs.into_iter().map(|u| u.id).collect();
     seen_ids.reserve(candidates.len());
@@ -1552,28 +1539,19 @@ pub fn pass_needed(dir: &Path, subagents: bool) -> Option<bool> {
             return Some(true);
         }
     }
-    if manifest
-        .sessions
-        .iter()
-        .any(|(id, ptr)| !seen_ids.contains(id) && (subagents || !ptr.folded))
-    {
+    if manifest.sessions.iter().any(|(id, _)| !seen_ids.contains(id)) {
         return Some(true);
     }
     Some(false)
 }
 
 /// Discover all sessions and synchronize the trigram index at `dir`.
-pub fn sync_all(
-    dir: &Path,
-    rebuild: bool,
-    subagents: bool,
-    strict: bool,
-) -> Result<(TrigramSynced, Vec<cv_core::SessionRef>)> {
+pub fn sync_all(dir: &Path, rebuild: bool, strict: bool) -> Result<(TrigramSynced, Vec<cv_core::SessionRef>)> {
     let threads = cv_core::resolve_worker_threads(None)?;
     cv_core::with_worker_threads(threads, || {
         let _sources = cv_core::source::read_scope();
         let refs = cv_core::sessions();
-        let synced = sync_sessions(dir, &refs, rebuild, subagents)?;
+        let synced = sync_sessions(dir, &refs, rebuild)?;
         if strict {
             if let Some(first) = synced.unreadable.first() {
                 anyhow::bail!(
@@ -1590,12 +1568,7 @@ pub fn sync_all(
 }
 
 /// Incrementally synchronize `refs` into the trigram segment store at `dir`.
-pub fn sync_sessions(
-    dir: &Path,
-    refs: &[cv_core::SessionRef],
-    rebuild: bool,
-    subagents: bool,
-) -> Result<TrigramSynced> {
+pub fn sync_sessions(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool) -> Result<TrigramSynced> {
     let _sources = cv_core::source::read_scope();
     let _writer_lock = acquire_trigram_writer_lock(dir)?;
 
@@ -1615,7 +1588,7 @@ pub fn sync_sessions(
         Manifest::load(dir)?.unwrap_or_default()
     };
 
-    let (candidates, unreadable_subs) = expand_sessions(refs, subagents);
+    let (candidates, unreadable_subs) = expand_sessions(refs);
     let total = candidates.len();
     let mut probe = cv_core::source::Probe::default();
     let mut seen_ids = HashSet::with_capacity(candidates.len() + unreadable_subs.len());
@@ -1660,7 +1633,7 @@ pub fn sync_sessions(
     let vanished: Vec<String> = manifest
         .sessions
         .iter()
-        .filter(|(id, ptr)| !seen_ids.contains(*id) && (subagents || !ptr.folded))
+        .filter(|(id, _)| !seen_ids.contains(*id))
         .filter(|(_, ptr)| presence.absent_path(&ptr.path).is_none())
         .map(|(id, _)| id.clone())
         .collect();
@@ -1752,7 +1725,6 @@ pub fn sync_sessions(
         }
     }
     manifest.segments = kept_segments;
-    manifest.has_subagents = subagents || manifest.sessions.values().any(|p| p.folded);
 
     let (compacted, compacted_old_files) = maybe_compact_segments(dir, &mut manifest)?;
     manifest.save_atomic(dir)?;
@@ -1999,10 +1971,8 @@ pub fn search(
     let cq = canon_bytes(query);
     let mut probe = cv_core::source::Probe::default();
 
-    // 1. Identify stale / unindexed sessions in `refs` (widening folded subagents when the
-    //    manifest holds `--subagents`) against `manifest`.
-    let fold_subagents = manifest.as_ref().is_some_and(|m| m.has_subagents);
-    let (candidates, unreadable_subs) = expand_sessions(refs, fold_subagents);
+    // 1. Identify stale / unindexed sessions in `refs` and their sub-agents against `manifest`.
+    let (candidates, unreadable_subs) = expand_sessions(refs);
     let discovery_sessions = candidates.len().saturating_add(unreadable_subs.len());
     for err in unreadable_subs {
         if harness_filter.is_some_and(|h| err.harness.as_str() != h) {
@@ -2426,9 +2396,6 @@ pub fn search(
     let mut notes = Vec::new();
     notes.extend(suffix.read_line().map(Note::Live));
     notes.extend(suffix.unread_line().map(Note::Stale));
-    if hits.is_empty() && !suffix.no_index && !manifest.as_ref().is_some_and(|m| m.has_subagents) {
-        notes.push(Note::NoSubagents);
-    }
     let eval_micros = eval_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     let work = crate::SearchWork {
         basis: crate::SEARCH_WORK_BASIS.to_owned(),
@@ -2528,11 +2495,10 @@ mod tests {
     }
 
     /// Ground-truth brute-force exact substring oracle: materializes the full scoped text streams
-    /// of every current session on disk (plus folded subagents when enabled) and tests substring
+    /// of every current session on disk and its sub-agents and tests substring
     /// containment directly with `str::contains` / `str::to_lowercase().contains`.
     fn brute_force_oracle(
         refs: &[SessionRef],
-        subagents: bool,
         query: &str,
         scope: Scope,
         case_sensitive: bool,
@@ -2542,7 +2508,7 @@ mod tests {
         if query.is_empty() {
             return HashSet::new();
         }
-        let (expanded, _) = expand_sessions(refs, subagents);
+        let (expanded, _) = expand_sessions(refs);
         let mut out = HashSet::new();
         for (r, _prov) in expanded {
             if !r.path.exists() {
@@ -2774,7 +2740,7 @@ mod tests {
         );
 
         let mut refs = vec![s1.clone(), s2.clone(), s3.clone(), s4.clone()];
-        let synced = sync_sessions(&index_dir, &refs, true, false).unwrap();
+        let synced = sync_sessions(&index_dir, &refs, true).unwrap();
         assert_eq!(synced.indexed, 4);
         assert_eq!(synced.unreadable.len(), 0);
 
@@ -2843,7 +2809,7 @@ mod tests {
         for query in queries {
             for scope in [Scope::Exchange, Scope::Context, Scope::All] {
                 for case_sensitive in [false, true] {
-                    let expected = brute_force_oracle(&refs, false, query, scope, case_sensitive, None, None);
+                    let expected = brute_force_oracle(&refs, query, scope, case_sensitive, None, None);
                     let found = search(
                         &index_dir,
                         query,
@@ -2891,7 +2857,7 @@ mod tests {
         assert_eq!(pruned.suffix.read, 0);
 
         // Re-sync incrementally and verify compaction + 0 stale sessions afterward!
-        let resynced = sync_sessions(&index_dir, &refs, false, false).unwrap();
+        let resynced = sync_sessions(&index_dir, &refs, false).unwrap();
         assert_eq!(resynced.indexed, 2); // s1 (mutated) + s5 (new)
         assert_eq!(resynced.unchanged, 3); // s2, s3, s4
 
@@ -2960,9 +2926,9 @@ mod tests {
         .unwrap();
 
         // Sync with `subagents = true`, then do a plain refresh `subagents = false`: subagent hit must survive!
-        let s_sub = sync_sessions(&index_dir, std::slice::from_ref(&parent), true, true).unwrap();
+        let s_sub = sync_sessions(&index_dir, std::slice::from_ref(&parent), true).unwrap();
         assert_eq!(s_sub.indexed, 2);
-        let s_plain = sync_sessions(&index_dir, std::slice::from_ref(&parent), false, false).unwrap();
+        let s_plain = sync_sessions(&index_dir, std::slice::from_ref(&parent), false).unwrap();
         assert_eq!(s_plain.removed, 0);
 
         let mut allow_parent = HashSet::new();
@@ -2998,7 +2964,7 @@ mod tests {
                 })],
             );
             batch.push(r);
-            sync_sessions(&index_dir, &batch, false, false).unwrap();
+            sync_sessions(&index_dir, &batch, false).unwrap();
         }
         // Rewrite extra-0..3 so old single-doc/multi-doc segments exceed 50% dead ratio and compact.
         for i in 0..4 {
@@ -3014,7 +2980,7 @@ mod tests {
                 })],
             );
         }
-        let post_rewrite = sync_sessions(&index_dir, &batch, false, false).unwrap();
+        let post_rewrite = sync_sessions(&index_dir, &batch, false).unwrap();
         assert_eq!(post_rewrite.indexed, 4);
         // Old symbol is completely gone; new symbol is indexed and verified.
         let gone = search(
@@ -3106,7 +3072,7 @@ mod tests {
             })],
         );
         let idx_dir = tmp.path().join("trigram");
-        sync_sessions(&idx_dir, &[sess], true, false).unwrap();
+        sync_sessions(&idx_dir, &[sess], true).unwrap();
         let seg_path = std::fs::read_dir(&idx_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -3182,7 +3148,7 @@ mod tests {
         )
         .unwrap();
 
-        let synced = sync_sessions(&index_dir, std::slice::from_ref(&parent), true, true).unwrap();
+        let synced = sync_sessions(&index_dir, std::slice::from_ref(&parent), true).unwrap();
         assert_eq!(synced.indexed, 2);
 
         // Append a second turn to `sub1` AND spawn `sub2` on disk without re-indexing.
@@ -3224,15 +3190,7 @@ mod tests {
             ("Sub1::turn_two", "sub1"),
             ("Sub2::fresh_spawn", "sub2"),
         ] {
-            let expected = brute_force_oracle(
-                std::slice::from_ref(&parent),
-                true,
-                needle,
-                Scope::Exchange,
-                true,
-                None,
-                None,
-            );
+            let expected = brute_force_oracle(std::slice::from_ref(&parent), needle, Scope::Exchange, true, None, None);
             let got = search(
                 &index_dir,
                 needle,
@@ -3300,7 +3258,6 @@ mod tests {
         let live_res = search(&index_dir, "CwdDeferred::shared_needle", opts_cwd, &cwd_refs, None).unwrap();
         let oracle_ids = brute_force_oracle(
             &cwd_refs,
-            false,
             "CwdDeferred::shared_needle",
             Scope::Exchange,
             true,
@@ -3317,7 +3274,7 @@ mod tests {
 
         // 2) Synced into segment, then appended on disk while `r.cwd` remains `None`:
         let cwd_idx = tmp.path().join("trigram-cwd");
-        sync_sessions(&cwd_idx, &cwd_refs, true, false).unwrap();
+        sync_sessions(&cwd_idx, &cwd_refs, true).unwrap();
         let seg_res = search(&cwd_idx, "CwdDeferred::shared_needle", opts_cwd, &cwd_refs, None).unwrap();
         assert_eq!(seg_res.suffix.stale, 0);
         assert_eq!(seg_res.hits.len(), 1);
@@ -3398,8 +3355,8 @@ mod tests {
         std::thread::scope(|s| {
             let idx_a = &shared_idx;
             let refs_a = &all_refs;
-            let h1 = s.spawn(move || sync_sessions(idx_a, refs_a, false, false).unwrap());
-            let h2 = s.spawn(move || sync_sessions(idx_a, refs_a, false, false).unwrap());
+            let h1 = s.spawn(move || sync_sessions(idx_a, refs_a, false).unwrap());
+            let h2 = s.spawn(move || sync_sessions(idx_a, refs_a, false).unwrap());
             h1.join().unwrap();
             h2.join().unwrap();
         });
@@ -3444,7 +3401,6 @@ mod tests {
         let bad_manifest = serde_json::json!({
             "version": MANIFEST_VERSION,
             "interpretation_version": cv_core::source::VERSION,
-            "has_subagents": false,
             "segments": [{
                 "file": "seg-0.trg",
                 "num_sessions": u32::MAX,
@@ -3584,7 +3540,7 @@ mod tests {
             })],
         );
         let toctou_idx = tmp.path().join("toctou-trigram");
-        sync_sessions(&toctou_idx, std::slice::from_ref(&mut_ref), false, false).unwrap();
+        sync_sessions(&toctou_idx, std::slice::from_ref(&mut_ref), false).unwrap();
 
         // Append a new turn AFTER indexing, then search with `&[]` (`refs` empty, as when searching
         // without re-running full discovery) so step 3 itself observes `VerifyOutcome::Stale`.
@@ -3703,8 +3659,8 @@ mod tests {
             );
             c_refs.push(cv_core::SessionRef::new(format!("c-{n}"), cv_core::Harness::Claude, p));
         }
-        sync_sessions(&chunk_idx, &c_refs[..3], false, false).unwrap();
-        sync_sessions(&chunk_idx, &c_refs, false, false).unwrap();
+        sync_sessions(&chunk_idx, &c_refs[..3], false).unwrap();
+        sync_sessions(&chunk_idx, &c_refs, false).unwrap();
         let mut man = Manifest::load(&chunk_idx).unwrap().unwrap();
         assert_eq!(man.segments.len(), 2);
         man.segments[0].deleted_ords = vec![2];
@@ -3751,7 +3707,7 @@ mod tests {
         );
         std::fs::write(&zst_path, zstd::encode_all(zst_line.as_bytes(), 1).unwrap()).unwrap();
         let zst_ref = cv_core::SessionRef::new("zst-err-1", cv_core::Harness::Codex, &zst_path);
-        sync_sessions(&zst_idx, &[zst_ref], false, false).unwrap();
+        sync_sessions(&zst_idx, &[zst_ref], false).unwrap();
         let orig_len = std::fs::metadata(&zst_path).unwrap().len() as usize;
         let orig_mtime = std::fs::metadata(&zst_path).unwrap().modified().unwrap();
         std::fs::write(&zst_path, vec![b'X'; orig_len]).unwrap();

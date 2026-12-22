@@ -195,11 +195,9 @@ impl Coverage {
 
 /// `cv index --background`: bring the default index up to date, unless another refresh is at it.
 /// Two threads: enough that one giant session does not hold up the rest.
-pub fn run(subagents: bool) -> Result<()> {
+pub fn run() -> Result<()> {
     let Some(_turn) = Turn::take() else { return Ok(()) };
-    cv_core::with_worker_threads(2, || {
-        crate::fts::refresh(&crate::default_tantivy_dir(), subagents).map(|_| ())
-    })
+    cv_core::with_worker_threads(2, || crate::fts::refresh(&crate::default_tantivy_dir()).map(|_| ()))
 }
 
 /// Refuse to fill a disk that has no room for what is left to read: a refresh nobody asked for must

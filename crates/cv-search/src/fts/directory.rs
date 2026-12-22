@@ -124,7 +124,7 @@ mod tests {
         // Include both sides of the upstream 4..7-byte panic window.
         for len in [0, 3, 4, 5, 6, 7, 8] {
             let dir = world.base.join(format!("index-{len}"));
-            index_sessions(&dir, std::slice::from_ref(&reference), false, false).unwrap();
+            index_sessions(&dir, std::slice::from_ref(&reference), false).unwrap();
             let store = std::fs::read_dir(&dir)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -148,7 +148,7 @@ mod tests {
             if len < 8 {
                 assert!(format!("{error:#}").contains("truncated Tantivy segment"), "{error:#}");
             }
-            assert!(index_sessions(&dir, std::slice::from_ref(&reference), false, false).is_err());
+            assert!(index_sessions(&dir, std::slice::from_ref(&reference), false).is_err());
             assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), metadata);
             assert_eq!(
                 std::fs::read(&store).unwrap(),
@@ -157,10 +157,7 @@ mod tests {
             );
             // The migration's corruption check uses this same directory boundary. It must
             // be able to build and publish a healthy replacement instead of panicking.
-            assert_eq!(
-                index_sessions(&dir, std::slice::from_ref(&reference), true, false).unwrap(),
-                1
-            );
+            assert_eq!(index_sessions(&dir, std::slice::from_ref(&reference), true).unwrap(), 1);
             assert_eq!(text_search_indexed(&dir, "zqfooter", 10).unwrap().len(), 1);
         }
     }

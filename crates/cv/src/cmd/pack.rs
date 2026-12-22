@@ -573,7 +573,7 @@ fn recall_allowed(
                     }
                     cv_search::Note::Live(s) => eprintln!("(live: {s})"),
                     cv_search::Note::Stale(s) | cv_search::Note::Unscanned(s) => eprintln!("(note: {s})"),
-                    cv_search::Note::SnippetsUnavailable(_) | cv_search::Note::NoSubagents => {}
+                    cv_search::Note::SnippetsUnavailable(_) => {}
                 }
             }
             if !found.hits.is_empty() {

@@ -416,7 +416,7 @@ pub(crate) fn cmd_touched(path: &str, edits_only: bool, json: bool, authority: c
             counts,
             t.title.as_deref().map(|s| truncate(s, 56)).unwrap_or_default(),
         );
-        // Folded-in sub-agent rows (`cv index --subagents`) carry attribution: surface which agent
+        // Folded-in sub-agent rows carry attribution: surface which agent
         // of which workflow of which parent the touch came from.
         if t.parent_id.is_some() || t.agent_id.is_some() || t.workflow.is_some() {
             let wf = t.workflow.as_deref().map(|w| format!(" ⟐{w}")).unwrap_or_default();

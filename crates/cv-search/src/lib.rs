@@ -44,8 +44,7 @@ pub struct Hit {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub updated_at: Option<i64>,
-    /// Sub-agent provenance: when this hit is a folded-in sub-agent transcript (indexed with
-    /// `cv index --subagents`), the top-level session that spawned it, the agent's own id, and the
+    /// Sub-agent provenance: when this hit is a folded-in sub-agent transcript, the top-level session that spawned it, the agent's own id, and the
     /// workflow run it belonged to (if any). All `None` for an ordinary top-level session, and for
     /// any hit from an index built before subagent folding (the fields default-absent on the
     /// stored doc and on deserialization of older serialized hits).
@@ -139,8 +138,6 @@ pub enum Note {
     /// What the search read live beside the index ([`fts::Suffix`]): the sessions, their bytes,
     /// and the `--live-bytes` budget when one was set.
     Live(String),
-    /// Nothing matched, and the index holds no sub-agent transcripts (`cv index --subagents`).
-    NoSubagents,
     /// Live snippets could not be generated for the shown hits; the indexed previews stand in.
     SnippetsUnavailable(String),
     /// A live scan could not read some sources or sessions; they were not searched.
@@ -391,9 +388,6 @@ impl Searcher {
                 found.notes.extend(suffix.read_line().map(Note::Live));
                 // Named on hits and misses: a hit list can be missing rows, not only an empty one.
                 found.notes.extend(suffix.unread_line().map(Note::Stale));
-                if found.hits.is_empty() && !suffix.no_index && !fts::has_subagent_docs(dir) {
-                    found.notes.push(Note::NoSubagents);
-                }
             }
         }
         Ok((found, work))
@@ -520,11 +514,10 @@ pub fn default_trigram_dir() -> PathBuf {
 pub fn index_all(
     dir: impl Into<Option<PathBuf>>,
     rebuild: bool,
-    subagents: bool,
     strict: bool,
 ) -> Result<(fts::Indexed, Vec<cv_core::SessionRef>)> {
     let dir = dir.into().unwrap_or_else(default_tantivy_dir);
-    fts::index_all(&dir, rebuild, subagents, strict)
+    fts::index_all(&dir, rebuild, strict)
 }
 
 /// Update the index using an already discovered session inventory.
@@ -532,14 +525,8 @@ pub fn index_sessions(
     dir: impl Into<Option<PathBuf>>,
     refs: impl AsRef<[cv_core::SessionRef]>,
     rebuild: bool,
-    subagents: bool,
 ) -> Result<usize> {
-    fts::index_sessions(
-        &dir.into().unwrap_or_else(default_tantivy_dir),
-        refs,
-        rebuild,
-        subagents,
-    )
+    fts::index_sessions(&dir.into().unwrap_or_else(default_tantivy_dir), refs, rebuild)
 }
 
 /// Distinguish an invalid full-text expression from an unavailable index. Callers may

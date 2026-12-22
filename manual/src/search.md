@@ -36,8 +36,8 @@ history available for retry. Incomplete discovery never prunes unseen history. W
 covers is recorded inside it, so losing the catalog costs no reread. A cv that lays the index out
 differently builds its own directory and leaves the other; delete the one you no longer use.
 `--if-changed` skips the pass when a stat-only probe shows no session drift.
-`--subagents` also indexes the sub-agent and workflow forest (off by default; it can add
-hundreds of MB).
+Every session's sub-agents and workflow agents are indexed with it; a hit in one is marked with
+the session that started it.
 
 A session that cannot be read (changed twice during the pass, or a failed read) keeps its last
 committed searchable revision, if any; `cv index` warns with the count and exits 0. `--json` lists each with its reason;
@@ -48,7 +48,8 @@ still indexed.
 
 All of a session's text: title, message text and thinking, tool names and JSON inputs, tool
 results and file paths, ranked as one session; plus `id`, `harness`, `cwd` (tokenized, so path
-fragments match), `title` and timestamps.
+fragments match), `title` and timestamps. A word of up to 128 characters is kept whole, so a commit id or a digest is found;
+the short form of a commit id (7 to 12 digits) finds the whole one and the other way round.
 
 The text has two parts. The **exchange** is what the person asked, what the model replied and
 ran, what came back, and what sub-agents were handed and returned. The **context** is the

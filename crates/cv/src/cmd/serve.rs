@@ -1454,9 +1454,6 @@ fn search(params: &Query, searcher: &cv_search::Searcher, prepared_index: &Resid
             Note::Live(s) => s.clone(),
             Note::SnippetsUnavailable(e) => format!("live snippets unavailable ({e}); showing indexed previews"),
             Note::Unscanned(s) => s.clone(),
-            Note::NoSubagents => "sub-agent transcripts aren't searched yet — rebuild with `cv index --subagents` to \
-                                  include the Agent/Workflow lanes"
-                .to_string(),
         };
         note = Some(match note {
             Some(n) => format!("{n}; {s}"),
@@ -2992,7 +2989,7 @@ mod search_service_tests {
     fn resident_search_reader_observes_metadata_contents() {
         let w = crate::test_world("resident-reader");
         let dir = w.base.join("index");
-        cv_search::index_sessions(Some(dir.clone()), [], false, false).unwrap();
+        cv_search::index_sessions(Some(dir.clone()), [], false).unwrap();
         let meta = dir.join("meta.json");
         let mut bytes = std::fs::read(&meta).unwrap();
         bytes.push(b' ');
@@ -3064,7 +3061,7 @@ mod search_service_tests {
             )],
         );
         let sessions = cv_core::sessions();
-        cv_search::index_sessions(None, sessions, false, false).unwrap();
+        cv_search::index_sessions(None, sessions, false).unwrap();
 
         let prepared = std::sync::RwLock::new(None);
         let (st, collapsed_body, headers) =

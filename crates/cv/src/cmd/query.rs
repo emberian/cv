@@ -118,7 +118,7 @@ mod tests {
                 cv_core::SessionRef::new(id, cv_core::Harness::Claude, path)
             })
             .collect();
-        cv_search::index_sessions(None, refs, true, false).unwrap();
+        cv_search::index_sessions(None, refs, true).unwrap();
         let query = SessionQuery::parse("text:alpha OR text:beta OR text:alpha").unwrap();
         let sets = text_sets(&query).unwrap();
         assert!(sets.contains("alpha", "first"));

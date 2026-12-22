@@ -102,7 +102,7 @@ struct Fields {
     /// The meta doc's [`cv_core::source::Record`] of what its docs were read from. It commits with
     /// them, so an index is as fresh as it says whatever becomes of the catalog beside it.
     record: Field,
-    /// Sub-agent provenance, written only on folded-in sub-agent docs (`cv index --subagents`):
+    /// Sub-agent provenance, written only on folded-in sub-agent docs :
     /// `parent_id` is fielded (`parent_id:<top-level id>` filters to one parent's whole forest),
     /// `agent_id`/`workflow` are stored-only attribution carried onto the hit. NULL/absent on
     /// top-level docs, which keeps those docs byte-for-byte as before.
@@ -407,37 +407,28 @@ const CHUNK_BYTES: usize = if cfg!(all(test, not(feature = "probe-heap"))) {
 /// Failed parses or event publications keep successful independent work, clear unsafe resume
 /// marks, and report an incomplete index after the sweep finishes.
 ///
-/// **Sub-agent forest (`subagents`):** after each top-level claude session, also walk its
-/// sub-agent forest (`subagent_tree_filtered_of`, `Sessions` demand: stat-keyed, no re-parse) and
-/// index/ingest every Task/Workflow agent transcript, tagged
-/// with provenance (parent id / agent id / workflow run). Off by default — the forest can be
-/// hundreds of transcripts (~900 MB) — and folded-in sub-agent docs carry the provenance fields so
-/// a hit knows which agent of which workflow of which parent it came from.
+/// **Sub-agents:** every session's sub-agent forest ([`forest`]) is indexed with it, each agent a
+/// session of its own tagged with its parent, agent id and workflow run, so that a hit says which
+/// agent of which workflow of which parent it came from.
 ///
 /// **Decode once:** discovery runs beside the sweep and hands over each rollout it decodes in
 /// full; [`sweep_decoded`] reads it at once from those bytes, so a cold index decodes every
 /// compressed rollout once. Returns the discovered refs too.
-pub fn index_all(
-    dir: &Path,
-    rebuild: bool,
-    subagents: bool,
-    strict: bool,
-) -> Result<(Indexed, Vec<cv_core::SessionRef>)> {
-    index_pass(dir, rebuild, subagents, strict, false)
+pub fn index_all(dir: &Path, rebuild: bool, strict: bool) -> Result<(Indexed, Vec<cv_core::SessionRef>)> {
+    index_pass(dir, rebuild, strict, false)
 }
 
 /// [`index_all`] as a refresh nobody asked for ([`crate::refresh`]): it stops rather than fill the
 /// disk, and removes only what is gone from disk. It inherits the environment of whatever search
 /// or hook started it, which may name other harness homes than the index was built from; a session
 /// that is only outside this environment's roots is not a removed one.
-pub(crate) fn refresh(dir: &Path, subagents: bool) -> Result<Indexed> {
-    index_pass(dir, false, subagents, false, true).map(|(indexed, _)| indexed)
+pub(crate) fn refresh(dir: &Path) -> Result<Indexed> {
+    index_pass(dir, false, false, true).map(|(indexed, _)| indexed)
 }
 
 fn index_pass(
     dir: &Path,
     rebuild: bool,
-    subagents: bool,
     strict: bool,
     background: bool,
 ) -> Result<(Indexed, Vec<cv_core::SessionRef>)> {
@@ -452,7 +443,7 @@ fn index_pass(
             clear_unusable(dir)?;
         }
         Coverage::begin(dir);
-        let swept = sweep_all(dir, rebuild, subagents, background);
+        let swept = sweep_all(dir, rebuild, background);
         Coverage::end(dir, &swept);
         let (swept, refs) = swept?;
         let indexed = report(swept, rebuild, strict)?;
@@ -559,12 +550,7 @@ fn index_changed_heads_locked(hub: &cv_core::state::hub::HubStore, dir: &Path) -
 }
 
 /// Discovery beside [`sweep_decoded`], then the full sweep over what discovery found.
-fn sweep_all(
-    dir: &Path,
-    rebuild: bool,
-    subagents: bool,
-    background: bool,
-) -> Result<(Swept, Vec<cv_core::SessionRef>)> {
+fn sweep_all(dir: &Path, rebuild: bool, background: bool) -> Result<(Swept, Vec<cv_core::SessionRef>)> {
     if background {
         crate::refresh::check_room(dir, 0)?;
     }
@@ -587,7 +573,7 @@ fn sweep_all(
     // Already completed early copies still undergo the full freshness/authority check.
     let empty = HashSet::new();
     let rebuilt = early.as_ref().map_or(&empty, |ran| &ran.completed);
-    let mut swept = sweep_refs_after(dir, &refs, rebuild, subagents, rebuilt, errors == 0, background)?;
+    let mut swept = sweep_refs_after(dir, &refs, rebuild, rebuilt, errors == 0, background)?;
     if errors != 0 {
         swept.errors += errors;
         swept.first_error.get_or_insert_with(|| {
@@ -658,17 +644,12 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     Ok(Some(ran))
 }
 
-pub fn index_sessions(
-    dir: &Path,
-    refs: impl AsRef<[cv_core::SessionRef]>,
-    rebuild: bool,
-    subagents: bool,
-) -> Result<usize> {
+pub fn index_sessions(dir: &Path, refs: impl AsRef<[cv_core::SessionRef]>, rebuild: bool) -> Result<usize> {
     let _sources = cv_core::source::read_scope();
     if rebuild {
         clear_unusable(dir)?;
     }
-    Ok(report(sweep_refs(dir, refs.as_ref(), rebuild, subagents)?, rebuild, false)?.total)
+    Ok(report(sweep_refs(dir, refs.as_ref(), rebuild)?, rebuild, false)?.total)
 }
 
 /// A session a sweep could not read, and why.
@@ -989,19 +970,18 @@ fn preferred_index_copies(refs: Vec<cv_core::SessionRef>) -> Vec<cv_core::Sessio
 /// whole prefix's contents. Otherwise the session is read whole. New marks are stored only after the commit that
 /// holds their docs, so a crash between the two can never leave a mark ahead of the index.
 #[cfg(test)]
-pub(crate) fn sweep(dir: &Path, refs: Vec<cv_core::SessionRef>, rebuild: bool, subagents: bool) -> Result<Swept> {
-    sweep_refs(dir, &refs, rebuild, subagents)
+pub(crate) fn sweep(dir: &Path, refs: Vec<cv_core::SessionRef>, rebuild: bool) -> Result<Swept> {
+    sweep_refs(dir, &refs, rebuild)
 }
 
-fn sweep_refs(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool, subagents: bool) -> Result<Swept> {
-    sweep_refs_after(dir, refs, rebuild, subagents, &HashSet::new(), true, false)
+fn sweep_refs(dir: &Path, refs: &[cv_core::SessionRef], rebuild: bool) -> Result<Swept> {
+    sweep_refs_after(dir, refs, rebuild, &HashSet::new(), true, false)
 }
 
 fn sweep_refs_after(
     dir: &Path,
     refs: &[cv_core::SessionRef],
     rebuild: bool,
-    subagents: bool,
     rebuilt: &HashSet<String>,
     prune_missing: bool,
     background: bool,
@@ -1015,7 +995,6 @@ fn sweep_refs_after(
         dir,
         refs,
         rebuild,
-        subagents,
         rebuilt,
         prune_missing,
         background,
@@ -1079,7 +1058,7 @@ fn sweep_refs_after(
     Coverage::progress(dir, total, 0);
 
     // Reap only identities absent from completed discovery. A failed read is still present,
-    // so rebuilding retains its last good body too. Plain refresh preserves folded agents.
+    // so rebuilding retains its last good body too.
     for id in &missing {
         writer.delete_term(Term::from_field_text(f.id, id));
     }
@@ -1128,7 +1107,6 @@ struct SweepPlanner<'a> {
     dir: &'a Path,
     refs: &'a [cv_core::SessionRef],
     rebuild: bool,
-    subagents: bool,
     rebuilt: &'a HashSet<String>,
     prune_missing: bool,
     /// [`refresh`]: a session whose source is there is not missing.
@@ -1151,7 +1129,6 @@ impl SweepPlanner<'_> {
             f,
             refs,
             rebuild,
-            subagents,
             rebuilt,
             prune_missing,
             background,
@@ -1163,35 +1140,19 @@ impl SweepPlanner<'_> {
         let mut unchanged = 0;
         // Seal owned folded entries before taking pointers into them. Top-level metadata
         // and provenance stay borrowed until a real Job needs ownership.
-        let mut folded_candidates = Vec::new();
+        let (folded_candidates, unlisted) = forest(refs);
         let mut unreadable: Vec<Unreadable> = Vec::new();
         let mut unreadable_seen: HashSet<(cv_core::Harness, PathBuf)> = HashSet::new();
-        if subagents {
-            for r in refs {
-                // The fold needs each agent's identity and workflow only; the `Sessions` demand
-                // answers from the stat-keyed scan cache instead of re-parsing every transcript.
-                let (subs, errs) = cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions);
-                for sub in subs {
-                    let prov = cv_core::events::Provenance {
-                        parent_id: Some(r.id.clone()),
-                        agent_id: Some(sub.agent_id().to_string()),
-                        workflow: sub.workflow.clone(),
-                    };
-                    folded_candidates.push((sub.session, prov));
-                }
-                for err in errs {
-                    // Retain any last-good indexed revision of an unreadable sub-agent rather
-                    // than mistaking it for a vanished file.
-                    let sel = cv_core::SessionRef::new(&err.id, err.harness, &err.path).session_selector();
-                    seen.insert(sel);
-                    if unreadable_seen.insert((err.harness, err.path)) {
-                        unreadable.push(Unreadable {
-                            id: err.id,
-                            harness: err.harness.to_string(),
-                            reason: cv_core::ir::truncate(&err.reason, 512),
-                        });
-                    }
-                }
+        for err in unlisted {
+            // Retain any last-good indexed revision of an unreadable sub-agent rather
+            // than mistaking it for a vanished file.
+            seen.insert(cv_core::SessionRef::new(&err.id, err.harness, &err.path).session_selector());
+            if unreadable_seen.insert((err.harness, err.path)) {
+                unreadable.push(Unreadable {
+                    id: err.id,
+                    harness: err.harness.to_string(),
+                    reason: cv_core::ir::truncate(&err.reason, 512),
+                });
             }
         }
         let top_prov = cv_core::events::Provenance::default();
@@ -1213,7 +1174,12 @@ impl SweepPlanner<'_> {
             jobs.extend(job);
         }
         let mut missing = if prune_missing {
-            missing_ids(&state.existing, &seen, &state.folded, subagents)
+            state
+                .existing
+                .keys()
+                .filter(|id| !seen.contains(*id))
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
@@ -1280,9 +1246,6 @@ impl cv_core::source::Payload for InIndex {
 struct PlanState {
     /// id → (mtime, size) for every live doc — the incremental skip-set.
     existing: HashMap<String, (i64, i64)>,
-    /// Ids of folded-in sub-agent docs (they carry `parent_id`), which a plain (no --subagents)
-    /// refresh must not reap.
-    folded: HashSet<String>,
     metadata: HashMap<String, DiscoveryMetadata>,
     event_sync: cv_core::events::SyncTable,
     affordances: cv_core::catalog::AffordanceTable,
@@ -1294,14 +1257,13 @@ impl PlanState {
     fn load(index: &Index, f: &Fields) -> Result<Self> {
         let IndexedMetadata {
             sigs: existing,
-            folded,
             metadata,
             records: dependencies,
+            ..
         } = read_indexed_metadata(index, f, true)
             .context("reading prior index metadata (use cv index --rebuild to replace corrupt metadata)")?;
         Ok(Self {
             existing,
-            folded,
             metadata,
             // One query each for the event skip-table and the affordance counts `has:<kind>` reads.
             event_sync: cv_core::events::SyncTable::load(),
@@ -1883,18 +1845,29 @@ fn index_session_clean(
     }
 }
 
-/// Select vanished sessions, preserving unvisited folded subagents on a plain refresh.
-fn missing_ids(
-    existing: &HashMap<String, (i64, i64)>,
-    seen: &HashSet<String>,
-    folded: &HashSet<String>,
-    subagents: bool,
-) -> Vec<String> {
-    existing
-        .keys()
-        .filter(|id| !seen.contains(*id) && (subagents || !folded.contains(*id)))
-        .cloned()
-        .collect()
+/// The sub-agents of `refs`, each with what made it, and those whose place is known but not their
+/// content. An agent's identity and workflow are all this asks: the `Sessions` demand answers from
+/// the stat-keyed scan cache instead of parsing every transcript.
+pub(crate) fn forest(
+    refs: &[cv_core::SessionRef],
+) -> (
+    Vec<(cv_core::SessionRef, cv_core::events::Provenance)>,
+    Vec<cv_core::UnreadableAgent>,
+) {
+    let (mut agents, mut unreadable) = (Vec::new(), Vec::new());
+    for r in refs {
+        let (found, errors) = cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions);
+        agents.extend(found.into_iter().map(|agent| {
+            let prov = cv_core::events::Provenance {
+                parent_id: Some(r.id.clone()),
+                agent_id: Some(agent.agent_id().to_string()),
+                workflow: agent.workflow.clone(),
+            };
+            (agent.session, prov)
+        }));
+        unreadable.extend(errors);
+    }
+    (agents, unreadable)
 }
 
 /// The two kinds of doc a session is indexed as (the `kind` field).
@@ -3121,16 +3094,6 @@ pub(crate) fn fmt_age_ns(ns: i64) -> String {
     }
 }
 
-/// Whether the index holds any folded-in sub-agent transcripts (the `cv index --subagents` forest,
-/// detected by a stored `parent_id` on a doc). The empty-result path uses this to nudge toward
-/// `--subagents` **only** when the forest is genuinely absent — not when a query simply didn't
-/// match a corpus that already includes it. An open/read error reads as `true` (assume present) so
-/// a transient failure never spams the hint. One stored-field scan — the same cheap pass
-/// [`newest_indexed_mtime`] makes (no body is stored).
-pub fn has_subagent_docs(dir: &Path) -> bool {
-    probe_indexed_sigs(dir).is_none_or(|(_, folded)| !folded.is_empty())
-}
-
 /// Top-level session count recorded in `dir`'s metadata docs (excluding folded sub-agent docs).
 pub fn indexed_top_level_count(dir: &Path) -> Option<usize> {
     probe_indexed_sigs(dir).map(|(sigs, folded)| sigs.len().saturating_sub(folded.len()))
@@ -3138,22 +3101,19 @@ pub fn indexed_top_level_count(dir: &Path) -> Option<usize> {
 
 /// Whether an incremental [`index_sessions`] pass at `dir` would find any work — the gate behind
 /// `cv index --if-changed`, meant for timers that fire whether or not the corpus moved.
-/// `Some(false)` only on a measured quiet window: every preferred candidate's source authority
-/// still holds against its indexed metadata AND every top-level indexed id still names a live
-/// session (a removal is reap work). With `subagents`, folded sub-agent docs are also checked
-/// against their stored source metadata — a forest pass owns them; a plain pass leaves them alone,
-/// so their drift is not its work. `None` when the index can't be opened or read: callers should
-/// run the pass.
+/// `Some(false)` only on a measured quiet window: every session's and sub-agent's source authority
+/// still holds against its indexed metadata AND every indexed id still names a live one (a removal
+/// is reap work). `None` when the index can't be opened or read: callers should run the pass.
 ///
 /// A session counts as drift only when its primary source is **landable** — readable and nonempty
 /// — because a pass can only stamp what it can read. A permanently unreadable file or an empty
 /// transcript would fail the same way every pass, so counting it would pin the gate open forever.
-pub fn pass_needed(dir: &Path, subagents: bool) -> Option<bool> {
+pub fn pass_needed(dir: &Path) -> Option<bool> {
     let check_catalog = dir == crate::default_tantivy_dir();
     if check_catalog {
         cv_core::catalog::record_index_pass();
     }
-    pass_needed_with_catalog(dir, &cv_core::sessions(), subagents, check_catalog)
+    pass_needed_with_catalog(dir, &cv_core::sessions(), check_catalog)
 }
 
 fn landable(sig: (i64, i64)) -> bool {
@@ -3161,16 +3121,11 @@ fn landable(sig: (i64, i64)) -> bool {
 }
 
 #[cfg(test)]
-fn pass_needed_over(dir: &Path, refs: &[cv_core::SessionRef], subagents: bool) -> Option<bool> {
-    pass_needed_with_catalog(dir, refs, subagents, false)
+fn pass_needed_over(dir: &Path, refs: &[cv_core::SessionRef]) -> Option<bool> {
+    pass_needed_with_catalog(dir, refs, false)
 }
 
-fn pass_needed_with_catalog(
-    dir: &Path,
-    refs: &[cv_core::SessionRef],
-    subagents: bool,
-    check_catalog: bool,
-) -> Option<bool> {
+fn pass_needed_with_catalog(dir: &Path, refs: &[cv_core::SessionRef], check_catalog: bool) -> Option<bool> {
     let _sources = cv_core::source::read_scope();
     if !dir.join("meta.json").try_exists().ok()? {
         return None;
@@ -3181,22 +3136,27 @@ fn pass_needed_with_catalog(
     }
     let IndexedMetadata {
         sigs: existing,
-        folded,
         metadata,
         records: dependencies,
+        ..
     } = read_indexed_metadata(&index, &f, true).ok()?;
     let check_derived = check_catalog && !cv_core::env::frozen();
     let event_sync = check_derived.then(cv_core::events::SyncTable::load);
     let affordances = check_derived.then(cv_core::catalog::AffordanceTable::load);
     let mut probe = cv_core::source::Probe::default();
-    let prov = cv_core::events::Provenance::default();
-    let candidates: Vec<&cv_core::SessionRef> = preferred_index_candidates(refs.iter().map(|r| (r, &prov)).collect())
-        .into_iter()
-        .map(|(r, _)| r)
+    let top = cv_core::events::Provenance::default();
+    let (agents, unlisted) = forest(refs);
+    let candidates = refs
+        .iter()
+        .map(|r| (r, &top))
+        .chain(agents.iter().map(|(r, prov)| (r, prov)))
         .collect();
-    let mut live_ids = HashSet::new();
+    let mut live_ids: HashSet<String> = unlisted
+        .iter()
+        .map(|err| cv_core::SessionRef::new(&err.id, err.harness, &err.path).session_selector())
+        .collect();
     let aliases = Default::default();
-    for r in &candidates {
+    for (r, prov) in preferred_index_candidates(candidates) {
         let is_pack = cv_core::custody::is_pack_ref(r);
         if !is_pack && cv_core::harness::for_harness(r.harness).is_none() {
             continue;
@@ -3207,74 +3167,20 @@ fn pass_needed_with_catalog(
         if !landable(sig(source.primary)) {
             continue;
         }
-        let fresh = Freshness::of(&existing, &metadata, &dependencies, &mut probe, r, &prov, &source);
-        if !fresh.fresh {
-            return Some(true);
-        }
-        if check_derived {
-            if event_sync
+        let stale = !Freshness::of(&existing, &metadata, &dependencies, &mut probe, r, prov, &source).fresh
+            || event_sync
                 .as_ref()
-                .is_some_and(|es| es.needs_ingest(r, &source, &prov, &mut probe))
-            {
-                return Some(true);
-            }
-            if !is_pack
+                .is_some_and(|es| es.needs_ingest(r, &source, prov, &mut probe))
+            || !is_pack
+                && prov.parent_id.is_none()
                 && affordances
                     .as_ref()
-                    .is_some_and(|af| af.counts_with_probe(r, &source, &mut probe).is_none())
-            {
-                return Some(true);
-            }
-        }
-    }
-    for id in existing.keys() {
-        if live_ids.contains(id.as_str()) {
-            continue;
-        }
-        if !folded.contains(id) {
+                    .is_some_and(|af| af.counts_with_probe(r, &source, &mut probe).is_none());
+        if stale {
             return Some(true);
         }
-        if subagents {
-            let Some(m) = metadata.get(id) else {
-                return Some(true);
-            };
-            if std::fs::metadata(&m.session.path)
-                .err()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Some(true);
-            }
-            let source = probe.snapshot(&m.session);
-            let m_prov = cv_core::events::Provenance {
-                parent_id: m.parent_id.clone(),
-                agent_id: m.agent_id.clone(),
-                workflow: m.workflow.clone(),
-            };
-            if landable(sig(source.primary)) {
-                if !Freshness::of(
-                    &existing,
-                    &metadata,
-                    &dependencies,
-                    &mut probe,
-                    &m.session,
-                    &m_prov,
-                    &source,
-                )
-                .fresh
-                {
-                    return Some(true);
-                }
-                if check_derived
-                    && event_sync
-                        .as_ref()
-                        .is_some_and(|es| es.needs_ingest(&m.session, &source, &m_prov, &mut probe))
-                {
-                    return Some(true);
-                }
-            }
-        }
     }
-    Some(false)
+    Some(existing.keys().any(|id| !live_ids.contains(id)))
 }
 
 /// Index an explicit set of sessions through the real production [`index_session`] path — the same
@@ -3315,24 +3221,23 @@ pub(crate) fn index_refs(dir: &Path, refs: &[cv_core::SessionRef], catalog: bool
     Ok(refs.len())
 }
 
-/// The production incremental [`sweep`] over an explicit set of sessions (as a plain, no
-/// `--subagents` refresh), minus only the global `discover_all()` scan (which can't be pointed at
+/// The production incremental [`sweep`] over an explicit set of sessions, minus only the global `discover_all()` scan (which can't be pointed at
 /// a temp dir). Unlike [`index_refs`] it does **not** clear first, so a second call with unchanged
 /// files exercises the skip. Returns the number of sessions actually (re)indexed — the count the
 /// regression test asserts goes to 0 on a pure mtime bump and to 1 on a real append.
 #[cfg(test)]
 pub(crate) fn index_refs_incremental(dir: &Path, refs: &[cv_core::SessionRef]) -> Result<usize> {
-    Ok(sweep(dir, refs.to_vec(), false, false)?.changed)
+    Ok(sweep(dir, refs.to_vec(), false)?.changed)
 }
 
 /// Index `refs` (top-level, cleared first through [`index_refs`]) **and** their sub-agent forests
-/// through the production `--subagents` [`sweep`] — minus only the global `discover_all()` scan.
+/// through the production [`sweep`] — minus only the global `discover_all()` scan.
 /// `catalog = true` tees the top-level pass into the event catalog (set it only under an isolated
 /// `CLUSTERVISION_HOME`). Returns the number of sub-agent transcripts folded in.
 #[cfg(test)]
 pub(crate) fn index_refs_with_subagents(dir: &Path, refs: &[cv_core::SessionRef], catalog: bool) -> Result<usize> {
     index_refs(dir, refs, catalog)?;
-    Ok(sweep(dir, refs.to_vec(), false, true)?.changed)
+    Ok(sweep(dir, refs.to_vec(), false)?.changed)
 }
 
 const QUERYABLE_TEXT_FIELDS: &[&str] = &[
@@ -3481,6 +3386,55 @@ fn sanitize_natural_query(query: &str) -> Option<String> {
     Some(out)
 }
 
+/// The lengths git shortens a commit id to.
+const SHORT_SHA: std::ops::RangeInclusive<usize> = 7..=12;
+
+/// A commit id is written whole in one place and short in another. In `query`, a word that can only
+/// be one also matches the longer ids it begins and, given whole, the short forms of itself.
+/// Phrases are left as they are.
+fn widen_hashes(query: Box<dyn tantivy::query::Query>) -> Box<dyn tantivy::query::Query> {
+    use tantivy::query::{BooleanQuery, Occur, Query, RegexQuery, TermQuery};
+    if let Some(all) = query.downcast_ref::<BooleanQuery>() {
+        let clauses = all
+            .clauses()
+            .iter()
+            .map(|(occur, clause)| (*occur, widen_hashes(clause.box_clone())))
+            .collect();
+        return Box::new(BooleanQuery::new(clauses));
+    }
+    let Some(term) = query.downcast_ref::<TermQuery>().map(TermQuery::term) else {
+        return query;
+    };
+    let value = term.value();
+    let Some(id) = value.as_str().filter(|id| {
+        id.len() >= *SHORT_SHA.start()
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && id.bytes().any(|b| b.is_ascii_digit())
+            && id.bytes().any(|b| b.is_ascii_alphabetic())
+    }) else {
+        return query;
+    };
+    let mut forms: Vec<Box<dyn Query>> = Vec::new();
+    if id.len() < 40 {
+        forms.extend(
+            RegexQuery::from_pattern(&format!("{id}[0-9a-f]+"), term.field()).map(|q| Box::new(q) as Box<dyn Query>),
+        );
+    } else {
+        forms.extend(SHORT_SHA.map(|len| {
+            Box::new(TermQuery::new(
+                Term::from_field_text(term.field(), &id[..len]),
+                IndexRecordOption::WithFreqs,
+            )) as Box<dyn Query>
+        }));
+    }
+    let own = (Occur::Should, query.box_clone());
+    Box::new(BooleanQuery::new(
+        std::iter::once(own)
+            .chain(forms.into_iter().map(|form| (Occur::Should, form)))
+            .collect(),
+    ))
+}
+
 fn parse_text_query(
     index: &Index,
     f: &Fields,
@@ -3496,11 +3450,11 @@ fn parse_text_query(
     parser.set_conjunction_by_default();
     parser.set_field_boost(f.facets, FACET_BOOST);
     match parser.parse_query(query) {
-        Ok(parsed) => Ok(parsed),
+        Ok(parsed) => Ok(widen_hashes(parsed)),
         Err(first_err) => {
             if let Some(sanitized) = sanitize_natural_query(query) {
                 if let Ok(parsed) = parser.parse_query(&sanitized) {
-                    return Ok(parsed);
+                    return Ok(widen_hashes(parsed));
                 }
             }
             Err(first_err).with_context(|| format!("parsing query {query:?}"))
@@ -5101,7 +5055,7 @@ mod tests {
         let dir = tmpdir();
         let baseline = cv_testkit::heap::begin();
         let started = std::time::Instant::now();
-        let result = sweep(&dir, refs.clone(), false, false).unwrap();
+        let result = sweep(&dir, refs.clone(), false).unwrap();
         let wall = started.elapsed().as_secs_f64();
         let heap = cv_testkit::heap::end(baseline);
         assert_eq!((result.changed, result.errors), (refs.len(), 0));
@@ -5151,7 +5105,7 @@ mod tests {
             }
         }
         let repeat_started = std::time::Instant::now();
-        let unchanged = sweep(&dir, refs, false, false).unwrap();
+        let unchanged = sweep(&dir, refs, false).unwrap();
         assert_eq!(
             (
                 unchanged.changed,
@@ -5250,7 +5204,7 @@ mod tests {
             refs.push(cv_core::SessionRef::new(&id, cv_core::Harness::Claude, &path));
         }
         let dir = tmpdir();
-        let result = sweep(&dir, refs.clone(), false, false).unwrap();
+        let result = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((result.changed, result.errors), (refs.len(), 0));
         let admission = result.observed.admission;
         let (live, peak, largest) = (
@@ -5268,7 +5222,7 @@ mod tests {
             assert!(!cv_core::events::needs_ingest(r));
             assert!(cv_core::catalog::AffordanceTable::load().counts(r).is_some());
         }
-        assert_eq!(sweep(&dir, refs, false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, refs, false).unwrap().changed, 0);
     }
 
     /// Every stored document of the index at `dir`, canonically ordered, without its record: that
@@ -5333,10 +5287,10 @@ mod tests {
         write_claude(&w.proj, "zqclaude", "zqclaude body");
 
         let check = |dir: &Path, rebuild: bool, early: usize| {
-            let (swept, refs) = sweep_all(dir, rebuild, false, false).unwrap();
+            let (swept, refs) = sweep_all(dir, rebuild, false).unwrap();
             assert_eq!((swept.errors, swept.observed.early, swept.copies), (0, early, 1));
             let reference = tmpdir();
-            sweep(&reference, refs, false, false).unwrap();
+            sweep(&reference, refs, false).unwrap();
             assert_eq!(all_docs(dir), all_docs(&reference));
             assert_eq!(text_search(dir, "zqcopy", 5).unwrap()[0].id, "zqa");
             assert!(text_search(dir, "zqorig", 5).unwrap().is_empty());
@@ -5349,7 +5303,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(Path::new(&source), preferred);
-            let again = sweep_all(dir, false, false, false).unwrap().0;
+            let again = sweep_all(dir, false, false).unwrap().0;
             assert_eq!(
                 (again.changed, again.observed.work.callbacks),
                 (0, 0),
@@ -5433,14 +5387,14 @@ mod tests {
         index_refs(&dir, std::slice::from_ref(&r), true).unwrap();
         write_claude(&home.home, "replay", &"zqdiscarded ".repeat(100 * CHUNK_BYTES));
         *REPLAY_FAILURE.lock().unwrap() = Some((r.path.clone(), 2));
-        let result = sweep(&dir, vec![r.clone()], false, false);
+        let result = sweep(&dir, vec![r.clone()], false);
         *REPLAY_FAILURE.lock().unwrap() = None;
         let error = result.err().unwrap();
         assert!(format!("{error:#}").contains("injected staged document read failure"));
         assert_eq!(text_search_indexed(&dir, "zqretained", 10).unwrap().len(), 1);
         assert!(text_search_indexed(&dir, "zqdiscarded", 10).unwrap().is_empty());
         assert!(cv_core::events::needs_ingest(&r));
-        assert_eq!(sweep(&dir, vec![r], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 1);
         assert!(text_search_indexed(&dir, "zqretained", 10).unwrap().is_empty());
     }
 
@@ -5455,9 +5409,9 @@ mod tests {
                 cv_core::SessionRef::new(id, cv_core::Harness::Claude, path)
             })
             .collect();
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         write_claude(&home.home, "healthy", "zqreplacement");
-        let result = sweep_refs_after(&dir, &refs[1..], true, false, &HashSet::new(), false, false).unwrap();
+        let result = sweep_refs_after(&dir, &refs[1..], true, &HashSet::new(), false, false).unwrap();
         assert_eq!((result.changed, result.removed, result.errors), (1, 0, 0));
         assert_eq!(text_search_indexed(&dir, "zqunseen", 10).unwrap().len(), 1);
         assert_eq!(text_search_indexed(&dir, "zqreplacement", 10).unwrap().len(), 1);
@@ -5475,13 +5429,13 @@ mod tests {
                 cv_core::SessionRef::new(id, cv_core::Harness::Claude, path)
             })
             .collect();
-        let initial = sweep(&dir, refs.clone(), false, false).unwrap();
+        let initial = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(initial.changed, 2);
         *BEFORE_PASS.lock().unwrap() = Some((
             refs[0].path.clone(),
             Box::new(|_| anyhow::bail!("rebuild read failure")),
         ));
-        let result = sweep(&dir, refs.clone(), true, false);
+        let result = sweep(&dir, refs.clone(), true);
         *BEFORE_PASS.lock().unwrap() = None;
         let rebuilt = result.unwrap();
         assert_eq!(
@@ -5496,9 +5450,9 @@ mod tests {
             "rebuild never clears previous event revisions"
         );
         // Its source has not changed, so what the index kept of it is still the whole truth.
-        let retried = sweep(&dir, refs.clone(), false, false).unwrap();
+        let retried = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((retried.changed, retried.unchanged, retried.errors), (0, 2, 0));
-        let reaped = sweep(&dir, vec![refs[1].clone()], true, false).unwrap();
+        let reaped = sweep(&dir, vec![refs[1].clone()], true).unwrap();
         assert_eq!((reaped.changed, reaped.removed), (1, 1));
         assert!(text_search_indexed(&dir, "zqfailed", 10).unwrap().is_empty());
     }
@@ -5524,7 +5478,7 @@ mod tests {
         assert_eq!(text_search_indexed(&dir, "zqretained", 10).unwrap().len(), 1);
         assert!(text_search_indexed(&dir, "zqnewbody", 10).unwrap().is_empty());
         assert!(cv_core::events::needs_ingest(&r));
-        assert_eq!(sweep(&dir, vec![r], false, false).unwrap().changed, 1, "still stale");
+        assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 1, "still stale");
     }
 
     #[test]
@@ -5577,7 +5531,7 @@ mod tests {
                 "events cannot advance past a failed FTS batch"
             );
         }
-        let retried = sweep(&dir, refs, false, false).unwrap();
+        let retried = sweep(&dir, refs, false).unwrap();
         assert_eq!((retried.changed, retried.errors), (2, 0));
         assert!(text_search_indexed(&dir, "zqprevious", 200).unwrap().is_empty());
         assert_eq!(text_search_indexed(&dir, "zqreplaced", 200).unwrap().len(), 130);
@@ -6024,7 +5978,6 @@ mod tests {
                 dir: &dir,
                 refs: &refs,
                 rebuild: true,
-                subagents: false,
                 rebuilt: &HashSet::new(),
                 prune_missing: true,
                 background: false,
@@ -6036,7 +5989,7 @@ mod tests {
             assert_eq!(run_jobs(&mut writer, &f, plan.jobs).unwrap().changed, 2);
             drop(writer);
             assert_eq!(
-                sweep(&dir, refs.clone(), false, false).unwrap().changed,
+                sweep(&dir, refs.clone(), false).unwrap().changed,
                 reread,
                 "a write to {written}"
             );
@@ -6056,10 +6009,10 @@ mod tests {
         let refs: Vec<_> = ["kept", "elsewhere", "gone"]
             .map(|id| sref(id, id, write_claude(&sdir, id, "zqreap")))
             .into();
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         std::fs::remove_file(&refs[2].path).unwrap();
         let pass = |background| {
-            sweep_refs_after(&dir, &refs[..1], false, false, &HashSet::new(), true, background)
+            sweep_refs_after(&dir, &refs[..1], false, &HashSet::new(), true, background)
                 .unwrap()
                 .removed
         };
@@ -6084,9 +6037,18 @@ mod tests {
             "long",
             write_claude(&sdir, "long", &format!("commit {sha} blake {digest} data {blob}")),
         );
-        sweep(&dir, vec![r], false, false).unwrap();
+        sweep(&dir, vec![r], false).unwrap();
         let found = |q: &str| text_search(&dir, q, 5).unwrap().len();
         assert_eq!((found(&sha), found(&digest.to_uppercase()), found(&blob)), (1, 1, 0));
+        // Its short form finds it, and the whole id finds a session that has only the short one.
+        assert_eq!((found(&sha[..7]), found(&sha[..6])), (1, 0));
+        let short = sref(
+            "short",
+            "short",
+            write_claude(&sdir, "short", &format!("see {}", &sha[..9])),
+        );
+        index_refs(&dir, std::slice::from_ref(&short), false).unwrap();
+        assert_eq!((found(&sha), found(&format!("see {sha}"))), (1, 1));
     }
 
     #[test]
@@ -7042,7 +7004,6 @@ mod tests {
             &dir,
             vec![sref("forged", "forged", path.to_string_lossy().into_owned())],
             false,
-            false,
         )
         .unwrap();
         assert_eq!((swept.changed, swept.errors), (1, 0));
@@ -7075,8 +7036,8 @@ mod tests {
         let r = sref("adopted", "adopted", p.display().to_string());
         let grams = tmpdir();
         let refresh = || {
-            let fts = sweep(&dir, vec![r.clone()], false, false).unwrap();
-            let exact = crate::trigram::sync_sessions(&grams, std::slice::from_ref(&r), false, false).unwrap();
+            let fts = sweep(&dir, vec![r.clone()], false).unwrap();
+            let exact = crate::trigram::sync_sessions(&grams, std::slice::from_ref(&r), false).unwrap();
             assert!(exact.unreadable.is_empty());
             assert_eq!(
                 fts.changed, exact.indexed,
@@ -7145,7 +7106,7 @@ mod tests {
         );
         std::fs::write(&wire, line.repeat(8192)).unwrap();
         let r = cv_core::SessionRef::new("directory", cv_core::Harness::KimiCode, &*sdir);
-        let refresh = |rebuild| sweep(&dir, vec![r.clone()], rebuild, false).unwrap();
+        let refresh = |rebuild| sweep(&dir, vec![r.clone()], rebuild).unwrap();
         assert_eq!(refresh(false).changed, 1);
         assert_eq!(refresh(false).changed, 0);
         std::fs::OpenOptions::new()
@@ -7236,7 +7197,7 @@ mod tests {
             ],
         );
         let r = cv_core::SessionRef::new("grok-session", cv_core::Harness::Grok, &*session);
-        let refresh = |rebuild| sweep(&dir, vec![r.clone()], rebuild, false).unwrap();
+        let refresh = |rebuild| sweep(&dir, vec![r.clone()], rebuild).unwrap();
         let exact = || {
             let counts = cv_core::catalog::AffordanceTable::load().counts(&r).unwrap();
             let before = observe(&dir, std::slice::from_ref(&r), &["zanzibar".into()]);
@@ -7286,7 +7247,7 @@ mod tests {
         let queued = serde_json::json!({"type":"queue-operation","timestamp":"2026-09-19T01:00:00Z"});
         std::fs::write(&p, format!("{queued}\n{copied}\n")).unwrap();
         let r = sref("fork", "fork", p.display().to_string());
-        let refresh = || sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let refresh = || sweep(&dir, vec![r.clone()], false).unwrap();
         let counts = || cv_core::catalog::AffordanceTable::load().counts(&r).unwrap();
         assert_eq!(refresh().changed, 1);
         assert_eq!(counts().get(&cv_core::affordance::Kind::Fork).copied().unwrap_or(0), 0);
@@ -7329,7 +7290,7 @@ mod tests {
             refs.push(sref(&id, &id, write_claude(&sdir, &id, &format!("plain body {i}"))));
         }
         assert_eq!(refs.len(), 48);
-        let refresh = |refs: &[cv_core::SessionRef]| sweep(&dir, refs.to_vec(), false, false).unwrap();
+        let refresh = |refs: &[cv_core::SessionRef]| sweep(&dir, refs.to_vec(), false).unwrap();
         assert_eq!(refresh(&refs).changed, 48);
         let fork = refs[1].clone();
         let forks = || cv_core::catalog::AffordanceTable::load().counts(&fork).unwrap();
@@ -7361,19 +7322,19 @@ mod tests {
         let path = session.join("context.jsonl");
         std::fs::write(&path, []).unwrap();
         let r = cv_core::SessionRef::new("empty-kimi", cv_core::Harness::Kimi, &session);
-        let cold = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let cold = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((cold.changed, cold.errors), (1, 0));
         let before = observe(&dir, std::slice::from_ref(&r), &[]);
-        let warm = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let warm = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!(
             (warm.changed, warm.errors, warm.observed.work),
             (0, 0, SweepWork::default())
         );
         assert_eq!(before, observe(&dir, std::slice::from_ref(&r), &[]));
         std::fs::write(&path, "\n").unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 1);
         std::fs::write(&path, []).unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 1);
         #[cfg(unix)]
         {
             let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -7385,12 +7346,12 @@ mod tests {
                 .unwrap();
             std::fs::rename(&replacement, &path).unwrap();
             assert_eq!(
-                sweep(&dir, vec![r.clone()], false, false).unwrap().changed,
+                sweep(&dir, vec![r.clone()], false).unwrap().changed,
                 1,
                 "same-tuple replacement misses identity guard"
             );
         }
-        let warm = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let warm = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((warm.changed, warm.observed.work), (0, SweepWork::default()));
         assert_eq!(
             observe(&dir, std::slice::from_ref(&r), &[]),
@@ -7518,7 +7479,7 @@ mod tests {
         let mut newer = sref("shared", "new title", newer_path);
         older.updated_at = chrono::DateTime::from_timestamp(1, 0);
         newer.updated_at = chrono::DateTime::from_timestamp(2, 0);
-        let first = sweep(&dir, vec![older.clone(), newer.clone()], true, false).unwrap();
+        let first = sweep(&dir, vec![older.clone(), newer.clone()], true).unwrap();
         assert_eq!((first.total, first.copies, first.changed), (2, 1, 1));
         index_refs(&oracle, std::slice::from_ref(&newer), false).unwrap();
         assert_eq!(all_docs(&dir), all_docs(&oracle));
@@ -7528,7 +7489,7 @@ mod tests {
         );
         assert!(text_search_ids(&dir, "sapphire").unwrap().is_empty());
         let before = all_docs(&dir);
-        let unchanged = sweep(&dir, vec![newer.clone(), older.clone()], false, false).unwrap();
+        let unchanged = sweep(&dir, vec![newer.clone(), older.clone()], false).unwrap();
         assert_eq!((unchanged.changed, unchanged.copies), (0, 1));
         assert_eq!(all_docs(&dir), before);
         // Timestamp ties use the same deterministic path order independent of input order.
@@ -7543,14 +7504,14 @@ mod tests {
         }
         // A stale supplied ref cannot hide a still-live copy; no live copy must still error.
         std::fs::remove_file(&newer.path).unwrap();
-        let fallback = sweep(&dir, vec![newer.clone(), older.clone()], false, false).unwrap();
+        let fallback = sweep(&dir, vec![newer.clone(), older.clone()], false).unwrap();
         assert_eq!(fallback.changed, 1);
         assert_eq!(
             text_search_ids(&dir, "sapphire").unwrap(),
             HashSet::from(["shared".to_owned()])
         );
         std::fs::remove_file(&older.path).unwrap();
-        assert_eq!(sweep(&dir, vec![older, newer], false, false).unwrap().errors, 1);
+        assert_eq!(sweep(&dir, vec![older, newer], false).unwrap().errors, 1);
     }
 
     #[test]
@@ -7562,7 +7523,7 @@ mod tests {
         let turns: Vec<_> = (0..70).map(|_| ("user", body.as_str())).collect();
         let path = write_claude_msgs(&home.home, "repair-append", &turns);
         let r = sref("repair-append", "same metadata", path);
-        sweep(&dir, vec![r.clone()], true, false).unwrap();
+        sweep(&dir, vec![r.clone()], true).unwrap();
         assert!(
             cv_core::resume::MarkTable::load().get(&r).is_some(),
             "fixture must establish a production checkpoint"
@@ -7597,7 +7558,6 @@ mod tests {
             dir: &dir,
             refs: std::slice::from_ref(&r),
             rebuild: false,
-            subagents: false,
             rebuilt: &HashSet::new(),
             prune_missing: true,
             background: false,
@@ -7609,7 +7569,7 @@ mod tests {
             !plan.jobs[0].dependencies_fresh,
             "older records cannot certify an append"
         );
-        let repaired = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let repaired = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((repaired.changed, repaired.resumed, repaired.errors), (1, 0, 0));
         index_refs(&oracle, std::slice::from_ref(&r), false).unwrap();
         assert_eq!(all_docs(&dir), all_docs(&oracle));
@@ -7642,7 +7602,7 @@ mod tests {
         }
         std::fs::write(&path, bytes).unwrap();
         let r = sref("copy-events", "same title", path.to_string_lossy().into_owned());
-        sweep(&dir, vec![r.clone()], true, false).unwrap();
+        sweep(&dir, vec![r.clone()], true).unwrap();
         let other_path = home.home.join("foreign.jsonl");
         std::fs::write(&other_path, edit("foreign", "/copy-authority/foreign.rs") + "\n").unwrap();
         let other = cv_core::SessionRef {
@@ -7661,7 +7621,7 @@ mod tests {
         let marks = cv_core::resume::MarkTable::load();
         let head = marks.get(&r).unwrap();
         assert!(head.prefix.holds(&r.path));
-        let replay = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let replay = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((replay.changed, replay.resumed, replay.errors), (1, 0, 0));
         let events = || {
             cv_core::events::events_for("claude", "copy-events", None)
@@ -7714,8 +7674,8 @@ mod tests {
             path: std::path::PathBuf::from(&*sdir),
             ..sref("grok-child", "child", "unused".into())
         };
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 0);
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 0);
         let primary = cv_core::source::FileId::at(&sdir);
         let line = serde_json::json!({"type":"assistant","content":"zqafterchild",
             "tool_calls":[{"id":"call","name":"read_file","arguments":"{\"path\":\"/repo/new.rs\"}"}]});
@@ -7732,7 +7692,7 @@ mod tests {
         );
         assert!(cv_core::events::needs_ingest(&r));
         assert!(cv_core::catalog::AffordanceTable::load().stale(&r));
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 1);
         assert_eq!(text_search(&dir, "zqafterchild", 10).unwrap().len(), 1);
         assert_eq!(
             cv_core::events::events_for("grok", &r.id, Some("file_read"))
@@ -7751,8 +7711,8 @@ mod tests {
         let parent = write_claude(&sdir, "parent-meta", "orchestrator");
         let agent = write_subagent(&parent, "meta", "zqmetabody");
         let r = sref("agent-meta", "agent", agent.to_string_lossy().into_owned());
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 0);
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 0);
         let primary = cv_core::source::FileId::at(&agent);
         std::fs::write(
             agent.with_extension("meta.json"),
@@ -7769,12 +7729,12 @@ mod tests {
             "events refresh cannot refresh counts"
         );
         assert_eq!(
-            sweep(&dir, vec![r.clone()], false, false).unwrap().changed,
+            sweep(&dir, vec![r.clone()], false).unwrap().changed,
             1,
             "events refresh cannot refresh FTS"
         );
         assert!(!cv_core::catalog::AffordanceTable::load().stale(&r));
-        assert_eq!(sweep(&dir, vec![r], false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 0);
     }
 
     #[test]
@@ -7793,15 +7753,15 @@ mod tests {
             path: db.clone(),
             ..sref("wal-session", "wal", "unused".into())
         };
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 0);
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 0);
         let primary = cv_core::source::FileId::at(&db);
         writer.execute_batch("INSERT INTO messages(session_id,role,content,timestamp) VALUES('wal-session','user','zqafterwal',1002);
             INSERT INTO messages(session_id,role,tool_calls,timestamp) VALUES('wal-session','assistant','[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/repo/new.rs\\\"}\"}}]',1003);").unwrap();
         assert_eq!(cv_core::source::FileId::at(&db), primary, "write stayed in WAL");
         assert!(cv_core::events::needs_ingest(&r));
         assert!(cv_core::catalog::AffordanceTable::load().stale(&r));
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 1);
         assert_eq!(text_search(&dir, "zqafterwal", 10).unwrap().len(), 1);
         assert_eq!(
             cv_core::events::events_for("hermes", &r.id, Some("file_read"))
@@ -7836,8 +7796,8 @@ mod tests {
                 ..sref(id, id, "unused".into())
             })
             .collect();
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, 2);
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, 2);
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, 0);
         writer
             .execute(
                 "INSERT INTO messages(session_id,role,content,timestamp) VALUES('a','user','zqalphalate',1003)",
@@ -7861,7 +7821,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((hits.len(), suffix.stale, suffix.read), (1, 1, 1), "{suffix:?}");
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, 1);
         let hits = text_search(&dir, "zqalphalate", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(
@@ -7873,9 +7833,9 @@ mod tests {
             .execute("DELETE FROM messages WHERE content='zqbravotwo'", [])
             .unwrap();
         assert_eq!(stale(&refs[1]), (true, true));
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, 1);
         assert!(text_search(&dir, "zqbravotwo", 10).unwrap().is_empty());
-        assert_eq!(sweep(&dir, refs, false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, refs, false).unwrap().changed, 0);
     }
 
     /// A gemini-cli `logs.json` holds a whole project's sessions: an entry appended to one
@@ -7897,7 +7857,7 @@ mod tests {
         let refs: Vec<_> = (0..6)
             .map(|i| cv_core::SessionRef::new(format!("s{i}"), cv_core::Harness::Gemini, &file))
             .collect();
-        let refresh = || sweep(&dir, refs.clone(), false, false).unwrap().changed;
+        let refresh = || sweep(&dir, refs.clone(), false).unwrap().changed;
         assert_eq!(refresh(), 6);
         assert_eq!(refresh(), 0);
         entries.push(entry("s3", 1, "zqlogslate"));
@@ -7940,16 +7900,19 @@ mod tests {
         };
         std::fs::write(session.join("state.json"), state("first", "two")).unwrap();
         let main = cv_core::SessionRef::new("0000", cv_core::Harness::KimiCode, &*session);
-        let refs: Vec<_> = std::iter::once(main.clone())
-            .chain(["agent-1", "agent-2"].map(|agent| {
-                cv_core::SessionRef::new(
-                    format!("0000/{agent}"),
-                    cv_core::Harness::KimiCode,
-                    session.join("agents").join(agent),
-                )
-            }))
-            .collect();
-        let refresh = || sweep(&dir, refs.clone(), false, false).unwrap().changed;
+        // The sub-agents are found from the session.
+        let refs = [main.clone()];
+        let stale = |agent: &str| {
+            let (agents, _) = forest(&refs);
+            let (r, prov) = agents
+                .iter()
+                .find(|(_, prov)| prov.agent_id.as_deref() == Some(agent))
+                .unwrap();
+            let mut probe = cv_core::source::Probe::default();
+            let source = probe.snapshot(r);
+            cv_core::events::SyncTable::load().needs_ingest(r, &source, prov, &mut probe)
+        };
+        let refresh = || sweep(&dir, refs.to_vec(), false).unwrap().changed;
         assert_eq!(refresh(), 3);
         assert_eq!(refresh(), 0);
         // A main-agent turn: its wire grows and the state is rewritten.
@@ -7961,10 +7924,10 @@ mod tests {
             .unwrap();
         std::fs::write(session.join("state.json"), state("second", "two")).unwrap();
         assert_eq!(refresh(), 1);
-        assert!(!cv_core::events::needs_ingest(&refs[1]));
+        assert!(!stale("agent-1"));
         std::fs::write(session.join("state.json"), state("second", "relabelled")).unwrap();
-        assert!(cv_core::events::needs_ingest(&refs[2]));
-        assert!(!cv_core::events::needs_ingest(&refs[1]));
+        assert!(stale("agent-2"));
+        assert!(!stale("agent-1"));
         assert_eq!(refresh(), 2);
         assert_eq!(refresh(), 0);
     }
@@ -8012,7 +7975,7 @@ mod tests {
             "CREATE TABLE team_events (id INTEGER PRIMARY KEY AUTOINCREMENT, team_name TEXT NOT NULL, ts TEXT NOT NULL,
                event_type TEXT NOT NULL, payload_json TEXT NOT NULL);",
         );
-        let refresh = || sweep(&dir, refs.clone(), false, false).unwrap().changed;
+        let refresh = || sweep(&dir, refs.clone(), false).unwrap().changed;
         assert_eq!(refresh(), 3);
         assert_eq!(refresh(), 0);
         // A session row (every session writes its own): no lead reads it.
@@ -8068,7 +8031,7 @@ mod tests {
             std::fs::write(sdir.join("sessions.json"), serde_json::to_string(&entries).unwrap()).unwrap();
         };
         index(["a", "b", "c"], 1);
-        let refresh = || sweep(&dir, refs.clone(), false, false).unwrap().changed;
+        let refresh = || sweep(&dir, refs.clone(), false).unwrap().changed;
         assert_eq!(refresh(), 3);
         assert_eq!(refresh(), 0);
         // A save elsewhere rewrites the index: no listing fact moved.
@@ -8105,7 +8068,7 @@ mod tests {
             .unwrap()
             .refs;
         assert!(refs.len() > 2, "{refs:?}");
-        let refresh = || sweep(&dir, refs.clone(), false, false).unwrap().changed;
+        let refresh = || sweep(&dir, refs.clone(), false).unwrap().changed;
         assert_eq!(refresh(), refs.len());
         assert_eq!(refresh(), 0);
         let index = state.join("agents/main/sessions/sessions.json");
@@ -8229,7 +8192,7 @@ mod tests {
         let before = std::fs::read(dir.join("meta.json")).unwrap();
         std::fs::write(store, b"invalid stored field data").unwrap();
         assert!(read_indexed_metadata(&index, &f, true).is_err());
-        assert!(sweep(&dir, Vec::new(), false, false).is_err());
+        assert!(sweep(&dir, Vec::new(), false).is_err());
         assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), before);
     }
 
@@ -8252,7 +8215,7 @@ mod tests {
         let input = dir.join("repair.jsonl");
         std::fs::write(&input, "{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"repair\",\"message\":{\"role\":\"user\",\"content\":\"current needle\"}}\n").unwrap();
         let reference = cv_core::SessionRef::new("repair", cv_core::Harness::Claude, &input);
-        let result = sweep(&dir, vec![reference], false, false).unwrap();
+        let result = sweep(&dir, vec![reference], false).unwrap();
         assert_eq!((result.changed, result.errors), (1, 0));
         let (index, f) = open_or_create(&dir).unwrap();
         assert_eq!(
@@ -8275,7 +8238,7 @@ mod tests {
         drop(writer);
         assert!(read_indexed_metadata(&index, &f, true).is_err());
         let before = std::fs::read(dir.join("meta.json")).unwrap();
-        assert!(sweep(&dir, Vec::new(), false, false).is_err());
+        assert!(sweep(&dir, Vec::new(), false).is_err());
         assert_eq!(std::fs::read(dir.join("meta.json")).unwrap(), before);
     }
 
@@ -8696,24 +8659,19 @@ mod tests {
         let pp = write_claude(&sdir, "count-parent", "parent body");
         write_subagent(&pp, "count-child", "child body");
         let parent = sref("count-parent", "parent session", pp.clone());
-        let first = sweep(&dir, vec![parent.clone()], false, true).unwrap();
+        let first = sweep(&dir, vec![parent.clone()], false).unwrap();
         assert_eq!((first.changed, first.unchanged), (2, 0));
-        let fresh = sweep(&dir, vec![parent.clone()], false, true).unwrap();
+        let fresh = sweep(&dir, vec![parent.clone()], false).unwrap();
         assert_eq!((fresh.changed, fresh.unchanged), (0, 2));
-        // A plain refresh preserves the forest but counts only its requested top-level scope.
-        let plain = sweep(&dir, vec![parent.clone()], false, false).unwrap();
-        assert_eq!((plain.changed, plain.unchanged), (0, 1));
         write_subagent(&pp, "count-child", "a substantially longer changed child body");
-        let changed = sweep(&dir, vec![parent], false, true).unwrap();
+        let changed = sweep(&dir, vec![parent], false).unwrap();
         assert_eq!((changed.changed, changed.unchanged), (1, 1));
     }
 
-    /// `cv index --subagents` end to end: a string living ONLY inside a sub-agent transcript is
-    /// (a) NOT findable when the forest is not folded, and (b) findable AND provenance-tagged
-    /// (parent id + agent id) once it is. Exercises the production forest path
-    /// (`index_one_subagent`), not a parallel one.
+    /// A string living only inside a sub-agent transcript is found once the sub-agents are
+    /// indexed, tagged with its parent and agent ids, and before that by the live read.
     #[test]
-    fn subagent_forest_is_searchable_and_provenance_tagged_only_when_folded() {
+    fn a_sub_agent_is_searchable_and_tagged_with_its_parent() {
         let _home = IsolatedHome::new();
         let dir = tmpdir();
         let sdir = tmpdir();
@@ -8722,27 +8680,17 @@ mod tests {
         write_subagent(&pp, "child9", "deep in the weeds: zqsubmarker lives only here");
         let parent = sref("parent1", "parent session", pp);
 
-        // (a) Top-level only: the sub-agent marker is invisible.
-        index_refs(&dir, std::slice::from_ref(&parent), false).unwrap();
-        assert!(
-            text_search(&dir, "zqsubmarker", 10).unwrap().is_empty(),
-            "without --subagents a sub-agent-only term must NOT be findable"
-        );
+        // The index lacks the sub-agent: a live read finds it.
+        let refs = std::slice::from_ref(&parent);
+        index_refs(&dir, refs, false).unwrap();
+        assert!(text_search(&dir, "zqsubmarker", 10).unwrap().is_empty());
+        let live = search_suffixed(&dir, "zqsubmarker", 10, Default::default(), LiveRead::All, refs).unwrap();
+        assert_eq!(live.hits[0].parent_id.as_deref(), Some("parent1"));
         // The parent itself is still indexed.
         assert_eq!(text_search(&dir, "orchestrator", 10).unwrap().len(), 1);
-        // The empty-result nudge fires: a top-level-only index carries no folded forest.
-        assert!(
-            !has_subagent_docs(&dir),
-            "a top-level-only index must report no sub-agent forest (so `cv search` nudges --subagents)"
-        );
-
         // (b) Fold the forest: the marker becomes findable, tagged back to its parent + agent.
         let folded = index_refs_with_subagents(&dir, std::slice::from_ref(&parent), false).unwrap();
         assert_eq!(folded, 1, "exactly one sub-agent transcript folded in");
-        assert!(
-            has_subagent_docs(&dir),
-            "once folded, the index must report a sub-agent forest (so the nudge goes quiet)"
-        );
         let hits = text_search(&dir, "zqsubmarker", 10).unwrap();
         assert_eq!(hits.len(), 1, "sub-agent term findable once folded");
         let h = &hits[0];
@@ -9038,7 +8986,7 @@ mod tests {
         newer.updated_at = chrono::DateTime::from_timestamp(3, 0);
         refs.push(newer.clone());
         index_refs(&seq, &refs, false).unwrap();
-        sweep(&par, refs.clone(), true, false).unwrap();
+        sweep(&par, refs.clone(), true).unwrap();
         let docs = |d: &Path| {
             let (index, f) = open_existing(d).unwrap();
             let n = index.reader().unwrap().searcher().num_docs();
@@ -9110,13 +9058,13 @@ mod tests {
         let child = cv_core::subagent_tree_of(&parent).unwrap().remove(0).session;
         assert!(cv_core::events::needs_ingest(&child));
 
-        // The production `--subagents` sweep: parent and agent are both FTS-fresh, events-stale.
+        // The production sweep: parent and agent are both FTS-fresh, events-stale.
         assert_eq!(
             cv_core::subagent_tree_of(&parent).unwrap().len(),
             1,
             "fixture must discover exactly one sub-agent"
         );
-        let changed = sweep(&dir, vec![parent.clone()], false, true).unwrap().changed;
+        let changed = sweep(&dir, vec![parent.clone()], false).unwrap().changed;
         assert_eq!(changed, 0, "catalog-only pass must not rewrite tantivy docs");
         assert!(!cv_core::events::needs_ingest(&parent));
         let child_source = cv_core::source::Probe::default().snapshot(&child);
@@ -9155,16 +9103,13 @@ mod tests {
         }
         let searched = search_suffixed(&dir, "planning", 10, Default::default(), LiveRead::All, refs).unwrap();
         assert_eq!((searched.total, searched.suffix.stale), (1, 0));
-        let refilled = sweep(&dir, refs.to_vec(), false, true).unwrap();
+        let refilled = sweep(&dir, refs.to_vec(), false).unwrap();
         assert_eq!(
             (refilled.changed, refilled.unchanged),
             (0, 2),
             "the catalog refills; no document is rewritten"
         );
-        assert_eq!(
-            sweep(&dir, refs.to_vec(), false, true).unwrap().observed.work.callbacks,
-            0
-        );
+        assert_eq!(sweep(&dir, refs.to_vec(), false).unwrap().observed.work.callbacks, 0);
     }
 
     /// macOS gives a volume another device number each time it is mounted.
@@ -9191,33 +9136,6 @@ mod tests {
         assert_eq!((searched.total, searched.suffix.stale), (1, 0));
     }
 
-    /// Regression: a plain (no `--subagents`) refresh after `cv index --subagents` must NOT
-    /// reap the folded forest. Only a --subagents sweep walks the forest, so only it can tell a
-    /// vanished agent transcript from a merely-unvisited one.
-    #[test]
-    fn plain_reindex_keeps_the_folded_subagent_forest() {
-        let _home = IsolatedHome::new();
-        let dir = tmpdir();
-        let sdir = tmpdir();
-        let pp = write_claude(&sdir, "parent3", "orchestrator text here");
-        write_subagent(&pp, "kid3", "zqforest lives only in the sub-agent");
-        let parent = sref("parent3", "parent session", pp);
-
-        index_refs_with_subagents(&dir, std::slice::from_ref(&parent), false).unwrap();
-        assert_eq!(text_search(&dir, "zqforest", 10).unwrap().len(), 1);
-
-        // A plain incremental refresh over the same top-level refs: the parent is fresh-skipped
-        // and the deliberately-folded forest must survive the reap.
-        let changed = index_refs_incremental(&dir, std::slice::from_ref(&parent)).unwrap();
-        assert_eq!(changed, 0, "unchanged parent must be skipped");
-        assert_eq!(
-            text_search(&dir, "zqforest", 10).unwrap().len(),
-            1,
-            "a plain refresh must not silently reap the folded sub-agent forest (B3)"
-        );
-        assert_eq!(text_search(&dir, "orchestrator", 10).unwrap().len(), 1);
-    }
-
     #[test]
     fn adopted_agent_copies_have_one_stable_authority_and_parent() {
         let home = IsolatedHome::new();
@@ -9235,7 +9153,7 @@ mod tests {
         let path = write_subagent(a.path.to_str().unwrap(), "shared", "sapphire agent a");
         let key = cv_core::SessionRef::new("agent-shared", cv_core::Harness::Claude, path).session_selector();
         write_subagent(b.path.to_str().unwrap(), "shared", "amber agent b");
-        let first = sweep(&dir, vec![b.clone(), a.clone()], true, true).unwrap();
+        let first = sweep(&dir, vec![b.clone(), a.clone()], true).unwrap();
         assert_eq!(first.changed, 3);
         let (index, fields) = open_existing(&dir).unwrap();
         let meta = meta_doc(&index.reader().unwrap().searcher(), &fields, &key)
@@ -9246,7 +9164,7 @@ mod tests {
             Some("parent-a")
         );
         assert!(text_search_ids(&dir, "amber").unwrap().is_empty());
-        assert_eq!(sweep(&dir, vec![a.clone(), b.clone()], false, true).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, vec![a.clone(), b.clone()], false).unwrap().changed, 0);
         let mut top = sref(
             "agent-shared",
             "direct copy",
@@ -9254,7 +9172,7 @@ mod tests {
         );
         top.updated_at = chrono::DateTime::from_timestamp(10, 0);
         assert_eq!(
-            sweep(&dir, vec![a.clone(), b.clone(), top.clone()], false, true)
+            sweep(&dir, vec![a.clone(), b.clone(), top.clone()], false)
                 .unwrap()
                 .changed,
             1
@@ -9269,13 +9187,13 @@ mod tests {
             HashSet::from(["agent-shared".to_owned()])
         );
         assert_eq!(
-            sweep(&dir, vec![top.clone(), b.clone(), a.clone()], false, true)
+            sweep(&dir, vec![top.clone(), b.clone(), a.clone()], false)
                 .unwrap()
                 .changed,
             0
         );
         std::fs::remove_file(top.path).unwrap();
-        assert_eq!(sweep(&dir, vec![b, a], false, true).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![b, a], false).unwrap().changed, 1);
         assert!(text_search_ids(&dir, "topaz").unwrap().is_empty());
     }
 
@@ -9314,7 +9232,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        sweep(&dir, vec![parent.clone()], true, true).unwrap();
+        sweep(&dir, vec![parent.clone()], true).unwrap();
         assert_eq!(attribution().as_deref(), Some("parent"));
         assert_eq!(
             cv_core::events::events_for("claude", "agent-shared", None)
@@ -9323,7 +9241,7 @@ mod tests {
             1
         );
         assert_eq!(
-            sweep(&dir, vec![parent.clone(), direct.clone()], false, true)
+            sweep(&dir, vec![parent.clone(), direct.clone()], false)
                 .unwrap()
                 .changed,
             1
@@ -9334,18 +9252,18 @@ mod tests {
             "direct authority must remove folded attribution on the same source"
         );
         assert_eq!(
-            sweep(&dir, vec![direct.clone(), parent.clone()], false, true)
+            sweep(&dir, vec![direct.clone(), parent.clone()], false)
                 .unwrap()
                 .changed,
             0
         );
-        assert_eq!(sweep(&dir, vec![parent.clone()], false, true).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![parent.clone()], false).unwrap().changed, 1);
         assert_eq!(
             attribution().as_deref(),
             Some("parent"),
             "folded authority must restore its parent"
         );
-        assert_eq!(sweep(&dir, vec![parent.clone()], false, true).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, vec![parent.clone()], false).unwrap().changed, 0);
         assert_eq!(
             cv_core::events::events_for("claude", "agent-shared", None)
                 .unwrap()
@@ -9355,12 +9273,12 @@ mod tests {
         // Another actual producer can publish direct attribution without touching FTS.
         cv_core::events::ingest_ref(&direct).unwrap();
         assert_eq!(attribution(), None);
-        let restored = sweep(&dir, vec![parent.clone()], false, true).unwrap();
+        let restored = sweep(&dir, vec![parent.clone()], false).unwrap();
         assert_eq!(restored.changed, 0, "event-only authority repair preserves FTS");
         assert!(restored.observed.work.callbacks > 0);
         assert_eq!(attribution().as_deref(), Some("parent"));
         assert_eq!(
-            sweep(&dir, vec![parent], false, true).unwrap().observed.work,
+            sweep(&dir, vec![parent], false).unwrap().observed.work,
             SweepWork::default()
         );
     }
@@ -9577,7 +9495,7 @@ mod tests {
         let scope = (*cv_core::env::Env::current()).clone().enter();
         scope.set("CLUSTERVISION_HOME", &*home);
         scope.remove("CLUSTERVISION_CACHE");
-        let swept = sweep(&dir, refs.to_vec(), false, false).unwrap();
+        let swept = sweep(&dir, refs.to_vec(), false).unwrap();
         assert_eq!((swept.resumed, swept.errors), (0, 0));
         let seen = observe(&dir, refs, words);
         drop(scope);
@@ -9603,7 +9521,7 @@ mod tests {
         let fleet = resumable_fleet(&sdir, 6);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 3);
-        let fresh = sweep(&dir, refs.clone(), false, false).unwrap();
+        let fresh = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((fresh.resumed, fresh.errors), (0, 0));
         assert!(
             fresh.observed.work.callbacks > 0
@@ -9611,7 +9529,7 @@ mod tests {
                 && fresh.observed.work.documents > 0
         );
         assert!(fresh.observed.work.writer_opened);
-        let warm = sweep(&dir, refs.clone(), false, false).unwrap();
+        let warm = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(warm.errors, 0);
         assert_eq!(
             warm.observed.work,
@@ -9622,7 +9540,7 @@ mod tests {
         assert!(refs.iter().all(|r| marks.get(r).is_some()), "every head left a mark");
         for (num, den) in [(2, 3), (1, 1)] {
             write_heads(&fleet, num, den);
-            let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+            let swept = sweep(&dir, refs.clone(), false).unwrap();
             assert_eq!(swept.errors, 0);
             assert_eq!(
                 (swept.changed, swept.resumed),
@@ -9677,7 +9595,7 @@ mod tests {
                 cut
             })
             .collect();
-        let fresh = sweep(&dir, refs.clone(), false, false).unwrap();
+        let fresh = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((fresh.resumed, fresh.errors), (0, 0));
         // The mark is where the read ended, unless a spaced checkpoint lies closer to the end
         // than its own encoded state (a mark never costs more to write than the reread it saves).
@@ -9696,7 +9614,7 @@ mod tests {
         }
         assert!(ended > 0, "no mark at the end");
         write_heads(&fleet, 1, 1);
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(
             (swept.changed, swept.resumed, swept.errors),
             (refs.len(), refs.len(), 0)
@@ -9762,7 +9680,7 @@ mod tests {
         let r = SessionRef::new("native", Harness::Qwen, chats.join("native.jsonl"));
         let mut text = qwen_native_text();
         std::fs::write(&r.path, &text).unwrap();
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().resumed, 0);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().resumed, 0);
         assert!(
             cv_core::resume::MarkTable::load().get(&r).is_some(),
             "native head must leave a safe chunk boundary"
@@ -9785,7 +9703,7 @@ mod tests {
             text.push_str(&suffix);
             text.push('\n');
             std::fs::write(&r.path, &text).unwrap();
-            let swept = sweep(&dir, vec![r.clone()], false, false).unwrap();
+            let swept = sweep(&dir, vec![r.clone()], false).unwrap();
             assert_eq!((swept.changed, swept.resumed), (1, 1));
             assert_eq!(
                 observe(&dir, std::slice::from_ref(&r), &words),
@@ -9823,7 +9741,7 @@ mod tests {
         let meta = sub.join("agent-worker.meta.json");
         std::fs::write(&meta, r#"{"toolUseId":"old","subagentName":"worker"}"#).unwrap();
         std::fs::write(&child.path, &text).unwrap();
-        sweep(&dir, vec![r.clone(), child.clone()], false, false).unwrap();
+        sweep(&dir, vec![r.clone(), child.clone()], false).unwrap();
         std::fs::write(&meta, r#"{"toolUseId":"new","subagentName":"worker"}"#).unwrap();
         std::fs::write(
             &child.path,
@@ -9837,7 +9755,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let swept = sweep(&dir, vec![r.clone(), child.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![r.clone(), child.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (1, 0));
         assert_eq!(
             observe(&dir, &[r.clone(), child.clone()], &qwen_words()),
@@ -9865,10 +9783,10 @@ mod tests {
         }
         old.push_str("\n{\"id\":\"answer\",\"type\":\"gemini\",\"content\":\"obsolete sapphire\"}\n");
         std::fs::write(&legacy.path, &old).unwrap();
-        sweep(&dir, vec![legacy.clone()], false, false).unwrap();
+        sweep(&dir, vec![legacy.clone()], false).unwrap();
         old.push_str("{\"id\":\"answer\",\"type\":\"gemini\",\"content\":\"replacement amber\"}\n");
         std::fs::write(&legacy.path, &old).unwrap();
-        let swept = sweep(&dir, vec![legacy.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![legacy.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (1, 0));
         let words = qwen_words();
         assert_eq!(
@@ -9886,7 +9804,7 @@ mod tests {
         let fleet = resumable_fleet(&sdir, 2);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 3);
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, refs.len());
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, refs.len());
         // The catalog and index travel together; the copy's path differs, its identity does not.
         let copy = tmpdir();
         std::fs::remove_dir_all(&*copy).unwrap();
@@ -9897,7 +9815,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert_eq!(sweep(&copy, refs.clone(), false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&copy, refs.clone(), false).unwrap().changed, 0);
     }
 
     #[test]
@@ -9907,15 +9825,15 @@ mod tests {
         let fleet = resumable_fleet(&sdir, 2);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 3);
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         for r in &refs {
             edit_record(&dir, &r.id, |record| record["version"] = 0.into());
             assert!(!cv_core::events::needs_ingest(r));
         }
-        let reread = sweep(&dir, refs.clone(), false, false).unwrap();
+        let reread = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((reread.changed, reread.resumed), (refs.len(), 0));
         write_heads(&fleet, 1, 1);
-        let appended = sweep(&dir, refs.clone(), false, false).unwrap();
+        let appended = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(
             appended.resumed,
             refs.len(),
@@ -9932,7 +9850,7 @@ mod tests {
         let fleet = resumable_fleet(&sdir, 2);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 3);
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         assert!(refs.iter().all(|r| cv_core::resume::MarkTable::load().get(r).is_some()));
         let before: Vec<_> = refs
             .iter()
@@ -9949,7 +9867,7 @@ mod tests {
         )
         .unwrap();
         write_heads(&fleet, 1, 1);
-        let grown = sweep(&dir, refs.clone(), false, false).unwrap();
+        let grown = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(grown.resumed, refs.len());
         assert_eq!(grown.errors, refs.len(), "publication failures must be reported");
         assert!(grown
@@ -9982,7 +9900,7 @@ mod tests {
             );
         }
         conn.execute_batch("DROP TRIGGER reject_event;").unwrap();
-        let retry = sweep(&dir, refs.clone(), false, false).unwrap();
+        let retry = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((retry.resumed, retry.errors), (0, 0));
         for r in &refs {
             assert!(!cv_core::events::needs_ingest(r));
@@ -10016,11 +9934,11 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("cv index --rebuild"));
-        assert!(index_sessions(&dir, refs, false, false).is_err());
+        assert!(index_sessions(&dir, refs, false).is_err());
         let existing = Index::open_in_dir(&*dir).unwrap();
         assert_eq!(existing.reader().unwrap().searcher().num_docs(), 1);
         drop(existing);
-        index_sessions(&dir, refs, true, false).unwrap();
+        index_sessions(&dir, refs, true).unwrap();
         assert_eq!(text_search_ids(&dir, "zqcurrent").unwrap().len(), 1);
         assert!(text_search_ids(&dir, "obsolete").unwrap().is_empty());
     }
@@ -10033,7 +9951,7 @@ mod tests {
         let (dir, sdir) = (tmpdir(), tmpdir());
         let path = write_claude(&sdir, "titles", &format!("prefixneedle {}", "ordinary ".repeat(1000)));
         let mut r = sref("titles", "obsolete", path.clone());
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 1);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 1);
         append(
             &path,
             &format!(
@@ -10045,7 +9963,7 @@ mod tests {
         );
         r.title = Some("current".into());
         r.updated_at = chrono::DateTime::from_timestamp(3, 0);
-        let swept = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 0, 0));
         assert!(text_search(&dir, "title:obsolete", 10).unwrap().is_empty());
         assert!(text_search(&dir, "title:obsolete AND body:prefixneedle", 10)
@@ -10077,7 +9995,7 @@ mod tests {
             ),
         );
         r.updated_at = chrono::DateTime::from_timestamp(4, 0);
-        let swept = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 1, 0));
         assert_eq!(observe(&dir, &[r.clone()], &words), whole_sweep(&[r], &words));
     }
@@ -10090,12 +10008,12 @@ mod tests {
         let (dir, sdir) = (tmpdir(), tmpdir());
         let path = write_claude(&sdir, "metadata", "bodyneedle");
         let mut r = sref("metadata", "obsolete", path);
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
+        sweep(&dir, vec![r.clone()], false).unwrap();
         r.title = Some("current".into());
         r.cwd = Some("/changed/project".into());
         r.created_at = chrono::DateTime::from_timestamp(8, 0);
         r.updated_at = chrono::DateTime::from_timestamp(9, 0);
-        let swept = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 0, 0));
         let words = [
             "title:obsolete",
@@ -10107,9 +10025,9 @@ mod tests {
             observe(&dir, std::slice::from_ref(&r), &words),
             whole_sweep(std::slice::from_ref(&r), &words)
         );
-        assert_eq!(sweep(&dir, vec![r.clone()], false, false).unwrap().changed, 0);
+        assert_eq!(sweep(&dir, vec![r.clone()], false).unwrap().changed, 0);
         r.updated_at = chrono::DateTime::from_timestamp(10, 0);
-        let updated = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let updated = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((updated.changed, updated.resumed, updated.errors), (1, 0, 0));
         assert_eq!(
             observe(&dir, std::slice::from_ref(&r), &words),
@@ -10172,7 +10090,7 @@ mod tests {
         }).collect();
         std::fs::write(&path, &body).unwrap();
         let r = sref("identity", "stabletitle", path.to_string_lossy().into_owned());
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
+        sweep(&dir, vec![r.clone()], false).unwrap();
         let old_counts = cv_core::catalog::AffordanceTable::load().counts(&r).unwrap();
         let old_events = cv_core::events::events_for(r.harness.as_str(), &r.id, None).unwrap();
         let head = cv_core::resume::MarkTable::load().get(&r).unwrap().clone();
@@ -10191,7 +10109,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(modified))
             .unwrap();
         assert!(head.prefix.holds(&path));
-        let swept = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let swept = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 0, 0));
         assert!(text_search(&dir, "oldneedle", 10).unwrap().is_empty());
         assert_eq!(text_search(&dir, "newneedle", 10).unwrap().len(), 1);
@@ -10211,7 +10129,7 @@ mod tests {
             observe(&dir, std::slice::from_ref(&r), &words),
             whole_sweep(std::slice::from_ref(&r), &words)
         );
-        let unchanged = sweep(&dir, vec![r], false, false).unwrap();
+        let unchanged = sweep(&dir, vec![r], false).unwrap();
         assert_eq!((unchanged.changed, unchanged.observed.work.callbacks), (0, 0));
     }
 
@@ -10231,7 +10149,7 @@ mod tests {
                 Err(e) => Err(e.into()),
             }),
         ));
-        let result = sweep(&dir, vec![r.clone()], false, false);
+        let result = sweep(&dir, vec![r.clone()], false);
         *BEFORE_PASS.lock().unwrap() = None;
         let swept = result.unwrap();
         assert_eq!(swept.errors, 1);
@@ -10248,7 +10166,7 @@ mod tests {
         assert_eq!(searched.hits.len(), 1, "live failure retains the last good indexed hit");
         assert_eq!(searched.suffix.failed, 1);
         assert!(searched.suffix.unread_line().unwrap().contains("unreadable"));
-        let swept = sweep(&dir, Vec::new(), false, false).unwrap();
+        let swept = sweep(&dir, Vec::new(), false).unwrap();
         assert_eq!(swept.removed, 1);
         assert!(text_search_indexed(&dir, "zqcommitted", 10).unwrap().is_empty());
     }
@@ -10291,7 +10209,7 @@ mod tests {
             })
         };
         *BEFORE_PASS.lock().unwrap() = Some((flaky.clone(), hook(true)));
-        let swept = sweep(&dir, refs.clone(), false, false);
+        let swept = sweep(&dir, refs.clone(), false);
         *BEFORE_PASS.lock().unwrap() = None;
         let swept = swept.unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "one retry");
@@ -10303,7 +10221,7 @@ mod tests {
         std::fs::write(&steady, format!("{}{}", line(0, "zqsteady"), line(1, "zqmore"))).unwrap();
         calls.store(0, std::sync::atomic::Ordering::SeqCst);
         *BEFORE_PASS.lock().unwrap() = Some((flaky.clone(), hook(false)));
-        let swept = sweep(&dir, refs.clone(), false, false);
+        let swept = sweep(&dir, refs.clone(), false);
         *BEFORE_PASS.lock().unwrap() = None;
         let swept = swept.unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "no retry");
@@ -10318,7 +10236,7 @@ mod tests {
         );
         let indexed = report(swept, false, false).unwrap();
         assert_eq!(indexed.unreadable.len(), 1);
-        let swept = sweep(&dir, refs, false, false).unwrap();
+        let swept = sweep(&dir, refs, false).unwrap();
         assert_eq!((swept.changed, swept.errors), (1, 0), "a later pass retries it");
         assert_eq!(text_search(&dir, "zqrewritten", 10).unwrap().len(), 1);
     }
@@ -10380,24 +10298,12 @@ mod tests {
                 "content": [{"type": "tool_result", "tool_use_id": "t", "content": stub}]}}),
         ];
         std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-        let swept = sweep(
-            &dir,
-            vec![sref("s", "s", path.to_string_lossy().into_owned())],
-            false,
-            false,
-        )
-        .unwrap();
+        let swept = sweep(&dir, vec![sref("s", "s", path.to_string_lossy().into_owned())], false).unwrap();
         assert_eq!((swept.changed, swept.errors), (0, 1));
         assert!(text_search(&dir, "zqpreview", 10).unwrap().is_empty());
         std::fs::remove_dir(&output).unwrap();
         std::fs::write(&output, "zqhiddenoutput").unwrap();
-        let repaired = sweep(
-            &dir,
-            vec![sref("s", "s", path.to_string_lossy().into_owned())],
-            false,
-            false,
-        )
-        .unwrap();
+        let repaired = sweep(&dir, vec![sref("s", "s", path.to_string_lossy().into_owned())], false).unwrap();
         assert_eq!((repaired.changed, repaired.errors), (1, 0));
         assert_eq!(text_search(&dir, "zqhiddenoutput", 10).unwrap().len(), 1);
     }
@@ -10436,7 +10342,7 @@ mod tests {
                 let _ = std::fs::rename(&pending, source);
             }),
         ));
-        let first = sweep(&dir, vec![r.clone()], false, false);
+        let first = sweep(&dir, vec![r.clone()], false);
         AFTER_PASS.lock().unwrap().retain(|(source, _)| *source != path);
         first.unwrap();
         assert!(!replacement.exists(), "the hook replaced the transcript");
@@ -10452,7 +10358,7 @@ mod tests {
             .unwrap()
             .write_all(line(20, "ordinary").as_bytes())
             .unwrap();
-        let swept = sweep(&dir, vec![r], false, false).unwrap();
+        let swept = sweep(&dir, vec![r], false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (1, 0));
         assert!(text_search(&dir, "zqoldword", 10).unwrap().is_empty());
         assert_eq!(text_search(&dir, "zqnewword", 10).unwrap().len(), 1);
@@ -10501,7 +10407,7 @@ mod tests {
                     .unwrap();
             }),
         ));
-        let first = sweep(&dir, vec![r.clone()], false, false);
+        let first = sweep(&dir, vec![r.clone()], false);
         AFTER_PASS.lock().unwrap().retain(|(source, _)| *source != path);
         let first = first.unwrap();
         assert_eq!((first.changed, first.errors), (1, 0));
@@ -10513,15 +10419,15 @@ mod tests {
         assert_eq!(published.primary.unwrap().len as usize, body.len());
         assert!(cv_core::events::SyncTable::load().can_resume(&r, &Default::default()));
         // Stale, as it must be: the appended line is not indexed yet.
-        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r), false), Some(true));
+        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r)), Some(true));
         assert!(text_search(&dir, "zqlateword", 10).unwrap().is_empty());
 
         append(line(21, "zqlaterword"));
-        let second = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let second = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((second.changed, second.resumed, second.errors), (1, 1, 0));
         assert_eq!(text_search(&dir, "zqlateword", 10).unwrap().len(), 1);
         assert_eq!(text_search(&dir, "zqlaterword", 10).unwrap().len(), 1);
-        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r), false), Some(false));
+        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r)), Some(false));
         let resumed_docs = all_docs(&dir);
         let events = cv_core::events::events_for("claude", "live", None).unwrap().len();
         drop(home);
@@ -10529,7 +10435,7 @@ mod tests {
         // The same file indexed whole in a fresh home holds the same documents.
         let _clean_home = IsolatedHome::new();
         let clean = tmpdir();
-        sweep(&clean, vec![r], false, false).unwrap();
+        sweep(&clean, vec![r], false).unwrap();
         assert_eq!(resumed_docs, all_docs(&clean));
         assert_eq!(
             events,
@@ -10551,7 +10457,7 @@ mod tests {
             harness: cv_core::Harness::Codex,
             ..sref("held", "held", path.to_string_lossy().into_owned())
         };
-        let first = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let first = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((first.changed, first.errors), (1, 0));
         let head = cv_core::resume::MarkTable::load().get(&r).cloned();
         let head = head.expect("a read that ends on a held reply leaves a mark");
@@ -10566,7 +10472,7 @@ mod tests {
             .unwrap()
             .write_all(turn.as_bytes())
             .unwrap();
-        let second = sweep(&dir, vec![r.clone()], false, false).unwrap();
+        let second = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((second.changed, second.resumed, second.errors), (1, 1, 0));
         assert_eq!(text_search(&dir, "zqfirstturn", 10).unwrap().len(), 1);
         assert_eq!(text_search(&dir, "zqsecondturn", 10).unwrap().len(), 1);
@@ -10575,7 +10481,7 @@ mod tests {
 
         let _clean_home = IsolatedHome::new();
         let clean = tmpdir();
-        sweep(&clean, vec![r], false, false).unwrap();
+        sweep(&clean, vec![r], false).unwrap();
         assert_eq!(resumed_docs, all_docs(&clean));
     }
 
@@ -10599,7 +10505,7 @@ mod tests {
             .collect();
         std::fs::write(&path, &body).unwrap();
         let r = sref("edited", "edited", path.to_string_lossy().into_owned());
-        sweep(&dir, vec![r.clone()], false, false).unwrap();
+        sweep(&dir, vec![r.clone()], false).unwrap();
         let head = cv_core::resume::MarkTable::load().get(&r).unwrap().clone();
         let at = body.find("zqoldone").unwrap() as u64;
         assert!(
@@ -10612,7 +10518,7 @@ mod tests {
         bump_mtime(path.to_str().unwrap());
         assert!(head.prefix.holds(&path), "sampled mark cannot detect this edit");
 
-        let swept = sweep(&dir, vec![r], false, false).unwrap();
+        let swept = sweep(&dir, vec![r], false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (1, 0));
         assert!(text_search(&dir, "zqoldone", 10).unwrap().is_empty());
         assert_eq!(text_search(&dir, "zqnewone", 10).unwrap().len(), 1);
@@ -10628,7 +10534,7 @@ mod tests {
         let fleet = resumable_fleet(&sdir, 3);
         let refs: Vec<_> = fleet.iter().map(|(r, _)| r.clone()).collect();
         write_heads(&fleet, 1, 2);
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         let marks = cv_core::resume::MarkTable::load();
         let head = |i: usize| marks.get(&refs[i]).unwrap().clone();
 
@@ -10657,7 +10563,7 @@ mod tests {
             mark: Some((other, cp)),
         }]);
 
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (3, 0));
         let words = some_words(&refs);
         assert_eq!(observe(&dir, &refs, &words), whole_sweep(&refs, &words));
@@ -10672,11 +10578,11 @@ mod tests {
             cv_core::Harness::Claude,
             write_claude(&home.home, "warm", "zqwarm"),
         )];
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         let before = observe(&dir, &refs, &["zqwarm".into()]);
         let (index, _) = open_or_create(&dir).unwrap();
         let _writer_lock = open_writer(&index, 15_000_000).unwrap();
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!(
             (
                 swept.changed,
@@ -10699,15 +10605,15 @@ mod tests {
             .into_iter()
             .map(|id| sref(id, id, write_claude(&home.home, id, "zqseed initial text")))
             .collect();
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         append_claude(refs[0].path.to_str().unwrap(), "grow", 3, "zqappended");
         let (index, _) = open_or_create(&dir).unwrap();
         let writer_lock = open_writer(&index, 15_000_000).unwrap();
-        let err = sweep(&dir, refs.clone(), false, false).err().expect("writer is held");
+        let err = sweep(&dir, refs.clone(), false).err().expect("writer is held");
         assert!(format!("{err:?}").contains("LockBusy"), "{err:?}");
         drop(writer_lock);
 
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 1, 0));
         let words = vec!["zqseed".into(), "zqappended".into()];
         assert_eq!(observe(&dir, &refs, &words), whole_sweep(&refs, &words));
@@ -10722,7 +10628,7 @@ mod tests {
             cv_core::Harness::Claude,
             write_claude(&home.home, "warm", "zqwarm"),
         )];
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         write_claude(&home.home, "warm", "zqchanged warm source");
         let (index, f) = open_or_create(&dir).unwrap();
         let planner = SweepPlanner {
@@ -10731,7 +10637,6 @@ mod tests {
             dir: &dir,
             refs: &refs,
             rebuild: false,
-            subagents: false,
             rebuilt: &HashSet::new(),
             prune_missing: true,
             background: false,
@@ -10756,7 +10661,7 @@ mod tests {
         assert_eq!(replacement.jobs.len(), 1);
         assert_eq!(replacement.missing, ["vanished"]);
         drop(writer);
-        let swept = sweep(&dir, refs, false, false).unwrap();
+        let swept = sweep(&dir, refs, false).unwrap();
         assert_eq!((swept.changed, swept.removed), (1, 1));
     }
 
@@ -10769,7 +10674,7 @@ mod tests {
             cv_core::Harness::Claude,
             write_claude(&home.home, "warm", "zqwarm"),
         )];
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         let (index, f) = open_or_create(&dir).unwrap();
         {
             let mut writer = open_writer(&index, 15_000_000).unwrap();
@@ -10784,7 +10689,7 @@ mod tests {
         }
         assert!(index.searchable_segment_ids().unwrap().len() >= TIER_FANOUT);
         let before = observe(&dir, &refs, &["zqwarm".into(), "zqpending".into()]);
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((swept.changed, swept.removed, swept.errors), (0, 0, 0));
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
         assert_eq!(observe(&dir, &refs, &["zqwarm".into(), "zqpending".into()]), before);
@@ -10807,12 +10712,12 @@ mod tests {
             let path = write_claude(&home.home, &id, "zqwarm common body");
             refs.push(cv_core::SessionRef::new(id, cv_core::Harness::Claude, path));
         }
-        assert_eq!(sweep(&dir, refs.clone(), false, false).unwrap().changed, refs.len());
+        assert_eq!(sweep(&dir, refs.clone(), false).unwrap().changed, refs.len());
         let expected = (!cpu).then(|| observe(&dir, &refs, &["zqwarm".into()]));
         let meta_before = std::fs::read(dir.join("meta.json")).unwrap();
         let started = std::time::Instant::now();
         for _ in 0..runs {
-            let result = sweep(&dir, refs.clone(), false, false).unwrap();
+            let result = sweep(&dir, refs.clone(), false).unwrap();
             assert_eq!(
                 (
                     result.changed,
@@ -11288,7 +11193,7 @@ mod tests {
         let p = write_claude_msgs(&sdir, "grow", &msgs);
         let other = write_claude(&sdir, "other", "alpha only here");
         let refs = vec![sref("grow", "one", p.clone()), sref("other", "two", other)];
-        sweep(&dir, refs.clone(), false, false).unwrap();
+        sweep(&dir, refs.clone(), false).unwrap();
         let mark = cv_core::resume::MarkTable::load()
             .get(&refs[0])
             .cloned()
@@ -11330,7 +11235,7 @@ mod tests {
             "{note}"
         );
         // Nothing was written: the sweep still finds the session stale and resumes it.
-        let swept = sweep(&dir, refs.clone(), false, false).unwrap();
+        let swept = sweep(&dir, refs.clone(), false).unwrap();
         assert_eq!((swept.changed, swept.resumed), (1, 1));
         let (_, suffix) = suffix_search(&dir, "zanzibar", LiveRead::All, &refs);
         assert_eq!(suffix.stale, 0);
@@ -11503,7 +11408,7 @@ mod tests {
         let hard = links.join("hard.jsonl");
         std::fs::hard_link(&p, &hard).unwrap();
         let indexed = sref("grow", "one", p.clone());
-        sweep(&dir, vec![indexed.clone()], false, false).unwrap();
+        sweep(&dir, vec![indexed.clone()], false).unwrap();
         let mark = cv_core::resume::MarkTable::load()
             .get(&indexed)
             .cloned()
@@ -11557,58 +11462,47 @@ mod tests {
         let r2 = sref("s2", "two", p2);
 
         // No index at all → unmeasurable → the caller runs.
-        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r1), false), None);
+        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r1)), None);
 
         index_refs(&dir, &[r1.clone(), r2.clone()], false).unwrap();
         assert_eq!(
-            pass_needed_over(&dir, &[r1.clone(), r2.clone()], false),
+            pass_needed_over(&dir, &[r1.clone(), r2.clone()]),
             Some(false),
             "a measured-quiet window must skip the pass"
         );
 
         // Removal: an indexed id the corpus no longer reports is reap work.
-        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r1), false), Some(true));
+        assert_eq!(pass_needed_over(&dir, std::slice::from_ref(&r1)), Some(true));
 
         // Arrival: a live session no pass has stamped is work.
         index_refs(&dir, std::slice::from_ref(&r1), false).unwrap();
-        assert_eq!(pass_needed_over(&dir, &[r1.clone(), r2.clone()], false), Some(true));
+        assert_eq!(pass_needed_over(&dir, &[r1.clone(), r2.clone()]), Some(true));
 
         // Growth: an appended transcript's signature no longer matches its stamp.
         index_refs(&dir, &[r1.clone(), r2.clone()], false).unwrap();
         append_claude(&p, "s1", 1, "gamma appended");
-        assert_eq!(pass_needed_over(&dir, &[r1.clone(), r2.clone()], false), Some(true));
+        assert_eq!(pass_needed_over(&dir, &[r1.clone(), r2.clone()]), Some(true));
 
         // Caught up again → quiet.
         index_refs_incremental(&dir, &[r1.clone(), r2.clone()]).unwrap();
-        assert_eq!(pass_needed_over(&dir, &[r1, r2], false), Some(false));
+        assert_eq!(pass_needed_over(&dir, &[r1, r2]), Some(false));
     }
 
     #[test]
-    fn pass_needed_folded_drift_counts_only_for_forest_passes() {
+    fn pass_needed_sees_a_sub_agent_grow_and_another_appear() {
         let _home = IsolatedHome::new();
-        let dir = tmpdir();
-        let sdir = tmpdir();
+        let (dir, sdir) = (tmpdir(), tmpdir());
         let parent = write_claude(&sdir, "parent1", "alpha parent");
         let agent = write_subagent(&parent, "agent1", "alpha child");
-        let refs = vec![sref("parent1", "one", parent)];
-
+        let refs = vec![sref("parent1", "one", parent.clone())];
         index_refs_with_subagents(&dir, &refs, false).unwrap();
-        assert_eq!(pass_needed_over(&dir, &refs, true), Some(false));
-        assert_eq!(pass_needed_over(&dir, &refs, false), Some(false));
-
-        // Grow only the folded transcript.
+        assert_eq!(pass_needed_over(&dir, &refs), Some(false));
         append_claude(agent.to_str().unwrap(), "agent-agent1", 1, "beta child growth");
-
-        assert_eq!(
-            pass_needed_over(&dir, &refs, false),
-            Some(false),
-            "a plain pass leaves folded docs alone — their drift is not its work"
-        );
-        assert_eq!(
-            pass_needed_over(&dir, &refs, true),
-            Some(true),
-            "a forest pass owns folded docs — their drift must open the gate"
-        );
+        assert_eq!(pass_needed_over(&dir, &refs), Some(true));
+        sweep(&dir, refs.clone(), false).unwrap();
+        assert_eq!(pass_needed_over(&dir, &refs), Some(false));
+        write_subagent(&parent, "agent2", "gamma child");
+        assert_eq!(pass_needed_over(&dir, &refs), Some(true));
     }
 
     #[test]
@@ -11624,13 +11518,13 @@ mod tests {
         let p_old = write_claude(&sdir, "s1dup", "different, older copy");
         let mut dup = sref("s1", "one", p_old);
         dup.updated_at = chrono::DateTime::from_timestamp(0, 0);
-        assert_eq!(pass_needed_over(&dir, &[r1.clone(), dup], false), Some(false));
+        assert_eq!(pass_needed_over(&dir, &[r1.clone(), dup]), Some(false));
 
         // A newer duplicate wins preference → its file is the session now → drift.
         let p_new = write_claude(&sdir, "s1new", "newer copy content");
         let mut dup = sref("s1", "one", p_new);
         dup.updated_at = chrono::DateTime::from_timestamp(3, 0);
-        assert_eq!(pass_needed_over(&dir, &[r1, dup], false), Some(true));
+        assert_eq!(pass_needed_over(&dir, &[r1, dup]), Some(true));
     }
 
     #[test]
@@ -11641,9 +11535,9 @@ mod tests {
         let p = write_claude(&sdir, "s1", "alpha derived gate");
         let r1 = sref("s1", "one", p);
 
-        sweep(&dir, vec![r1.clone()], false, false).unwrap();
+        sweep(&dir, vec![r1.clone()], false).unwrap();
         assert_eq!(
-            pass_needed_with_catalog(&dir, std::slice::from_ref(&r1), false, true),
+            pass_needed_with_catalog(&dir, std::slice::from_ref(&r1), true),
             Some(false)
         );
 
@@ -11653,7 +11547,7 @@ mod tests {
             .unwrap();
         drop(conn);
         assert_eq!(
-            pass_needed_with_catalog(&dir, std::slice::from_ref(&r1), false, true),
+            pass_needed_with_catalog(&dir, std::slice::from_ref(&r1), true),
             Some(true),
             "wiped SQLite event baselines must trigger pass_needed"
         );
@@ -11672,7 +11566,7 @@ mod tests {
         let p_same = PathBuf::from(write_claude(&mnt_same, "s-same", "samevoltoken"));
         let p_vol = PathBuf::from(write_claude(&mnt_vol, "s-vol", "unmountedvoltoken"));
 
-        let (initial, refs) = sweep_all(&dir, false, false, false).unwrap();
+        let (initial, refs) = sweep_all(&dir, false, false).unwrap();
         assert_eq!(initial.total, 2);
         let r_vol = refs.iter().find(|r| r.id == "s-vol").unwrap().clone();
 
@@ -11689,7 +11583,7 @@ mod tests {
         std::fs::remove_file(&p_same).unwrap();
         std::fs::remove_file(&p_vol).unwrap();
 
-        let (swept, after_refs) = sweep_all(&dir, false, false, false).unwrap();
+        let (swept, after_refs) = sweep_all(&dir, false, false).unwrap();
         assert!(after_refs.is_empty());
         assert_eq!(swept.removed, 1, "same-device removal must reap");
         assert_eq!(swept.absent.len(), 1, "unmounted mount-point must be retained");

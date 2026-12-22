@@ -373,16 +373,15 @@ fn batch_search(filter: cv_search::SearchFilter<'_>, limit: usize) -> Result<()>
     Ok(())
 }
 
-/// A note in the CLI's words. The sub-agent miss is prose for the table only.
-fn note_line(note: &Note) -> Option<String> {
+/// A note in the CLI's words.
+fn note_line(note: &Note) -> String {
     match note {
-        Note::Stale(s) => Some(format!("(note: {s})")),
-        Note::Live(s) => Some(format!("(live: {s})")),
-        Note::SnippetsUnavailable(e) => Some(format!(
-            "(note: live snippets unavailable ({e}); showing indexed previews)"
-        )),
-        Note::Unscanned(s) => Some(format!("(note: {s})")),
-        Note::NoSubagents => None,
+        Note::Stale(s) => format!("(note: {s})"),
+        Note::Live(s) => format!("(live: {s})"),
+        Note::SnippetsUnavailable(e) => {
+            format!("(note: live snippets unavailable ({e}); showing indexed previews)")
+        }
+        Note::Unscanned(s) => format!("(note: {s})"),
     }
 }
 
@@ -425,7 +424,7 @@ fn render(
         total,
     } = found;
     if json {
-        for line in notes.iter().filter_map(note_line) {
+        for line in notes.iter().map(note_line) {
             eprintln!("{line}");
         }
         let stdout = std::io::stdout();
@@ -442,16 +441,8 @@ fn render(
     }
     if hits.is_empty() && source != Source::Live {
         println!("no matches for {query:?} in the index");
-        // The likely reasons a recent conversation isn't findable: the index has fallen behind, or
-        // the wanted text lives in a *sub-agent* transcript the default index doesn't fold in.
-        for note in &notes {
-            match note {
-                Note::NoSubagents => println!(
-                    "(note: sub-agent transcripts aren't searched yet — rebuild with \
-                     `cv index --subagents` to include the Agent/Workflow lanes)"
-                ),
-                other => println!("{}", note_line(other).unwrap_or_default()),
-            }
+        for line in notes.iter().map(note_line) {
+            println!("{line}");
         }
         if stats {
             eprintln!("{}", work_line(&work));
@@ -477,7 +468,7 @@ fn render(
             .or(h.created_at)
             .and_then(|t| crate::util::fmt_local_ts(t, "%Y-%m-%d"))
             .unwrap_or_else(|| "----------".into());
-        // A folded-in sub-agent hit (`cv index --subagents`): its own id is `agent-<hex>`, so a
+        // A folded-in sub-agent hit: its own id is `agent-<hex>`, so a
         // bare `short_id` would render the shared `agent-` prefix, useless for drill-in. Show the
         // bare agent id (what `cv show <id>` resolves) and tag the row with its parent + workflow so
         // the reader sees it's a lane, not a top-level session.
@@ -501,7 +492,7 @@ fn render(
     }
     // The disclosure on the hit path: a stale index may be missing the rows the query would have
     // caught, and a hit list that doesn't say so reads as complete.
-    for line in notes.iter().filter_map(note_line) {
+    for line in notes.iter().map(note_line) {
         println!("{line}");
     }
     if stats {
@@ -569,7 +560,6 @@ fn write_json_rows_with_authority<T>(
 
 pub(crate) fn cmd_index(
     rebuild: bool,
-    subagents: bool,
     if_changed: bool,
     strict: bool,
     threads: Option<usize>,
@@ -584,9 +574,9 @@ pub(crate) fn cmd_index(
         if if_changed && !rebuild {
             // The timer gate: a stat-only probe (catalog inventory + one stat per session + the
             // index's own stamps) answers whether a pass would find work at all.
-            let fts_need = cv_search::fts::pass_needed(&dir, subagents);
+            let fts_need = cv_search::fts::pass_needed(&dir);
             trigram_need = if exact {
-                cv_search::trigram::pass_needed(&trigram_dir, subagents)
+                cv_search::trigram::pass_needed(&trigram_dir)
             } else {
                 Some(false)
             };
@@ -617,7 +607,7 @@ pub(crate) fn cmd_index(
             }
         }
         if exact && (!if_changed || rebuild || trigram_need != Some(false)) {
-            let (synced, _) = cv_search::trigram::sync_all(&trigram_dir, rebuild, subagents, strict)?;
+            let (synced, _) = cv_search::trigram::sync_all(&trigram_dir, rebuild, strict)?;
             eprintln!(
                 "trigram: {} indexed, {} unchanged, {} unreadable",
                 synced.indexed,
@@ -626,22 +616,13 @@ pub(crate) fn cmd_index(
             );
         }
 
-        eprintln!(
-            "✦ {} full-text index{}…",
-            if rebuild { "rebuilding" } else { "updating" },
-            if subagents { " (+ sub-agent forest)" } else { "" }
-        );
-        let (indexed, _refs) = cv_search::index_all(None, rebuild, subagents, strict)?;
+        eprintln!("✦ {} full-text index…", if rebuild { "rebuilding" } else { "updating" });
+        let (indexed, _refs) = cv_search::index_all(None, rebuild, strict)?;
         if !json {
             println!(
-                "indexed {} top-level session(s) → {}{}",
+                "indexed {} top-level session(s) and their sub-agents → {}",
                 indexed.total,
-                dir.display(),
-                if subagents {
-                    " (sub-agent transcripts folded in)"
-                } else {
-                    ""
-                }
+                dir.display()
             );
         }
         if json {
@@ -754,7 +735,7 @@ mod tests {
                 "message": {"role": "user", "content": "error: std::io::Error in ~/dev/x:123"}
             })],
         );
-        cv_search::index_all(None, true, false, false).unwrap();
+        cv_search::index_all(None, true, false).unwrap();
 
         let searcher = cv_search::Searcher;
         // `--cwd proj-alpha` narrows from 3 matching sessions to the 2 alpha sessions.
