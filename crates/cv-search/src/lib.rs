@@ -54,6 +54,10 @@ pub struct Hit {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub workflow: Option<String>,
+    /// How many more of its session's sub-agents matched: a session and its sub-agents are one hit,
+    /// the best of them. `None` when nothing looked (a live scan reads no sub-agents).
+    #[serde(default)]
+    pub more_agents: Option<usize>,
     /// A live scan's hit is the discovered session itself; its row is exact, scoreless and never
     /// a sub-agent.
     #[serde(skip)]
@@ -76,6 +80,7 @@ impl From<cv_core::scan::LiveHit> for Hit {
             parent_id: None,
             agent_id: None,
             workflow: None,
+            more_agents: None,
             session: Some(r),
         }
     }
@@ -85,7 +90,8 @@ impl From<cv_core::scan::LiveHit> for Hit {
 /// its score and provenance, or the live scan's exact row ([`cv_core::rows::live_search_row`]).
 pub fn row(hit: &Hit, context: &cv_core::rows::SearchRowContext) -> serde_json::Value {
     if let Some(session) = &hit.session {
-        return cv_core::rows::live_search_row(session, hit.title.as_deref().unwrap_or_default(), &hit.snippet);
+        let title = hit.title.as_deref().unwrap_or_default();
+        return cv_core::rows::live_search_row(session, title, &hit.snippet, hit.more_agents);
     }
     let mut row = cv_core::rows::SearchRow {
         id: hit.session_key.as_deref().unwrap_or(&hit.id),
@@ -99,6 +105,7 @@ pub fn row(hit: &Hit, context: &cv_core::rows::SearchRowContext) -> serde_json::
         agent_id: hit.agent_id.as_deref(),
         parent_id: hit.parent_id.as_deref(),
         workflow: hit.workflow.as_deref(),
+        more_agents: hit.more_agents,
     }
     .to_json_with(context);
     row["id"] = hit.id.clone().into();
@@ -110,6 +117,14 @@ pub fn row(hit: &Hit, context: &cv_core::rows::SearchRowContext) -> serde_json::
 
 fn native_id(selector: &str) -> &str {
     cv_core::SessionKey::split_selector(selector).map_or(selector, |(id, _)| id)
+}
+
+/// The selector of session `id`, named by a session of the profile `selector` is in.
+pub(crate) fn in_profile_of(selector: &str, id: &str) -> String {
+    match cv_core::SessionKey::split_selector(selector) {
+        Some((_, profile)) if cv_core::SessionKey::split_selector(id).is_none() => format!("{id}@{profile}"),
+        _ => id.to_owned(),
+    }
 }
 
 /// Which path answers a search: the index (authoritative; an empty result is "no match") or a live
@@ -182,7 +197,8 @@ pub struct Found {
     pub hits: Vec<Hit>,
     pub source: Source,
     pub notes: Vec<Note>,
-    /// How many sessions matched in all; `hits` are the first `limit` of them.
+    /// How many sessions matched in all ([`SearchFilter::each_agent`]); `hits` are the first
+    /// `limit` of them.
     pub total: usize,
 }
 
@@ -608,6 +624,9 @@ pub struct SearchFilter<'a> {
     pub cwd: Option<&'a str>,
     /// Which text a full-text or trigram query matches.
     pub scope: Scope,
+    /// Every sub-agent is a hit of its own. Otherwise a session and its sub-agents are one hit,
+    /// the best of them ([`Hit::more_agents`]), and `total` counts sessions.
+    pub each_agent: bool,
 }
 
 /// Which of a session's text a full-text query matches. A session's own exchange by default:
@@ -685,10 +704,7 @@ fn chain_parent(id: &str, r: Option<&cv_core::SessionRef>, heads: bool) -> Optio
         .filter(|r| heads || cv_core::custody::is_pack_ref(r))
         .and_then(cv_core::SessionRef::derived_from)
         .or_else(|| cv_core::lineage::state_derived_from(id))?;
-    Some(match cv_core::SessionKey::split_selector(id) {
-        Some((_, profile)) if cv_core::SessionKey::split_selector(&parent).is_none() => format!("{parent}@{profile}"),
-        _ => parent,
-    })
+    Some(in_profile_of(id, &parent))
 }
 
 /// Collapse connected derived-session chains (`distill`, `splice`, `rewind`, `port`, `continues`)
@@ -753,6 +769,14 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, read: LiveRead) -> (Vec<Hit>, Vec<cv_
         })
         .collect();
 
+    let more_agents: std::collections::HashMap<(String, String), usize> = hits
+        .iter()
+        .filter(|h| h.agent_id.is_none())
+        .filter_map(|h| {
+            let key = h.session_key.as_ref().unwrap_or(&h.id).clone();
+            Some(((h.harness.clone(), key), h.more_agents?))
+        })
+        .collect();
     let indexed: Vec<(usize, Hit)> = hits.into_iter().enumerate().collect();
     let (kept, collapsed) = cv_core::lineage::collapse_derived_chains_with_lookup(
         indexed,
@@ -775,7 +799,22 @@ pub fn collapse_hit_chains(hits: Vec<Hit>, read: LiveRead) -> (Vec<Hit>, Vec<cv_
             chain_parent(pid, reference.as_ref(), heads)
         },
     );
-    (kept.into_iter().map(|(_, h)| h).collect(), collapsed)
+    let mut kept: Vec<Hit> = kept.into_iter().map(|(_, h)| h).collect();
+    // The sub-agents of a dropped copy count with the one kept.
+    for copy in &collapsed {
+        let Some(more) = more_agents.get(&(copy.harness.clone(), copy.dropped_id.clone())) else {
+            continue;
+        };
+        let is_kept = |h: &&mut Hit| {
+            h.agent_id.is_none()
+                && h.harness == copy.harness
+                && *h.session_key.as_ref().unwrap_or(&h.id) == copy.kept_id
+        };
+        if let Some(hit) = kept.iter_mut().find(is_kept) {
+            *hit.more_agents.get_or_insert(0) += more;
+        }
+    }
+    (kept, collapsed)
 }
 
 /// Apply [`collapse_hit_chains`] (unless `all` is set) and truncate `found` to `limit`, adjusting
@@ -866,6 +905,7 @@ mod tests {
             agent_id: None,
             parent_id: None,
             workflow: None,
+            more_agents: None,
             session: Some({
                 let mut r = cv_core::SessionRef::new(id, cv_core::Harness::Claude, dir.join(format!("{id}.jsonl")));
                 r.message_count = Some(msgs);
@@ -901,8 +941,12 @@ mod tests {
             "index-only lineage triggered discovery"
         );
 
+        let with_agents = |id, msgs, more| Hit {
+            more_agents: Some(more),
+            ..make_hit(id, msgs)
+        };
         let mut found = Found {
-            hits: vec![make_hit("child-copy", 2), make_hit("root-orig", 12)],
+            hits: vec![with_agents("child-copy", 2, 3), with_agents("root-orig", 12, 1)],
             total: 2,
             source: Source::Index,
             notes: Vec::new(),
@@ -911,6 +955,7 @@ mod tests {
         assert_eq!(found.total, 1);
         assert_eq!(found.hits.len(), 1);
         assert_eq!(found.hits[0].id, "root-orig");
+        assert_eq!(found.hits[0].more_agents, Some(4));
 
         std::fs::remove_dir_all(&dir).ok();
     }

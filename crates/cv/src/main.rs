@@ -292,8 +292,9 @@ enum Cmd {
         /// checks. Filters and stored previews describe indexed revisions.
         #[arg(long, conflicts_with_all = ["scan", "exact", "filter_query", "live_bytes", "all"])]
         batch: bool,
-        /// Include derived fold, splice, distill, and rewind copies instead of collapsing each
-        /// chain to its fullest session.
+        /// List every match on its own: each sub-agent, which otherwise shares one hit with the
+        /// session that started it, and derived fold, splice, distill, and rewind copies, which
+        /// otherwise collapse to their fullest session.
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -332,8 +333,9 @@ enum Cmd {
         /// Emit `{"hits": [...], "total": M}` instead of the table — the same hits in the same
         /// order (--harness/--cwd/-q/--limit respected), each a session row (`id, harness,
         /// path, cwd, title, created_at, updated_at, message_count, size_bytes`) plus `score`, `snippet`,
-        /// and the sub-agent provenance `agent_id`/`parent_id`/`workflow`; `total` counts every
-        /// session that matched. Nothing else goes to stdout.
+        /// the sub-agent provenance `agent_id`/`parent_id`/`workflow`, and `more_agents`, how many
+        /// more of the session's sub-agents matched; `total` counts every session that matched,
+        /// a sub-agent's as its session's (with --all, each). Nothing else goes to stdout.
         #[arg(long)]
         json: bool,
         /// Report per-query logical read accounting (`basis = "logical_app_reads"`, index docs

@@ -81,6 +81,8 @@ pub struct SearchRow<'a> {
     pub agent_id: Option<&'a str>,
     pub parent_id: Option<&'a str>,
     pub workflow: Option<&'a str>,
+    /// How many more sub-agents of the hit's session matched; `None` when nothing looked.
+    pub more_agents: Option<usize>,
 }
 
 /// One search-response enrichment operation. Reuses catalog initialization and the exact-ID
@@ -187,13 +189,14 @@ impl SearchRow<'_> {
         map.insert("agent_id".into(), json!(self.agent_id));
         map.insert("parent_id".into(), json!(self.parent_id));
         map.insert("workflow".into(), json!(self.workflow));
+        map.insert("more_agents".into(), json!(self.more_agents));
         Value::Object(map)
     }
 }
 
 /// The live-scan twin of [`SearchRow::to_json`]: the ref is in hand, so the row is exact; a live
 /// scan has no score and never walks sub-agents (provenance is null).
-pub fn live_search_row(r: &SessionRef, title: &str, snippet: &str) -> Value {
+pub fn live_search_row(r: &SessionRef, title: &str, snippet: &str, more_agents: Option<usize>) -> Value {
     let mut probe = crate::source::Probe::default();
     let (size, store) = ref_sizes(&mut probe, r);
     let mut row = session_row_with_store(r, size, store);
@@ -204,6 +207,7 @@ pub fn live_search_row(r: &SessionRef, title: &str, snippet: &str) -> Value {
     obj.insert("agent_id".into(), Value::Null);
     obj.insert("parent_id".into(), Value::Null);
     obj.insert("workflow".into(), Value::Null);
+    obj.insert("more_agents".into(), json!(more_agents));
     row
 }
 
@@ -310,9 +314,9 @@ pub fn subagent_row(s: &crate::AgentRef, size_bytes: Option<u64>) -> Value {
 }
 
 /// The keys a §3 search row carries, in order: the session row plus what the search contributed.
-pub const SEARCH_ROW_KEYS: [&str; SESSION_ROW_KEYS.len() + 5] = joined(
+pub const SEARCH_ROW_KEYS: [&str; SESSION_ROW_KEYS.len() + 6] = joined(
     &SESSION_ROW_KEYS,
-    &["score", "snippet", "agent_id", "parent_id", "workflow"],
+    &["score", "snippet", "agent_id", "parent_id", "workflow", "more_agents"],
 );
 
 #[cfg(test)]
@@ -407,6 +411,7 @@ mod tests {
             agent_id: Some("deadbeef"),
             parent_id: Some("parent"),
             workflow: Some("wf_1"),
+            more_agents: Some(2),
         }
         .to_json_with(&SearchRowContext::new());
         let keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
@@ -416,7 +421,7 @@ mod tests {
         assert_eq!(row["agent_id"], "deadbeef");
 
         // The live-scan twin: same keys, explicit nulls where a live scan knows nothing.
-        let live = live_search_row(&a_ref(), "titled", "snip");
+        let live = live_search_row(&a_ref(), "titled", "snip", None);
         let keys: Vec<&str> = live.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, SEARCH_ROW_KEYS, "live rows are the same shape");
         assert!(live["score"].is_null());

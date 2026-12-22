@@ -232,6 +232,7 @@ class CvSessionList extends HTMLElement {
     row.agent_id = r.agent_id ?? null;
     row.parent_id = r.parent_id ?? null;
     row.workflow = r.workflow ?? null;
+    row.more_agents = r.more_agents ?? null;
     // A search hit may know a count the stub does not, and vice versa — keep whichever exists.
     if (row.message_count == null && r.message_count != null) row.message_count = r.message_count;
     return row;
@@ -503,7 +504,10 @@ class CvSessionList extends HTMLElement {
     const when = fmtTime(s.updated_at || s.created_at);
     const count = msgCount(s);
     const cwd = s.cwd ? `<span class="row-cwd" title="${esc(s.cwd)}">${esc(shortPath(s.cwd))}</span>` : "";
-    const agent = s.agent_id ? `<span class="row-agent" title="sub-agent of ${esc(s.parent_id || "?")}">sub-agent</span>` : "";
+    const more = s.more_agents ? ` +${s.more_agents}` : "";
+    const agent = s.agent_id
+      ? `<span class="row-agent" title="sub-agent of ${esc(s.parent_id || "?")}${more && `;${more} more match`}">sub-agent${more}</span>`
+      : more && `<span class="row-agent" title="${s.more_agents} of its sub-agents match">sub-agents${more}</span>`;
     const snippet = s.snippet
       ? `<div class="row-snippet">${this._markup(s.snippet)}</div>` : "";
     return `

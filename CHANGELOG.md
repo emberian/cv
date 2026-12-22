@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best match; `more_agents` counts the others, `--all` lists each.
 - Devin discovery counts turns and finds child sessions with bounded memory when a message or its metadata occupies a large SQLite cell.
 - Hermes keeps replay detection exact while bounding the memory used by consecutive large prompts.
 - Large SQLite cells spill directly to disk during capture, keeping doctor metadata inspection within its heap budget.

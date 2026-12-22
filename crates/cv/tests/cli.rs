@@ -359,6 +359,37 @@ fn search_fallback_messaging_and_index_path() {
     assert!(out.contains("no matches"), "{out}");
 }
 
+/// A session and its sub-agents are one row, naming the best match and counting the others, on the
+/// terminal, in `--json` and in `--batch`; `--all` lists each.
+#[test]
+fn search_shows_a_session_and_its_sub_agents_as_one_hit() {
+    let w = World::new("searchagents");
+    standard_corpus(&w);
+    let sub = w.proj.join("alphasess/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    for n in 1..=3 {
+        let record = serde_json::json!({"type": "user", "isSidechain": true, "sessionId": "alphasess",
+            "agentId": format!("abc{n}"), "uuid": format!("u{n}"), "cwd": "/work/proj",
+            "timestamp": "2026-06-01T10:00:00Z",
+            "message": {"role": "user", "content": "zebrafish zebrafish"}});
+        std::fs::write(sub.join(format!("agent-abc{n}.jsonl")), format!("{record}\n")).unwrap();
+    }
+    w.cv_ok(&["index"]);
+
+    let (out, _) = w.cv_ok(&["search", "zebrafish"]);
+    assert!(out.contains("sub-agent of alphases, 2 more match"), "{out}");
+    assert!(out.contains("1 of 1 matches; --all lists each sub-agent"), "{out}");
+    let (rows, total) = search_json(&w.cv_ok(&["search", "zebrafish", "--json"]).0);
+    assert_eq!((rows.len(), total), (1, 1));
+    assert_eq!(
+        (&rows[0]["agent_id"], &rows[0]["more_agents"]),
+        (&"abc1".into(), &2.into())
+    );
+
+    let (out, _) = w.cv_ok(&["search", "zebrafish", "--all"]);
+    assert!(out.contains("4 of 4 matches\n") && !out.contains("more match"), "{out}");
+}
+
 #[test]
 fn search_json_emits_machine_readable_hits() {
     let w = World::new("searchjson");
@@ -757,8 +788,8 @@ fn search_batch_exposes_bounded_logical_work_without_rediscovery_or_source_reads
     assert_eq!(rows[1]["work"]["index_docs_examined"], narrow_examined);
     assert_eq!(rows[1]["work"]["setup_micros"], 0);
     assert!(
-        (1..=4).contains(&narrow_examined),
-        "narrow match should examine only matching posting + winner metadata docs, got {narrow_examined}: {}",
+        (1..=5).contains(&narrow_examined),
+        "a narrow match examines its matching docs (to rank and to count) and the winner's metadata, got {narrow_examined}: {}",
         rows[0]
     );
 

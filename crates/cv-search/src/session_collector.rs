@@ -2,6 +2,7 @@
 //!
 //! Ranking a session means ranking its best matching chunk. A session outside a segment's
 //! top k cannot enter the global top k: that segment already has k distinct better sessions.
+//! The same holds when a session and its sub-agents are ranked as one ([`TopSessions::parent`]).
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use tantivy::collector::{Collector, SegmentCollector};
@@ -40,8 +41,10 @@ impl<const N: usize> StoredHead<N> {
 /// A document's session id: its first stored field. A document that does not lead with one was
 /// not written by this index's writer, so the index is unusable, not partly readable.
 pub(crate) fn stored_id(store: &StoreReader, doc: DocId, id: Field) -> tantivy::Result<String> {
-    let mut first: StoredHead<1> = store.get(doc)?;
-    match first.fields[0].take() {
+    leading_id(store.get::<StoredHead<1>>(doc)?, doc, id)
+}
+fn leading_id<const N: usize>(mut head: StoredHead<N>, doc: DocId, id: Field) -> tantivy::Result<String> {
+    match head.fields[0].take() {
         Some((field, OwnedValue::Str(value))) if field == id => Ok(value),
         _ => Err(tantivy::TantivyError::InternalError(format!(
             "search index document {doc} does not lead with its session id; rebuild it with `cv index --rebuild`"
@@ -49,11 +52,43 @@ pub(crate) fn stored_id(store: &StoreReader, doc: DocId, id: Field) -> tantivy::
     }
 }
 
+/// The writer's order again: a sub-agent's document names its session within this many fields.
+const TO_PARENT: usize = 11;
+
+/// A document's id and, when `parent` is asked for and the document is a sub-agent's, the session
+/// it is ranked under, in the sub-agent's own profile.
+fn stored_member(
+    store: &StoreReader,
+    doc: DocId,
+    id: Field,
+    parent: Option<Field>,
+) -> tantivy::Result<(String, Option<String>)> {
+    let Some(parent) = parent else {
+        return Ok((stored_id(store, doc, id)?, None));
+    };
+    let head: StoredHead<TO_PARENT> = store.get(doc)?;
+    let root = match head.value(parent) {
+        Some(OwnedValue::Str(root)) => Some(root.clone()),
+        _ => None,
+    };
+    let own = leading_id(head, doc, id)?;
+    let root = root.map(|root| crate::in_profile_of(&own, &root));
+    Ok((own, root))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub score: Score,
     pub id: String,
+    /// The session a sub-agent is ranked under, when the search ranks them as one.
+    pub root: Option<String>,
     pub addr: DocAddress,
+}
+impl Candidate {
+    /// What the candidate competes as: its session, or itself.
+    pub(crate) fn entry(&self) -> &str {
+        self.root.as_deref().unwrap_or(&self.id)
+    }
 }
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
@@ -80,14 +115,14 @@ impl Ord for Candidate {
 struct Winners {
     limit: usize,
     ranked: BTreeSet<Candidate>,
-    by_id: HashMap<String, Candidate>,
+    by_entry: HashMap<String, Candidate>,
 }
 impl Winners {
     fn new(limit: usize) -> Self {
         Self {
             limit,
             ranked: BTreeSet::new(),
-            by_id: HashMap::new(),
+            by_entry: HashMap::new(),
         }
     }
     fn competitive_score(&self, score: Score) -> bool {
@@ -102,7 +137,7 @@ impl Winners {
         if self.limit == 0 {
             return;
         }
-        if let Some(previous) = self.by_id.get(&candidate.id) {
+        if let Some(previous) = self.by_entry.get(candidate.entry()) {
             if candidate >= *previous {
                 return;
             }
@@ -112,9 +147,9 @@ impl Winners {
                 return;
             }
             let evicted = self.ranked.pop_last().unwrap();
-            self.by_id.remove(&evicted.id);
+            self.by_entry.remove(evicted.entry());
         }
-        self.by_id.insert(candidate.id.clone(), candidate.clone());
+        self.by_entry.insert(candidate.entry().to_owned(), candidate.clone());
         self.ranked.insert(candidate);
     }
     fn threshold(&self) -> Score {
@@ -142,6 +177,8 @@ pub(crate) struct TopSessions {
     #[cfg(test)]
     /// Competitive stored identity requests; excludes filter and metadata lookups.
     pub(crate) stored_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Rank a session and its sub-agents, whose documents name it in this field, as one.
+    pub(crate) parent: Option<Field>,
     id: Field,
     limit: usize,
 }
@@ -150,6 +187,7 @@ impl TopSessions {
         Self {
             id,
             limit,
+            parent: None,
             filter: None,
             examined: None,
             #[cfg(test)]
@@ -171,6 +209,7 @@ impl Collector for TopSessions {
             stored_reads: self.stored_reads.clone(),
             filter_cache: HashMap::new(),
             id: self.id,
+            parent: self.parent,
             ordinal,
             store: segment.get_store_reader(1)?,
             winners: Winners::new(self.limit),
@@ -224,6 +263,7 @@ pub(crate) struct SessionSegment {
     filter: Option<SessionFilter>,
     filter_cache: HashMap<String, bool>,
     id: Field,
+    parent: Option<Field>,
     ordinal: u32,
     store: StoreReader,
     winners: Winners,
@@ -231,26 +271,23 @@ pub(crate) struct SessionSegment {
 }
 #[cfg(not(test))]
 impl SessionSegment {
-    fn identity(&self, doc: DocId) -> tantivy::Result<String> {
-        stored_id(&self.store, doc, self.id)
+    fn identity(&self, doc: DocId) -> tantivy::Result<(String, Option<String>)> {
+        stored_member(&self.store, doc, self.id, self.parent)
     }
 }
 #[cfg(test)]
 impl SessionSegment {
-    fn identity(&self, doc: DocId) -> tantivy::Result<String> {
+    fn identity(&self, doc: DocId) -> tantivy::Result<(String, Option<String>)> {
         if let Some(reads) = &self.stored_reads {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if self.full_documents {
             use tantivy::schema::Value;
             let stored = self.store.get::<tantivy::TantivyDocument>(doc)?;
-            Ok(stored
-                .get_first(self.id)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned())
+            let id = stored.get_first(self.id).and_then(|v| v.as_str()).unwrap_or_default();
+            Ok((id.to_owned(), None))
         } else {
-            stored_id(&self.store, doc, self.id)
+            stored_member(&self.store, doc, self.id, self.parent)
         }
     }
 }
@@ -262,7 +299,7 @@ impl SegmentCollector for SessionSegment {
         }
         let identity = self.identity(doc);
         match identity {
-            Ok(id) => {
+            Ok((id, root)) => {
                 if let Some(filter) = &self.filter {
                     let accepted = if let Some(accepted) = self.filter_cache.get(&id) {
                         *accepted
@@ -289,6 +326,7 @@ impl SegmentCollector for SessionSegment {
                 self.winners.insert(Candidate {
                     score,
                     id,
+                    root,
                     addr: DocAddress::new(self.ordinal, doc),
                 });
             }
@@ -304,28 +342,40 @@ impl SegmentCollector for SessionSegment {
     }
 }
 
-/// Membership needs the unique ID set, never a retained address for every matching chunk.
+/// Membership needs the unique ID set, never a retained address for every matching chunk. With
+/// `parent`, each sub-agent's id comes with the session it is ranked under.
 pub(crate) struct SessionIds {
     pub(crate) id: Field,
+    pub(crate) parent: Option<Field>,
     pub(crate) examined: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 impl SessionIds {
     pub(crate) fn new(id: Field) -> Self {
-        Self { id, examined: None }
-    }
-    pub(crate) fn counted(id: Field, examined: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             id,
+            parent: None,
+            examined: None,
+        }
+    }
+    pub(crate) fn counted(
+        id: Field,
+        parent: Option<Field>,
+        examined: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            id,
+            parent,
             examined: Some(examined),
         }
     }
 }
 impl Collector for SessionIds {
-    type Fruit = std::collections::HashSet<String>;
+    type Fruit = HashMap<String, Option<String>>;
     type Child = IdSegment;
     fn for_segment(&self, _: u32, segment: &SegmentReader) -> tantivy::Result<Self::Child> {
         Ok(IdSegment {
             id: self.id,
+            parent: self.parent,
             examined: self.examined.clone(),
             store: segment.get_store_reader(1)?,
             ids: Default::default(),
@@ -336,7 +386,7 @@ impl Collector for SessionIds {
         false
     }
     fn merge_fruits(&self, fruits: Vec<<Self::Child as SegmentCollector>::Fruit>) -> tantivy::Result<Self::Fruit> {
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashMap::new();
         for fruit in fruits {
             ids.extend(fruit?);
         }
@@ -346,13 +396,14 @@ impl Collector for SessionIds {
 
 pub(crate) struct IdSegment {
     id: Field,
+    parent: Option<Field>,
     examined: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     store: StoreReader,
-    ids: std::collections::HashSet<String>,
+    ids: HashMap<String, Option<String>>,
     error: Option<tantivy::TantivyError>,
 }
 impl SegmentCollector for IdSegment {
-    type Fruit = tantivy::Result<std::collections::HashSet<String>>;
+    type Fruit = tantivy::Result<HashMap<String, Option<String>>>;
     fn collect(&mut self, doc: DocId, _: Score) {
         if self.error.is_some() {
             return;
@@ -360,9 +411,9 @@ impl SegmentCollector for IdSegment {
         if let Some(examined) = &self.examined {
             examined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        match stored_id(&self.store, doc, self.id) {
-            Ok(id) => {
-                self.ids.insert(id);
+        match stored_member(&self.store, doc, self.id, self.parent) {
+            Ok((id, root)) => {
+                self.ids.insert(id, root);
             }
             Err(error) => self.error = Some(error),
         }
@@ -418,14 +469,15 @@ mod tests {
         let candidates: Vec<_> = (0..10_000)
             .map(|doc| Candidate {
                 score: ((doc * 31) % 23) as f32,
-                id: format!("session-{:03}", (doc * 17) % 137),
+                id: format!("agent-{doc}"),
+                root: Some(format!("session-{:03}", (doc * 17) % 137)),
                 addr: DocAddress::new(doc % 3, doc),
             })
             .collect();
         let mut oracle = candidates.clone();
         oracle.sort();
         let mut seen = std::collections::HashSet::new();
-        oracle.retain(|candidate| seen.insert(candidate.id.clone()));
+        oracle.retain(|candidate| seen.insert(candidate.entry().to_owned()));
         for limit in [0, 1, 2, 10, 136, 137, 200] {
             for reverse in [false, true] {
                 let mut winners = Winners::new(limit);
@@ -433,7 +485,7 @@ mod tests {
                     let i = if reverse { candidates.len() - 1 - i } else { i };
                     winners.insert(candidates[i].clone());
                     assert!(winners.ranked.len() <= limit);
-                    assert_eq!(winners.ranked.len(), winners.by_id.len());
+                    assert_eq!(winners.ranked.len(), winners.by_entry.len());
                 }
                 assert_eq!(winners.finish(), oracle.iter().take(limit).cloned().collect::<Vec<_>>());
             }

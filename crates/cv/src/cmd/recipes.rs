@@ -36,7 +36,7 @@ One selector at a time; with `--kind`, window flags and `--max-bytes` slice the 
  4. Fleet search
     cv search \"<words>\" --json --limit 10   # add --harness <h> or --cwd <dir> to narrow
     → {\"hits\": [{id, harness, path, cwd, title, created_at, updated_at, message_count, size_bytes,
-        score, snippet, agent_id, parent_id, workflow}], \"total\": M}   (run `cv index` once for instant hits)
+        score, snippet, agent_id, parent_id, workflow, more_agents}], \"total\": M}   (run `cv index` once for instant hits)
 
  5. Get a workflow lane's prompt (and what it did)
     cv workflow <session> <run|name> --json

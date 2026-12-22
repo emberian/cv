@@ -564,7 +564,14 @@ fn recall_allowed(
     let searcher = cv_search::Searcher;
     let mut ranked: Vec<(f32, Vec<cv_search::Hit>)> = Vec::new();
 
-    match fts_recall_in(&searcher, &cv_search::default_tantivy_dir(), task, fetch, allowed_ids) {
+    match fts_recall_in(
+        &searcher,
+        &cv_search::default_tantivy_dir(),
+        task,
+        fetch,
+        allowed_ids,
+        all,
+    ) {
         Ok(found) => {
             for note in &found.notes {
                 match note {
@@ -597,8 +604,12 @@ fn fts_recall_in(
     task: &str,
     fetch: usize,
     allowed_ids: Option<&HashSet<String>>,
+    each_agent: bool,
 ) -> Result<cv_search::Found> {
-    let filter = cv_search::SearchFilter::default();
+    let filter = cv_search::SearchFilter {
+        each_agent,
+        ..Default::default()
+    };
     let initial =
         match searcher.search_in_allowed(dir, task, filter, allowed_ids, fetch, cv_search::Source::Index, None) {
             Ok(found) => found,
@@ -2274,6 +2285,7 @@ mod tests {
             parent_id: None,
             agent_id: None,
             workflow: None,
+            more_agents: None,
             session: None,
         }
     }

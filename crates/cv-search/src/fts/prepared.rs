@@ -25,7 +25,7 @@ pub struct QueryWork {
     pub index_docs_examined: usize,
     /// Returned hits whose snippet came from stored index previews.
     pub stored_previews_used: usize,
-    /// Top-level ranking/count passes; metadata ID lookups are counted separately.
+    /// The ranking pass and the counting one; metadata ID lookups are counted separately.
     pub top_level_query_passes: usize,
     /// Distinct matching sessions whose metadata was evaluated for a filter.
     pub predicate_sessions: usize,
@@ -126,39 +126,16 @@ impl PreparedIndex {
                 as crate::session_collector::SessionFilter
         });
         let examined = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let candidates = rank_counted(
+        let (hits, total) = answer(
             &self.fields,
             &self.searcher,
             &*parsed,
             limit,
-            accept.clone(),
-            &self.searcher,
-            Some(examined.clone()),
+            filter,
+            accept,
+            &decisions,
+            &examined,
         )?;
-        let mut query_passes = 1;
-        let total = if candidates.len() < limit {
-            candidates.len()
-        } else {
-            query_passes += 1;
-            let ids = self.searcher.search(
-                &*parsed,
-                &crate::session_collector::SessionIds::counted(self.fields.id, examined.clone()),
-            )?;
-            let mut count = 0;
-            for id in ids {
-                if match &accept {
-                    Some(accept) => accept(&id)?,
-                    None => true,
-                } {
-                    count += 1;
-                }
-            }
-            count
-        };
-        let hits = candidates
-            .into_iter()
-            .map(|candidate| indexed_hit(&self.searcher, &self.fields, candidate, &decisions))
-            .collect::<Result<Vec<_>>>()?;
         let predicate_sessions = decisions.cache.lock().unwrap_or_else(|e| e.into_inner()).len();
         let metadata_lookup_queries = decisions.metadata_queries.load(std::sync::atomic::Ordering::Relaxed);
         let index_docs_examined = examined
@@ -171,7 +148,7 @@ impl PreparedIndex {
             index_bytes: None,
             index_docs_examined,
             stored_previews_used: hits.len(),
-            top_level_query_passes: query_passes,
+            top_level_query_passes: 2,
             metadata_lookup_queries,
             predicate_sessions,
             stored_document_reads: decisions.stored_reads.load(std::sync::atomic::Ordering::Relaxed),

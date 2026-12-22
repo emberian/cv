@@ -171,7 +171,7 @@ every command of the clap tree on a pipe under this contract.
   (`message_count` is `null` for a session no listing, full read or index has counted yet; `0` is a
   session with no turns)
   (+ `display_title`, `git` under `--enrich`; + `score`, `snippet`, `agent_id`, `parent_id`,
-  `workflow` from `search`). `cv schema --json` publishes this list as `session_row`, with
+  `workflow`, `more_agents` from `search`). `cv schema --json` publishes this list as `session_row`, with
   `subagent_row` (a forest member: the session row + its sidecar facts), `task_row`, `session`,
   `message`, `block`, `prompt_row`, `context_row`, `file_touch`, `overview`, `lane` and `query`; the manual's architecture
   chapter is the prose.

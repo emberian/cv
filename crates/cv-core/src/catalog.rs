@@ -2488,6 +2488,7 @@ mod imp {
                 agent_id: None,
                 parent_id: None,
                 workflow: None,
+                more_agents: None,
             };
             let row = make("hit", "claude").to_json_with(&context);
             assert_eq!(row["path"], first_path.to_string_lossy().as_ref());
@@ -2552,6 +2553,7 @@ mod imp {
                 agent_id: None,
                 parent_id: None,
                 workflow: None,
+                more_agents: None,
             };
             let output = row.to_json_with(&crate::rows::SearchRowContext::new());
             assert_eq!(output["title"], "index title");

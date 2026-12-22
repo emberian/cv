@@ -1200,7 +1200,7 @@ fn stats(params: &Query) -> (u16, Value) {
 
 /// `GET /api/search?q=&limit=&harness=&cwd=&kind=&scan=1` — full-text search over
 /// the whole corpus, as the JSON array of rows `cv search --json` emits: the §3 session row plus
-/// `score`, `snippet` and the sub-agent provenance trio, shaped by [`cv_core::rows::SearchRow`].
+/// `score`, `snippet`, the sub-agent provenance trio and `more_agents`, shaped by [`cv_core::rows::SearchRow`].
 ///
 /// Why this exists: the dashboard's search box could only filter the session stubs it had already
 /// downloaded, so it could not find a message it had not fetched — while `cv search` answers over
@@ -1293,6 +1293,7 @@ fn search(params: &Query, searcher: &cv_search::Searcher, prepared_index: &Resid
         harness: want.map(|h| h.as_str()),
         cwd: cwd.as_deref(),
         scope,
+        each_agent: all,
     };
     let live_bytes = match params.unsigned("live_bytes") {
         Ok(bytes) => bytes.map(|b| b as u64),

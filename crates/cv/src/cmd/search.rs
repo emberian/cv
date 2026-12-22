@@ -172,6 +172,7 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
                 harness: want.map(|h| h.as_str()),
                 cwd: cwd.as_deref(),
                 scope,
+                ..Default::default()
             },
             limit,
         );
@@ -191,6 +192,7 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
             harness: want.map(|h| h.as_str()),
             cwd: cwd.as_deref(),
             scope,
+            each_agent: all,
         };
         let found = search_pinned_generation(
             gen,
@@ -220,6 +222,7 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
         harness: want.map(|h| h.as_str()),
         cwd: cwd.as_deref(),
         scope,
+        each_agent: all,
     };
     let fetch_limit = cv_search::chain_fetch_limit(limit, all);
     // The index (+ live suffix of unindexed changes) answers full-text search: an empty result
@@ -399,10 +402,20 @@ fn work_line(w: &cv_search::SearchWork) -> String {
     )
 }
 
-/// The footer: `N of M matches`, and how to see the rest when `--limit` cut them.
-fn matches_line(shown: usize, total: usize) -> String {
-    let more = if shown < total { "; use --limit for more" } else { "" };
-    format!("{shown} of {total} matches{more}")
+/// The footer: `N of M matches`, and how to see the rest: past `--limit`, and the sub-agents
+/// counted in a hit.
+fn matches_line(hits: &[cv_search::Hit], total: usize) -> String {
+    let more = if hits.len() < total {
+        "; use --limit for more"
+    } else {
+        ""
+    };
+    let agents = if hits.iter().any(|h| h.more_agents.is_some_and(|n| n > 0)) {
+        "; --all lists each sub-agent"
+    } else {
+        ""
+    };
+    format!("{} of {total} matches{more}{agents}", hits.len())
 }
 
 /// Render what the search found: the table with harness/short-id/date/title/snippet, the
@@ -435,7 +448,7 @@ fn render(
         })?;
         out.flush()?;
         if hits.len() < total {
-            eprintln!("({})", matches_line(hits.len(), total));
+            eprintln!("({})", matches_line(&hits, total));
         }
         return Ok(());
     }
@@ -472,13 +485,20 @@ fn render(
         // bare `short_id` would render the shared `agent-` prefix, useless for drill-in. Show the
         // bare agent id (what `cv show <id>` resolves) and tag the row with its parent + workflow so
         // the reader sees it's a lane, not a top-level session.
+        let more = h.more_agents.filter(|n| *n > 0);
         let (id_disp, provenance) = match h.agent_id.as_deref() {
             Some(aid) => {
                 let parent = h.parent_id.as_deref().map(short_id).unwrap_or_default();
                 let wf = h.workflow.as_deref().map(|w| format!(" · ⟐{w}")).unwrap_or_default();
-                (short_id(aid), format!("   ⤷ sub-agent of {parent}{wf}"))
+                let more = more.map(|n| format!(", {n} more match")).unwrap_or_default();
+                (short_id(aid), format!("   ⤷ sub-agent of {parent}{wf}{more}"))
             }
-            None => (short_id(&h.id), String::new()),
+            None => {
+                let more = more
+                    .map(|n| format!("   ⤷ {n} of its sub-agents match"))
+                    .unwrap_or_default();
+                (short_id(&h.id), more)
+            }
         };
         println!("{:8}  {:8}  {:10}  {}{}", h.harness, id_disp, date, title, provenance);
         if !h.snippet.trim().is_empty() {
@@ -488,7 +508,7 @@ fn render(
     if hits.is_empty() {
         println!("no matches for {query:?}");
     } else {
-        println!("\n{}", matches_line(hits.len(), total));
+        println!("\n{}", matches_line(&hits, total));
     }
     // The disclosure on the hit path: a stale index may be missing the rows the query would have
     // caught, and a hit list that doesn't say so reads as complete.
@@ -746,6 +766,7 @@ mod tests {
                     harness: None,
                     cwd: Some("proj-alpha"),
                     scope: cv_search::Scope::Exchange,
+                    ..Default::default()
                 },
                 None,
                 20,
@@ -766,6 +787,7 @@ mod tests {
                         harness: None,
                         cwd: Some("proj-alpha"),
                         scope: cv_search::Scope::Exchange,
+                        ..Default::default()
                     },
                     allowed.as_ref(),
                     20,

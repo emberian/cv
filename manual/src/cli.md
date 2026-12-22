@@ -123,8 +123,8 @@ the report and `--json`.
   "message_count": 87, "size_bytes": 412998 }
 ```
 
-`ls --enrich` adds `display_title` and `git`; `search --json` adds `score`, `snippet` and
-`agent_id`/`parent_id`/`workflow`. Messages and blocks are [the IR](architecture.md#the-unified-ir),
+`ls --enrich` adds `display_title` and `git`; `search --json` adds `score`, `snippet`,
+`agent_id`/`parent_id`/`workflow` and `more_agents`. Messages and blocks are [the IR](architecture.md#the-unified-ir),
 published by [`cv schema --json`](#cv-schema).
 
 **`-q`, the query calculus.** [`ls`](#cv-ls), [`stats`](#cv-stats) and [`dataset`](#cv-dataset)
@@ -383,11 +383,12 @@ fails naming [`cv index`](#cv-index); `--scan` is a slow live scan of every sess
 not read; `--exact` matches literal substrings through the trigram accelerator and revision-verified
 source text. It matches the exchange; `--kind context` matches injected context, `--kind all` both;
 `--cwd` and `-q` filter candidate sessions before ranking. `--limit` (default 20) bounds the
-hits shown, never the count: the footer says `N of M matches`, M every session that matched; derived
-fold, splice, distill, and rewind chains collapse to their fullest session unless `--all` is passed.
+hits shown, never the count: the footer says `N of M matches`, M every session that matched. A session
+and its sub-agents are [one hit](search.md#sub-agents), and derived fold, splice, distill, and rewind
+chains collapse to their fullest session; `--all` lists each on its own.
 `--json` prints `{"hits": [...],
 "total": M}`, each hit a session row plus `score` (`null` on a live scan), full `snippet`, and
-`agent_id`/`parent_id`/`workflow` (set for hits in a sub-agent). `--stats` adds
+`agent_id`/`parent_id`/`workflow` (set for hits in a sub-agent) and `more_agents`. `--stats` adds
 logical read accounting (`basis = "logical_app_reads"`, `index_docs_examined`,
 `stored_previews_used`, `discovery_sessions`, `source_sessions_read`, `source_bytes_read`,
 `setup_micros`, `eval_micros`) under `"work"` in `--json` or on stderr in text mode. `--batch`

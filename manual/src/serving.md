@@ -162,9 +162,9 @@ curl 'http://127.0.0.1:7777/api/sessions?harness=claude&limit=1'
 
 #### `GET /api/search`
 
-The hits `cv search --json` emits, as an array (session row plus `score`, `snippet` and the
-sub-agent provenance trio); `X-Cv-Search-Total` is its `total`, every session that matched. Params: `q` (required, non-empty), `limit`, `harness`, `cwd`, `kind`
-(`exchange`, `context`, `all`), `live_bytes`, `exact=1`, `scan=1`. It answers
+The hits `cv search --json` emits, as an array (session row plus `score`, `snippet`, the
+sub-agent provenance trio and `more_agents`); `X-Cv-Search-Total` is its `total`, every session that matched. Params: `q` (required, non-empty), `limit`, `harness`, `cwd`, `kind`
+(`exchange`, `context`, `all`), `live_bytes`, `exact=1`, `scan=1`, `all=1` (`--all`). It answers
 as `cv search` does; an unusable index is a `503` naming
 the fix. `exact=1` runs `cv search --exact`'s trigram literal-substring search; `scan=1` runs
 `cv search --scan`'s live scan (`scan=1` conflicts with `exact=1` and `kind=`, returning `400`).

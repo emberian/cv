@@ -36,8 +36,7 @@ history available for retry. Incomplete discovery never prunes unseen history. W
 covers is recorded inside it, so losing the catalog costs no reread. A cv that lays the index out
 differently builds its own directory and leaves the other; delete the one you no longer use.
 `--if-changed` skips the pass when a stat-only probe shows no session drift.
-Every session's sub-agents and workflow agents are indexed with it; a hit in one is marked with
-the session that started it.
+Every session's sub-agents and workflow agents are indexed with it ([how they show](#sub-agents)).
 
 A session that cannot be read (changed twice during the pass, or a failed read) keeps its last
 committed searchable revision, if any; `cv index` warns with the count and exits 0. `--json` lists each with its reason;
@@ -88,6 +87,19 @@ Bare terms search the title, the exchange and cwd, and all must match. tantivy s
 - **Booleans**: `lean AND proof`, `rust OR zig`.
 
 `--limit` caps rows (default **20**); `--harness` filters before ranking, in both modes.
+
+### Sub-agents
+
+A session and its sub-agents are one hit, ranked by the best match among them. The row names the
+transcript that match is in and counts the other sub-agents that match:
+
+```text
+claude    7c1e04b2  2026-05-21  Port the tokenizer   ⤷ sub-agent of a1f3c2d9, 4 more match
+```
+
+`--all` gives every sub-agent a row of its own. `N of M matches` counts sessions; with `--all`,
+sessions and sub-agents. In `--json`, `more_agents` is the count and `agent_id` and `parent_id`
+name the sub-agent and its session. `--exact` groups the same way; `--scan` reads no sub-agents.
 
 ### How `cv search` resolves
 
@@ -145,7 +157,7 @@ string (`"..."`), `{"query": "...", "refresh": true|false}` (`refresh` defaults 
 rejected lines emit `{"error": "...", "snapshot_id": "..."}`. Invalid JSON, empty or unknown-key
 objects, invalid query syntax, failed refreshes and input lines larger than 1 MiB return an error
 for that request while keeping the prior snapshot active for subsequent requests. Output is never
-silently shortened. `--limit` limits returned hits; `total` counts all matching sessions, including
+silently shortened. `--limit` limits returned hits; `total` counts all matching sessions, sub-agents within their session's hit, including
 with `--limit 0`. Startup errors (such as a missing index) fail the command.
 
 Batch `hits` use the library `Hit` schema: timestamps are Unix seconds, and there are no

@@ -3585,7 +3585,8 @@ pub fn text_search_keys_suffixed(
                 ids.extend(
                     searcher
                         .search(&*parsed, &crate::session_collector::SessionIds::new(f.id))
-                        .context("matching session IDs")?,
+                        .context("matching session IDs")?
+                        .into_keys(),
                 );
             }
             if let Some(l) = &live {
@@ -3593,7 +3594,8 @@ pub fn text_search_keys_suffixed(
                 ids.extend(
                     l.searcher
                         .search(&*parsed, &crate::session_collector::SessionIds::new(l.f.id))
-                        .context("matching live session IDs")?,
+                        .context("matching live session IDs")?
+                        .into_keys(),
                 );
             }
             Ok(ids)
@@ -3613,7 +3615,7 @@ fn matching_ids(
     let ids = searcher
         .search(&parsed, &crate::session_collector::SessionIds::new(f.id))
         .context("matching session IDs")?;
-    Ok(ids.into_iter().map(|id| crate::native_id(&id).to_owned()).collect())
+    Ok(ids.into_keys().map(|id| crate::native_id(&id).to_owned()).collect())
 }
 
 /// Add live snippets to selected ranked hits. Only these source transcripts are read; unavailable
@@ -3919,99 +3921,71 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
             }) as crate::session_collector::SessionFilter
         })
     };
-    // (score, from the live side, candidate), best first, one per session.
+    // Each entry's best candidate and whether it is from the live side.
     let mut ranked: HashMap<String, (crate::session_collector::Candidate, bool)> = HashMap::new();
-    let mut keep = |candidate: crate::session_collector::Candidate, is_live: bool| match ranked.get(&candidate.id) {
+    let mut keep = |candidate: crate::session_collector::Candidate, is_live: bool| match ranked.get(candidate.entry()) {
         Some((best, _)) if best.score >= candidate.score => {}
         _ => {
-            ranked.insert(candidate.id.clone(), (candidate, is_live));
+            ranked.insert(candidate.entry().to_owned(), (candidate, is_live));
         }
     };
     let indexed_decisions = indexed.as_ref().map(|(_, f, searcher)| {
         std::sync::Arc::new(MetadataDecisions::new_allowed(searcher, f, filter, allowed_ids.clone()))
     });
-    // A side that ranked fewer than `limit` sessions ranked every session it matches; one that
-    // filled `limit` may match more, and is counted by a second, unscored pass over its ids.
-    let mut counts: Vec<(HashSet<String>, Option<crate::session_collector::SessionFilter>)> = Vec::new();
-    let mut exhaustive = true;
+    let mut matched = Matched::default();
     if let (Some((index, f, searcher)), Some(decisions)) = (&indexed, &indexed_decisions) {
         let parsed = live::without_shadowed(f, parse_text_query(index, f, query, filter.scope)?, shadows);
-        let candidates = rank_counted(
+        let candidates = rank(
             f,
             searcher,
             &*parsed,
             limit,
+            filter,
             accept(decisions),
             &stats,
             Some(examined.clone()),
         )?;
-        if candidates.len() >= limit {
-            exhaustive = false;
-            let ids = searcher
-                .search(
-                    &*parsed,
-                    &crate::session_collector::SessionIds::counted(f.id, examined.clone()),
-                )
-                .context("counting matching sessions")?;
-            counts.push((ids, accept(decisions)));
-        }
+        matched.add(f, searcher, &*parsed, filter, accept(decisions), &examined)?;
         for candidate in candidates {
             keep(candidate, false);
         }
     }
     if let (Some(l), Some(decisions)) = (&live, &live_decisions) {
         let parsed = parse_text_query(l.searcher.index(), &l.f, query, filter.scope)?;
-        let candidates = rank_counted(
+        let candidates = rank(
             &l.f,
             &l.searcher,
             &*parsed,
             limit,
+            filter,
             accept(decisions),
             &stats,
             Some(examined.clone()),
         )?;
-        if candidates.len() >= limit {
-            exhaustive = false;
-            let ids = l
-                .searcher
-                .search(
-                    &*parsed,
-                    &crate::session_collector::SessionIds::counted(l.f.id, examined.clone()),
-                )
-                .context("counting matching live sessions")?;
-            counts.push((ids, accept(decisions)));
-        }
+        matched.add(&l.f, &l.searcher, &*parsed, filter, accept(decisions), &examined)?;
         for candidate in candidates {
             keep(candidate, true);
         }
     }
-    let total = if exhaustive {
-        ranked.len()
-    } else {
-        let mut matched: HashSet<String> = ranked.keys().cloned().collect();
-        for (ids, admit) in counts {
-            for id in ids {
-                if !matched.contains(&id) && admit.as_ref().map_or(Ok(true), |admit| admit(&id))? {
-                    matched.insert(id);
-                }
-            }
-        }
-        matched.len()
-    };
+    let agents = matched.agents();
+    let total = agents.len();
     let mut ranked: Vec<_> = ranked.into_values().collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     ranked.truncate(limit);
     let mut hits = Vec::with_capacity(ranked.len());
     for (candidate, is_live) in ranked {
         let described_live = shadows.contains_key(&candidate.id);
-        hits.push(match (&indexed, &indexed_decisions, &live, &live_decisions) {
+        let more_agents = more_agents(&agents, &candidate);
+        let mut hit = match (&indexed, &indexed_decisions, &live, &live_decisions) {
             (_, _, Some(l), Some(d)) if is_live => indexed_hit(&l.searcher, &l.f, candidate, d)?,
             (_, _, Some(l), Some(d)) if described_live => {
                 meta_hit(&l.searcher, &l.f, candidate.id, candidate.score, d)?
             }
             (Some((_, f, searcher)), Some(d), _, _) => indexed_hit(searcher, f, candidate, d)?,
             _ => unreachable!("a candidate comes from a side that exists"),
-        });
+        };
+        hit.more_agents = Some(more_agents);
+        hits.push(hit);
     }
     // Under `--frozen`, never stream live source transcripts to enrich snippets: the index's
     // stored preview answers alone, keeping live transcript parsing strictly zero.
@@ -4092,10 +4066,91 @@ fn ranked_search(
         std::sync::Arc::new(move |id: &str| shared.resolve(id).map(|decision| decision.accepted))
             as crate::session_collector::SessionFilter
     });
-    rank(f, searcher, &*parsed, limit, accept, searcher)?
+    let examined = Default::default();
+    Ok(answer(f, searcher, &*parsed, limit, filter, accept, &decisions, &examined)?.0)
+}
+
+/// The top `limit` hits of `query` in one index, and how many entries matched in all.
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    f: &Fields,
+    searcher: &tantivy::Searcher,
+    query: &dyn tantivy::query::Query,
+    limit: usize,
+    filter: crate::SearchFilter<'_>,
+    accept: Option<crate::session_collector::SessionFilter>,
+    decisions: &MetadataDecisions,
+    examined: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<(Vec<Hit>, usize)> {
+    let candidates = rank(
+        f,
+        searcher,
+        query,
+        limit,
+        filter,
+        accept.clone(),
+        searcher,
+        Some(examined.clone()),
+    )?;
+    let mut matched = Matched::default();
+    matched.add(f, searcher, query, filter, accept, examined)?;
+    let agents = matched.agents();
+    let hits = candidates
         .into_iter()
-        .map(|candidate| indexed_hit(searcher, f, candidate, &decisions))
-        .collect()
+        .map(|candidate| {
+            let more_agents = more_agents(&agents, &candidate);
+            let mut hit = indexed_hit(searcher, f, candidate, decisions)?;
+            hit.more_agents = Some(more_agents);
+            Ok(hit)
+        })
+        .collect::<Result<_>>()?;
+    Ok((hits, agents.len()))
+}
+
+/// Every session and sub-agent a query matches, each sub-agent with the session it is ranked under.
+#[derive(Default)]
+struct Matched(HashMap<String, Option<String>>);
+
+impl Matched {
+    /// Add those `query` matches in `searcher`, by an unscored pass, that `accept` admits.
+    fn add(
+        &mut self,
+        f: &Fields,
+        searcher: &tantivy::Searcher,
+        query: &dyn tantivy::query::Query,
+        filter: crate::SearchFilter<'_>,
+        accept: Option<crate::session_collector::SessionFilter>,
+        examined: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<()> {
+        let parent = (!filter.each_agent).then_some(f.parent_id);
+        let ids = searcher
+            .search(
+                query,
+                &crate::session_collector::SessionIds::counted(f.id, parent, examined.clone()),
+            )
+            .context("counting matching sessions")?;
+        for (id, root) in ids {
+            if !self.0.contains_key(&id) && accept.as_ref().map_or(Ok(true), |accept| accept(&id))? {
+                self.0.insert(id, root);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries they make, each with how many sub-agents matched in it.
+    fn agents(&self) -> HashMap<&str, usize> {
+        let mut entries = HashMap::new();
+        for (id, root) in &self.0 {
+            *entries.entry(root.as_deref().unwrap_or(id)).or_default() += usize::from(root.is_some());
+        }
+        entries
+    }
+}
+
+/// How many sub-agents matched in `candidate`'s entry beside itself.
+fn more_agents(agents: &HashMap<&str, usize>, candidate: &crate::session_collector::Candidate) -> usize {
+    let all = agents.get(candidate.entry()).copied().unwrap_or(0);
+    all.saturating_sub(usize::from(candidate.root.is_some()))
 }
 
 /// Whether a filter needs each session's metadata before ranking.
@@ -4103,25 +4158,16 @@ fn filtered(filter: crate::SearchFilter<'_>) -> bool {
     filter.harness.is_some() || filter.cwd.is_some()
 }
 
-/// The top `limit` sessions `query` matches in `searcher`, each ranked by its best chunk under
-/// BM25 with the corpus statistics `stats` supplies (the searcher's own, or the index and the live
+/// The top `limit` entries `query` matches in `searcher`: a session with its sub-agents, or each on
+/// its own ([`crate::SearchFilter::each_agent`]). An entry ranks as its best chunk under BM25 with the corpus statistics `stats` supplies (the searcher's own, or the index and the live
 /// suffix together), admitted by `accept` when given.
+#[allow(clippy::too_many_arguments)]
 fn rank(
     f: &Fields,
     searcher: &tantivy::Searcher,
     query: &dyn tantivy::query::Query,
     limit: usize,
-    accept: Option<crate::session_collector::SessionFilter>,
-    stats: &dyn tantivy::query::Bm25StatisticsProvider,
-) -> Result<Vec<crate::session_collector::Candidate>> {
-    rank_counted(f, searcher, query, limit, accept, stats, None)
-}
-
-fn rank_counted(
-    f: &Fields,
-    searcher: &tantivy::Searcher,
-    query: &dyn tantivy::query::Query,
-    limit: usize,
+    filter: crate::SearchFilter<'_>,
     accept: Option<crate::session_collector::SessionFilter>,
     stats: &dyn tantivy::query::Bm25StatisticsProvider,
     examined: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
@@ -4132,6 +4178,7 @@ fn rank_counted(
     // Resumed chunks can retain older labels/cwd: filter the same current meta doc that
     // describes the returned hit.
     collector.filter = accept;
+    collector.parent = (!filter.each_agent).then_some(f.parent_id);
     collector.examined = examined;
     searcher
         .search_with_statistics_provider(query, &collector, stats)
@@ -4228,6 +4275,7 @@ fn hit_of(doc: &TantivyDocument, f: &Fields, id: String, score: f32) -> Hit {
         parent_id: get_str(f.parent_id),
         agent_id: get_str(f.agent_id),
         workflow: get_str(f.workflow),
+        more_agents: None,
         session: None,
     }
 }
@@ -6220,7 +6268,12 @@ mod tests {
                 (Some("codex"), None),
                 (None, Some("absent")),
             ] {
-                let filter = crate::SearchFilter { harness, cwd, scope };
+                let filter = crate::SearchFilter {
+                    harness,
+                    cwd,
+                    scope,
+                    ..Default::default()
+                };
                 let actual = prepared.search("zqneedle", 10, filter, None).unwrap();
                 let expected = text_search_indexed_filtered(&index, "zqneedle", 10, filter).unwrap();
                 assert_eq!(
@@ -6683,8 +6736,8 @@ mod tests {
         ] {
             let actual = search(current(), filter).unwrap();
             let recorded = [
-                r#"{"id":"titled","harness":"codex","cwd":null,"title":"needle","score":0.9808292,"snippet":"titled preview","created_at":null,"updated_at":null,"parent_id":null,"agent_id":null,"workflow":null}"#,
-                r#"{"id":"current","harness":"codex","cwd":null,"title":"current title","score":0.53945607,"snippet":"current preview","created_at":null,"updated_at":null,"parent_id":null,"agent_id":null,"workflow":null}"#,
+                r#"{"id":"titled","harness":"codex","cwd":null,"title":"needle","score":0.9808292,"snippet":"titled preview","created_at":null,"updated_at":null,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
+                r#"{"id":"current","harness":"codex","cwd":null,"title":"current title","score":0.53945607,"snippet":"current preview","created_at":null,"updated_at":null,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
             ];
             assert_eq!(
                 serde_json::to_string(&actual).unwrap(),
@@ -6760,10 +6813,10 @@ mod tests {
         let actual = ranked_search(&index, &f, &searcher, "needle", 10, filter, decisions.clone()).unwrap();
         // Recorded: the current metadata, not the stale body fields, admits and labels each hit.
         let recorded = [
-            r#"{"id":"session-000","harness":"codex","cwd":"/current/project","title":"current title 0","score":0.059323233,"snippet":"current preview 0","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null}"#,
-            r#"{"id":"session-001","harness":"codex","cwd":"/current/project","title":"current title 1","score":0.059323233,"snippet":"current preview 1","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null}"#,
-            r#"{"id":"session-002","harness":"codex","cwd":"/current/project","title":"current title 2","score":0.059323233,"snippet":"current preview 2","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null}"#,
-            r#"{"id":"session-003","harness":"codex","cwd":"/current/project","title":"current title 3","score":0.059323233,"snippet":"current preview 3","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null}"#,
+            r#"{"id":"session-000","harness":"codex","cwd":"/current/project","title":"current title 0","score":0.059323233,"snippet":"current preview 0","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
+            r#"{"id":"session-001","harness":"codex","cwd":"/current/project","title":"current title 1","score":0.059323233,"snippet":"current preview 1","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
+            r#"{"id":"session-002","harness":"codex","cwd":"/current/project","title":"current title 2","score":0.059323233,"snippet":"current preview 2","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
+            r#"{"id":"session-003","harness":"codex","cwd":"/current/project","title":"current title 3","score":0.059323233,"snippet":"current preview 3","created_at":11,"updated_at":22,"parent_id":null,"agent_id":null,"workflow":null,"more_agents":0}"#,
         ];
         assert_eq!(
             serde_json::to_string(&actual).unwrap(),
@@ -8704,6 +8757,58 @@ mod tests {
         let scoped = text_search(&dir, "parent_id:parent1 zqsubmarker", 10).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].id, "agent-child9");
+    }
+
+    /// A session and its sub-agents are one hit, named for the best of them, so that many agents
+    /// of one session leave room for another. Counts agree between the index, a live read beside
+    /// it, and a pinned snapshot; `each_agent` lists all.
+    #[test]
+    fn a_session_and_its_sub_agents_are_one_hit() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let busy = write_claude(&sdir, "busy", "zqgroup once in a long opening about many other things");
+        for n in 0..3 {
+            write_subagent(&busy, &format!("child{n}"), "zqgroup zqgroup");
+        }
+        let calm = write_claude(&sdir, "calm", "zqgroup is mentioned here among quite a few other words");
+        let refs = [sref("busy", "busy", busy.clone()), sref("calm", "calm", calm)];
+        index_refs(&dir, &refs, false).unwrap();
+        index_refs_with_subagents(&dir, &refs, false).unwrap();
+        // The live read alone knows this one.
+        write_subagent(&busy, "late", "zqgroup zqgroup zqgroup");
+
+        let search = |each_agent, live| {
+            let filter = crate::SearchFilter {
+                each_agent,
+                ..Default::default()
+            };
+            search_suffixed(&dir, "zqgroup", 2, filter, live, &refs).unwrap()
+        };
+        let shown = |hits: &[Hit]| -> Vec<_> {
+            let of = |h: &Hit| (h.id.clone(), h.parent_id.clone(), h.more_agents);
+            hits.iter().map(of).collect()
+        };
+        let calm = ("calm".to_owned(), None, Some(0));
+        let agent = |id: &str, more| (id.to_owned(), Some("busy".to_owned()), Some(more));
+
+        let live = search(false, LiveRead::All);
+        assert_eq!(shown(&live.hits), [agent("agent-late", 3), calm.clone()]);
+        assert_eq!(live.total, 2);
+        assert_eq!(search(true, LiveRead::All).total, 6);
+
+        let indexed = search(false, LiveRead::Frozen);
+        assert_eq!(shown(&indexed.hits), [agent("agent-child0", 2), calm]);
+        assert_eq!(indexed.total, 2);
+        let each = search(true, LiveRead::Frozen);
+        assert_eq!(shown(&each.hits), [agent("agent-child0", 0), agent("agent-child1", 0)]);
+        assert_eq!(each.total, 5);
+
+        let prepared = PreparedIndex::open(&dir).unwrap();
+        let pinned = prepared.search("zqgroup", 2, Default::default(), None).unwrap();
+        assert_eq!((shown(&pinned.hits), pinned.total), (shown(&indexed.hits), 2));
+        // The session's own match is the hit when its sub-agents match nothing.
+        let own = prepared.search("zqgroup opening", 2, Default::default(), None).unwrap();
+        assert_eq!(shown(&own.hits), [("busy".to_owned(), None, Some(0))]);
     }
 
     /// Regression for the truncated-fresh hole: a parse error *after* chunk docs were already

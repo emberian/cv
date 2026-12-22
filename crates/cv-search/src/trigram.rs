@@ -1907,6 +1907,29 @@ fn sort_hits(hits: &mut [Hit]) {
     });
 }
 
+/// One hit for a session and its sub-agents: the first of them, counting the other sub-agents.
+fn group_agents(hits: Vec<Hit>) -> Vec<Hit> {
+    let mut entries: HashMap<String, usize> = HashMap::new();
+    let mut grouped: Vec<Hit> = Vec::new();
+    for hit in hits {
+        let own = hit.session_key.as_ref().unwrap_or(&hit.id);
+        let entry = match &hit.parent_id {
+            Some(parent) => crate::in_profile_of(own, parent),
+            None => own.clone(),
+        };
+        match entries.get(&entry) {
+            Some(&at) => {
+                *grouped[at].more_agents.get_or_insert(0) += usize::from(hit.parent_id.is_some());
+            }
+            None => {
+                entries.insert(entry, grouped.len());
+                grouped.push(hit);
+            }
+        }
+    }
+    grouped
+}
+
 /// Search the trigram index at `dir` plus any live unindexed/modified sessions in `refs`.
 pub fn search(
     dir: &Path,
@@ -2099,6 +2122,7 @@ pub fn search(
                                 parent_id: prov.parent_id,
                                 agent_id: prov.agent_id,
                                 workflow: prov.workflow,
+                                more_agents: Some(0),
                                 session: (!is_folded).then_some(r),
                             });
                         }
@@ -2155,6 +2179,7 @@ pub fn search(
                                 parent_id: prov.parent_id,
                                 agent_id: prov.agent_id,
                                 workflow: prov.workflow,
+                                more_agents: Some(0),
                                 session: (!is_folded).then_some(r),
                             });
                         }
@@ -2266,6 +2291,7 @@ pub fn search(
                                     parent_id: meta.parent_id.clone(),
                                     agent_id: meta.agent_id.clone(),
                                     workflow: meta.workflow.clone(),
+                                    more_agents: Some(0),
                                     session: None,
                                 });
                             }
@@ -2328,6 +2354,7 @@ pub fn search(
                                                     parent_id: meta.parent_id.clone(),
                                                     agent_id: meta.agent_id.clone(),
                                                     workflow: meta.workflow.clone(),
+                                                    more_agents: Some(0),
                                                     session: (meta.parent_id.is_none()).then_some(doc_ref),
                                                 });
                                             }
@@ -2388,6 +2415,9 @@ pub fn search(
     }
 
     sort_hits(&mut hits);
+    if !opts.filter.each_agent {
+        hits = group_agents(hits);
+    }
     let total = hits.len();
     if hits.len() > opts.limit {
         hits.truncate(opts.limit);
@@ -2436,6 +2466,7 @@ pub fn search_ids(
                 harness: None,
                 cwd: None,
                 scope,
+                each_agent: true,
             },
             case_sensitive,
             live,
@@ -2818,6 +2849,7 @@ mod tests {
                                 harness: None,
                                 cwd: None,
                                 scope,
+                                ..Default::default()
                             },
                             case_sensitive,
                             live: LiveRead::All,
@@ -3184,6 +3216,25 @@ mod tests {
             ),
         )
         .unwrap();
+
+        // The parent and both agents hold `::`: one hit, or three when each is its own.
+        for each_agent in [false, true] {
+            let opts = TrigramOptions {
+                filter: SearchFilter {
+                    each_agent,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let found = search(&index_dir, "::", opts, std::slice::from_ref(&parent), None).unwrap();
+            assert_eq!(found.hits.len(), found.total);
+            let agents: usize = found
+                .hits
+                .iter()
+                .map(|h| h.more_agents.unwrap() + usize::from(h.agent_id.is_some()))
+                .sum();
+            assert_eq!((found.total, agents), if each_agent { (3, 2) } else { (1, 2) });
+        }
 
         for (needle, expected_agent) in [
             ("Sub1::turn_one", "sub1"),
