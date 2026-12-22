@@ -15,7 +15,7 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
 | Three projects' buses, three drifting copies of the script | One store, one binary, a channel per project |
 | Separate watcher scripts to wake agents | `wait` is part of the bus |
 | Builds queued behind pollers with no order, 10 to 20 minutes | Locks are granted in the order they were asked for |
-| A lock is advisory and its late holder is not told | Every grant has a fence; `check` before a guarded write, and release says what was lost |
+| A lock is advisory and its late holder is not told | Every grant has a fence, `check` finds a lock that is already lost, and `release` says what had ended |
 
 ## Shape
 
@@ -36,9 +36,13 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
   directory. A name belongs to the first home that used it, however long that home is silent, and the
   hub refuses it to any other with `PlaceTaken`, which ends that place with a message naming `--name`.
   Otherwise two machines under one name would report each other's agents dead. Agents belong to the
-  home, so a place started under a new `--name` keeps its agents and gives the old name up. A copied
+  home they joined from, and the hub takes their operations from no other, so a place started under a new `--name` keeps its agents and gives the old name up. A copied
   home is another home. A wiped one, or a machine that moves network, is still itself; one with a new
   hardware id, or a home that was moved to another directory, needs a new name.
+- **Database.** `bus.db` has an id, made with it, that outlives every run of the hub. An agent is
+  `(database, channel, name, incarnation)`, so the same name at another hub is somebody else: joined
+  records, spooled operations and looks at transcripts each belong to one database, and the hub refuses
+  those of another.
 - **Agent.** `cv bus <verb>` is a short-lived client of the place's socket.
 - **One of each.** The hub and the place each hold a lock file for as long as they live. A second one
   on the same home fails at once; a socket left by a crash is replaced. At start each makes `bus/`
@@ -52,8 +56,12 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
   it may have happened, and will not happen twice.
 - A spooled operation can still be refused when it arrives, and by then nobody waits for the answer.
   The hub puts the refusal and the text in its sender's inbox as a `bounce` from `place:<name>`, in
-  the same transaction, whichever process has the sender's name now. With no such agent in the
-  channel, the place's log is the only trace.
+  the same transaction, whichever process has the sender's name now.
+- A place sends an operation only to the database its agent joined. What it cannot deliver stays in the
+  spool, and everything else goes past it: what was said to another hub, what was refused with no inbox
+  to return it to, and what another version of cv wrote. `cv bus overview` on that machine shows it with
+  the reason, and so does the place's log. The first kind goes when the place is linked to that hub
+  again. To drop some, a person stops the place and deletes those lines of the file.
 - The dead and the stopped are reported after the spool is sent, so what an agent said comes before
   its end or its stop.
 - `lock`, `renew` and `check` fail and say so. Nobody can promise them. Leases already held run to
@@ -65,10 +73,21 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
 
 ### What it does not promise
 
-- A lease is advice to agents. Nothing stops a program that never asks. A fence protects a write only
-  where the writer calls `check` first, and there is a moment between the two.
-- Names are not authenticated. Everyone who can open the socket is ember.
-- Deadlock is detected inside one channel.
+- **A lease does not protect a write.** It is advice to agents, and nothing stops a program that never
+  asks. `check` tells how a lease stood when the hub answered. Between that and the write any time can
+  pass: a laptop sleeps for hours, a disk hangs, a process is stopped. Meanwhile the lease ends, another
+  agent gets the next fence and writes, and then the first write lands on top. The same holds for a grant
+  that arrives late. A fence excludes a late writer only where whatever performs the write compares
+  fences, and nothing here does. So `check && mv` is not safe, only less often wrong: use `check` to stop
+  early, keep leases long enough for the work, and look at the file again after writing.
+- A fence belongs to one database. `check` with a number from another hub can be answered by chance.
+- A `bus.db` put back from an older copy is still the same database, and repeats fences, turns and
+  message numbers it has already given out.
+- Names are not authenticated. Everyone who can open the socket is ember. That an operation comes from
+  the right home guards against mistakes, not against lies.
+- A question to the waiter ends its wait for an agent only if it is among the first unread mail (200
+  messages or 24 kB).
+- A place whose live agents run in more processes than fit one line (some thousands) cannot link.
 - An answered operation is remembered for 14 days. One whose answer was lost and which is sent again
   later than that happens twice.
 - An agent that joined without a process, or whose place never comes back, is never seen to end. Its
@@ -101,16 +120,22 @@ resumed, so it is neither gone nor working. How an agent stands:
   `cv bus wait` running, whose return wakes it.
 - **What it holds.** Leases run to their TTL. A turn in a queue lapses after 60 s, unless such a wait
   keeps asking. Questions to it stay open.
-- **Who is told.** The hub writes a `notice`. The asker of an open question gets one, once for that
-  question. The main conversation of the same process and channel, which alone can resume a sub-agent,
-  gets one when anything waits for it: an open question or unread direct mail, at the stop or later. It
-  names the id to resume, and comes once until the agent works again. `say`, `ask` and `reply` also answer
-  with that waker and its state, since it may have stopped itself.
-- **After an outage** nothing is told again: `bus.db` keeps who was told of what. A place that returns
-  after hours reports how the turns stand now, not what happened meanwhile. A stop nobody was told of yet
-  is told then, late as it is, if something waits for that agent: one notice for a question, one for the
-  agent. Leaving it out would leave its asker waiting for good. Agents whose processes ended meanwhile are
-  reported dead in the same message, so they bring bounces and no notices.
+- **Who is told.** After every request the hub looks at how things stand, not at what the request
+  changed, and writes what is owed and has not been said. So a stop that was never seen as a change, such
+  as one before a silence with the question asked during it, is told like any other.
+  - An open question to an agent that has ended goes back to its asker as a `bounce`.
+  - The asker of an open question to a stopped agent gets a `notice`, once for that question. One who was
+    told in the answer to `ask` has been told; `ask --for` then exits 5 at once.
+  - The main conversation of the same process and channel, which alone can resume a sub-agent, gets a
+    `notice` when anything waits for a stopped one: an open question or unread direct mail. It names the
+    id to resume. It comes once until the agent works again, or has dealt with that message out of sight
+    and another waits. A conversation that has joined since is told too. What it said itself to an agent
+    it knew had stopped is no news. `say`, `ask` and `reply` also answer with that waker and its state,
+    since it may have stopped itself.
+- **After an outage** nothing is told again: `bus.db` keeps who was told of what. The agents of a place
+  that was silent are `unseen` until it has looked, and then what is owed is told, late as it is. Agents
+  whose processes ended meanwhile are reported dead in the same message, so they bring bounces and no
+  notices.
 - **Whether something will wake it** is not shown. A stopped agent may have a `cv bus wait` or another
   task running, and a notice to its parent is then one too many. The hub could guess that from a recent
   `inbox` call, and the place from a background command in the transcript, but a wait may have run out a
@@ -118,6 +143,9 @@ resumed, so it is neither gone nor working. How an agent stands:
 - **A main conversation** stops whenever its turn is over. Nobody on the bus can resume it, so nobody is
   told to: a person does, or a task that it left running. Many main conversations rest like this while
   their sub-agents work.
+- **Runs.** Each time another process takes up a name, its incarnation rises. How the run before it ended
+  stays on record: its state, last words and time. The overview shows it as `builder@1`, and a `done`
+  that arrives after its successor has joined is recorded with the run that said it.
 - **Who may resume a name.** The same conversation, from the same process or the same session. A
   sub-agent shares both with its parent and siblings, so the hub also compares the harness's own id.
 
@@ -134,9 +162,23 @@ resumed, so it is neither gone nor working. How an agent stands:
 
 It lists everyone whose process runs, and whoever ended less than 24 h ago. It counts the others, and
 `--all` lists them. Nothing is deleted. If the whole would not fit one line of the wire, long texts are cut
-first, and then the agents that ended first are left out and counted.
+first, then the agents that ended first are left out and counted, and then agents, leases and questions
+that are still there, counted as `left_out`. A channel's leases include those that its agents wait for and
+another channel's agent holds.
 
 ## Turns, and who goes first
+
+Leases, fences, the queue and its order are the whole hub's, whichever channels the agents are in.
+
+A turn has a number. `lock` begins one, or returns the one the agent has for the same things; `collect`
+refreshes that turn or takes what it asked for, and never begins one. When a turn was given up, replaced or
+not asked for in 60 s it is over for everyone who still waits for it. So a `cv bus wait` left in the background
+cannot take back what `release` gave up: it ends with exit 4. A `lock` sent again after its answer was
+lost asks for the turn it was given.
+
+`release` tells four things apart: what it gave back, the turn it gave up, a lease that had ended (the
+hub remembers that until its holder has been told), and a thing that was neither held nor waited for.
+The last two exit 4.
 
 One order decides: the order agents asked in, except that an agent *holding* what an earlier one waits
 for goes just before that one. Otherwise each would wait for the other. It follows that
@@ -163,7 +205,20 @@ Every deadline is on the hub's wall clock, and no other machine's clock matters.
 ## Wire
 
 One JSON value per line, both ways, on both sockets and through the bridge. `Request` and `Response`
-are in `cv-core/src/bus/model.rs`. A line longer than 1 MiB closes the connection, and so do 60 s of
+are in `cv-core/src/bus/model.rs`.
+
+- **Versions.** Each request names its protocol, and nobody accepts another one's: the hub and a place
+  answer `version` before they do or promise anything, and a place says its own in its hello, so that a
+  client asks a place of another version nothing. A place whose hub speaks another protocol does not
+  link, and keeps what its agents say. A spool keeps the lines of another version as they were written
+  and sends none of them. Whoever raises `PROTOCOL` decides what becomes of those.
+- **A refusal means that nothing was done.** An answer's length is known before the hub commits, and a
+  request whose answer would not fit a line is refused and undone. So that this never meets an ordinary
+  request, an agent holds or names at most 256 things at once, of 64 KiB of names, and a turn names the
+  first 50 of what is in its way. The rows of named agents and mail come in parts. A server that
+  still cannot send an answer says `failed`: it is lost, and may have been done.
+
+A line longer than 1 MiB closes the connection, and so do 60 s of
 silence or an answer not taken for 10 s. No connection waits for another. Two more frames exist for
 waiting:
 
@@ -181,7 +236,8 @@ transcript moment that sent the message. `cv bus` prints it when the two are ove
 
 A place says three things a hub does not:
 
-    ← {"hello":   {"place": "mac"}}                        first, to every client
+    ← {"hello":   {"v": 2, "place": "mac", "db": "<database id>", "kept": [], "kept_count": 0}}
+                                                           first, to every client
     ← {"spooled": {"id": 3}}
     ← {"failed":  {"id": 3, "reason": "the hub cannot be reached, …"}}
 
@@ -201,6 +257,7 @@ sends its spool again later.
 | `cv-core/src/bus/spool.rs` | what a place has promised to deliver |
 | `cv-core/src/bus/client.rs` | what a verb calls |
 | `cv/src/cmd/bus.rs` | the verbs and their text and `--json` output |
+| `cv/tests/bus.rs` | real processes and their exit codes |
 | `cv/src/cmd/bus/caller.rs` | which agent is calling |
 | `cv/src/cmd/bus/calls.rs` | the hook's notes on sub-agents' commands |
 | `cv-core/src/bus/joined.rs` | who joined from this machine, and the look at their transcripts |
@@ -212,6 +269,8 @@ Unix only for now. `client.rs` is the seam the verbs are written against:
     impl Client {
         pub fn connect() -> Result<Client>;                 // the place's socket, or an error naming the fix
         pub fn place(&self) -> &str;
+        pub fn db(&self) -> Option<&str>;                   // the hub database the place is linked to, or was last
+        pub fn kept(&self) -> (&[Kept], usize);             // what the place cannot deliver there
         pub fn call(&mut self, op: Op) -> Result<Answer>;   // one operation, its own op_id; NoAnswer without a hub
         pub fn changed(&mut self, within: Duration) -> Result<bool>;  // block until a tick or `within`
     }
@@ -243,16 +302,33 @@ Each verb is a new process, so `caller.rs` looks for what outlives it. Seen on m
 ## Exit codes
 
 0 done; 1 it broke; 2 the call was wrong; 3 not yet (queued, or the time ran out); 4 the answer is
-no (refused, a dead fence, a lock lost before its release); 5 an agent waited for, or asked with
-`ask --for`, has stopped: it has not finished, and can be resumed. `wait <agent>` gives 0 when that agent is
-done or gone. `lock` exits 0 only when the lock is
-held, and `ask --for` only with the answer. Mail is marked read after it is printed.
+no (refused, a dead fence, a lock that had ended before its release, a turn that is over); 5 an agent
+waited for, or asked with `ask --for`, has stopped: it has not finished, and can be resumed. `lock` exits
+0 only when the lock is held, and `ask --for` only with the answer. Mail is marked read after it is
+printed.
+
+`wait` is two things. Without names it returns for whatever happens: mail, an answer, the lock. With
+names, `cv bus wait builder && publish`, it returns only for the work of those agents: 0 when every one has
+said `done`, 4 when one ended without saying so, 5 when one has stopped, 3 when the time runs out or one of
+them asks the waiter something, which it prints. It holds to the run that has the name at its first
+look, which may be one that finished long ago, and says which it was. `builder@2` names one run, also one
+that has not begun.
 
 ## Resources
 
-A resource is a name with a kind. `file:` names become `file:<place>:<real path>`, because the same
-path on two machines is two files. `concept:` names a thing agents must not build twice. Everything
-else (`gpu:hbox`, `build:persvati`) is taken as written.
+A resource is a name with a kind, and has one holder on the whole hub.
+
+- `file:` is a real path on one machine. The hub keeps it under the machine's hardware id, so it stays the
+  same file when a place is renamed, and is the same one for two homes on that machine. People read
+  `file:<place>:<path>`, with the name that the machine's first place has now, and may write any of its
+  places' names.
+- `concept:` is a thing that the agents of one project must not build twice, so it belongs to a channel:
+  `concept:parser` is kept and shown as `concept:<channel>:parser`.
+- Everything else (`gpu:hbox`, `build:persvati`) is taken as written, in every channel alike.
+
+Whoever waits for an agent of another channel reads `ann in channel lean holds gpu:hbox (why)`, and that it
+takes a join to speak to it. Agents' names stay per channel. One machine in two containers with
+different ids is two machines here, and a file on a disk that both mount has two names.
 
 ## Next
 
