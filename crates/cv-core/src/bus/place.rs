@@ -170,7 +170,7 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
     survive_broken_pipes();
     let seat = Seat::take(dir, "place")?;
     let home = home_of(dir)?;
-    let spool = Spool::open(&dir.join("spool.jsonl"))?;
+    let spool = Spool::open(dir)?;
     let kept = spool.len();
     let (stop, stopped) = channel::<String>();
     let place = Arc::new(Place {

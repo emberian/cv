@@ -1,6 +1,6 @@
 //! The operations a place has promised to deliver, on disk in the order it took them.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -13,6 +13,21 @@ use super::wire::{Frame, Kept};
 use super::{Request, PROTOCOL};
 
 const MAX_BYTES: u64 = 64 << 20;
+
+/// The file in `bus`. Its name has the protocol in it: a cv that speaks another one would read the lines by
+/// other rules, and cannot be trusted to leave alone what it opens.
+pub(super) fn file(bus: &Path) -> PathBuf {
+    named(bus, PROTOCOL)
+}
+
+fn named(bus: &Path, protocol: u32) -> PathBuf {
+    bus.join(format!("spool-{protocol}.jsonl"))
+}
+
+/// What an earlier cv may have left. Up to 2 every protocol had the first name.
+fn earlier_files(bus: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(bus.join("spool.jsonl")).chain((2..PROTOCOL).map(|protocol| named(bus, protocol)))
+}
 
 /// The file is appended to, and written anew without what was delivered once nothing more can go to
 /// the hub at hand. After a crash the delivered part is sent again, and the hub knows each operation by
@@ -77,8 +92,13 @@ impl Entry {
 }
 
 impl Spool {
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        Self::read(path).with_context(|| format!("the spool {}", path.display()))
+    /// The spool in `bus`, with what an earlier cv kept there.
+    pub(super) fn open(bus: &Path) -> Result<Self> {
+        let path = file(bus);
+        for earlier in earlier_files(bus) {
+            carry_over(&earlier, &path).with_context(|| format!("the spool {}", earlier.display()))?;
+        }
+        Self::read(&path).with_context(|| format!("the spool {}", path.display()))
     }
 
     fn read(path: &Path) -> Result<Self> {
@@ -92,16 +112,12 @@ impl Spool {
         sync_dir(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        // A line without its end was being written when the place died, and was promised to nobody.
-        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        let whole = whole_lines(&bytes);
         Ok(Self {
             path: path.to_owned(),
             file,
-            len: whole as u64,
-            waiting: bytes[..whole]
-                .split_inclusive(|b| *b == b'\n')
-                .map(Entry::read)
-                .collect(),
+            len: whole.len() as u64,
+            waiting: whole.split_inclusive(|b| *b == b'\n').map(Entry::read).collect(),
             stale: false,
             unsettled: false,
             sync_dir,
@@ -222,6 +238,34 @@ impl Spool {
         }
         Ok(())
     }
+}
+
+/// A line without its end was being written when the place died, and was promised to nobody.
+fn whole_lines(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1)]
+}
+
+/// Put the lines of `earlier` behind those of `path`, and take that file away. Cut short, the next start
+/// does it again, and a line that is there already is not taken twice.
+fn carry_over(earlier: &Path, path: &Path) -> io::Result<()> {
+    let read = |path: &Path| match std::fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    let Some(theirs) = read(earlier)? else { return Ok(()) };
+    let ours = read(path)?.unwrap_or_default();
+    let ours = whole_lines(&ours);
+    let there: HashSet<&[u8]> = ours.split_inclusive(|b| *b == b'\n').collect();
+    let mut lines = ours.to_vec();
+    for line in whole_lines(&theirs).split_inclusive(|b| *b == b'\n') {
+        if !there.contains(line) {
+            lines.extend(line);
+        }
+    }
+    replace(path, &lines)?;
+    sync_dir(path)?;
+    std::fs::remove_file(earlier)?;
+    sync_dir(path)
 }
 
 /// Give `path` this content, whole or not at all. The name lasts once its directory is synced.

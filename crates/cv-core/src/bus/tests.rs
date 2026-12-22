@@ -463,7 +463,7 @@ fn what_was_spooled_survives_the_place_and_arrives_once_in_order() {
     place.kill();
 
     // Something was half written when the power went.
-    let spool = home.bus().join("spool.jsonl");
+    let spool = spool::file(&home.bus());
     let mut file = File::options().append(true).open(&spool).unwrap();
     file.write_all(br#"{"v":2,"id":9,"pla"#).unwrap();
     let kept = fs::read(&spool).unwrap();
@@ -547,7 +547,7 @@ fn what_was_said_to_one_hub_is_never_delivered_to_another() {
     let _hub = first.hub();
     let _place = home.place("p", &first.hub_socket());
     until("the first hub has all of it", || {
-        fs::metadata(home.bus().join("spool.jsonl")).unwrap().len() == 0
+        fs::metadata(spool::file(&home.bus())).unwrap().len() == 0
     });
     let agents = Op::Agents {
         channel: "c".into(),
@@ -591,7 +591,7 @@ fn said(db: &str, body: &str) -> Request {
 fn a_spool_promises_nothing_while_its_new_file_may_not_last() {
     let home = Home::new();
     fs::create_dir(home.bus()).unwrap();
-    let path = home.bus().join("spool.jsonl");
+    let path = spool::file(&home.bus());
     let on_disk = || -> Vec<String> {
         let text = fs::read_to_string(&path).unwrap();
         let bodies = text.lines().map(|line| match Frame::decode(line.as_bytes()).unwrap() {
@@ -600,7 +600,7 @@ fn a_spool_promises_nothing_while_its_new_file_may_not_last() {
         });
         bodies.collect()
     };
-    let mut spool = Spool::open(&path).unwrap();
+    let mut spool = Spool::open(&home.bus()).unwrap();
     let first = said("h1", "delivered");
     spool.keep(first.clone()).unwrap();
     spool.keep(said("h2", "waits")).unwrap();
@@ -617,12 +617,41 @@ fn a_spool_promises_nothing_while_its_new_file_may_not_last() {
     assert_eq!(on_disk(), ["waits", "next"], "it is in the file that has the name");
 }
 
+/// The cv before this one had its spool under one name in every protocol, and an older one rewrites by its
+/// own rules whatever it finds there.
+#[test]
+fn what_an_earlier_cv_kept_is_carried_over_and_out_of_its_reach() {
+    let home = Home::new();
+    let hub = home.hub();
+    let place = home.place("p", &home.hub_socket());
+    let (mut ann, mut bob) = (home.joined("ann"), home.joined("bob"));
+    hub.kill();
+    for body in ["one", "two"] {
+        assert_eq!(ann.say("bob", body), Answer::Spooled);
+    }
+    place.kill();
+    // As the earlier cv left them, a third half written. The first is here too: the carrying was cut short.
+    let (now, before) = (spool::file(&home.bus()), home.bus().join("spool.jsonl"));
+    let lines = fs::read_to_string(&now).unwrap();
+    fs::write(&before, format!("{lines}{{\"v\":2,\"id\"")).unwrap();
+    fs::write(&now, lines.split_inclusive('\n').next().unwrap()).unwrap();
+    let kept = Spool::open(&home.bus()).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(fs::read_to_string(&now).unwrap(), lines);
+    assert!(!before.exists());
+    drop(kept);
+
+    let _hub = home.hub();
+    let _place = home.place("p", &home.hub_socket());
+    until("both arrive", || bob.heard() == ["one", "two"]);
+}
+
 #[test]
 fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
     let home = Home::new();
     fs::create_dir(home.bus()).unwrap();
-    let path = home.bus().join("spool.jsonl");
-    let mut spool = Spool::open(&path).unwrap();
+    let path = spool::file(&home.bus());
+    let mut spool = Spool::open(&home.bus()).unwrap();
     for (db, body) in [("h1", "a"), ("h2", "b"), ("h1", "c"), ("h1", "d")] {
         spool.keep(said(db, body)).unwrap();
     }
@@ -638,7 +667,7 @@ fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
     file.write_all(newer.as_bytes()).unwrap();
     file.write_all(b"noise\n").unwrap();
 
-    let mut spool = Spool::open(&path).unwrap();
+    let mut spool = Spool::open(&home.bus()).unwrap();
     let mut sent = Vec::new();
     while let Some(request) = spool.next("h1").cloned() {
         let (_, text) = request.op.said().unwrap();
@@ -657,7 +686,7 @@ fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
     // The same from disk, byte for byte what was written. Only that a hub refused is asked again.
     spool.keep(said("h1", "e")).unwrap();
     drop(spool);
-    let spool = Spool::open(&path).unwrap();
+    let spool = Spool::open(&home.bus()).unwrap();
     assert_eq!(reasons(&spool).len(), 3);
     assert_eq!(spool.next("h1").unwrap().op.said().unwrap().1, "c");
     assert_eq!(spool.next("h2").unwrap().op.said().unwrap().1, "b");
@@ -694,13 +723,7 @@ fn versions_that_differ_say_so_before_anything_is_promised() {
         speaks: PROTOCOL,
     };
     assert_eq!(answer.outcome, Outcome::Refused(refusal));
-    assert_eq!(
-        fs::read_to_string(home.bus().join("spool.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(fs::read_to_string(spool::file(&home.bus())).unwrap().lines().count(), 1);
     place.kill();
 
     let socket = home.bus().join("place.sock");
@@ -880,7 +903,7 @@ fn a_renamed_place_keeps_its_agents_and_delivers_its_spool_once() {
     ann.lock("gpu").unwrap();
     hub.kill();
     assert_eq!(ann.say("bob", "one"), Answer::Spooled);
-    let spool = home.bus().join("spool.jsonl");
+    let spool = spool::file(&home.bus());
     let kept = fs::read(&spool).unwrap();
     let _hub = home.hub();
     until("it arrives", || bob.heard() == ["one"]);

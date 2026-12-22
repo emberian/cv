@@ -134,7 +134,7 @@ impl Client {
 
     /// The file it is in, one line for each.
     pub fn spool(&self) -> PathBuf {
-        self.dir.join("spool.jsonl")
+        super::spool::file(&self.dir)
     }
 
     /// Send one operation under an `op_id` of its own. If the connection is lost on the way it is

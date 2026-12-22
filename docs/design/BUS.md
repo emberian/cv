@@ -50,7 +50,7 @@ Measured 2026-12-21 over five xbus logs (about 81,000 events, 12-05 to 12-21) an
 
 ### When the hub cannot be reached
 
-- `status`, `say`, `ask`, `reply` and `done` are written to the place's spool (`bus/spool.jsonl`,
+- `status`, `say`, `ask`, `reply` and `done` are written to the place's spool (`bus/spool-2.jsonl`,
   synced before the agent is told) and sent in order when the hub is back. The answer says *spooled*.
   While the place cannot be sure of its file, because a rename may not last, it refuses instead.
   `op_id` makes a resend harmless. An operation whose answer was lost with the link is spooled too:
@@ -222,7 +222,9 @@ are in `cv-core/src/bus/model.rs`.
   answer `version` before they do or promise anything, and a place says its own in its hello, so that a
   client asks a place of another version nothing. A place whose hub speaks another protocol does not
   link, and keeps what its agents say. A spool keeps the lines of another version as they were written
-  and sends none of them. Whoever raises `PROTOCOL` decides what becomes of those.
+  and sends none of them. The protocol is in the file's name, so that an older cv, started again on this
+  home, cannot open it and read it by its own rules; what it kept itself is carried over at the next start of
+  this one. Whoever raises `PROTOCOL` decides what becomes of the older lines.
 - **A refusal means that nothing was done.** An answer's length is known before the hub commits, and a
   request whose answer would not fit a line is refused and undone. So that this never meets an ordinary
   request, an agent holds or names at most 256 things at once, of 64 KiB of names, and a turn names the
