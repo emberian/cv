@@ -446,12 +446,15 @@ fn a_resource_has_one_name() {
     let _ = &world;
     let here = std::env::current_dir().unwrap().canonicalize().unwrap();
     let main = format!("file:{}", here.join("src/main.rs").display());
+    let qualify = |name: &str| super::qualify(name, &|place| place == "mac");
+    let on_mac = format!("file:mac:{}/src/../src/./main.rs", here.display());
     let root = here.ancestors().find(|d| d.join(".git").exists()).unwrap();
     for name in [
         "file:src/main.rs",
         "file:./src/../src/main.rs",
         "file:crates/cv/src/main.rs",
         &main,
+        &on_mac,
     ] {
         assert_eq!(qualify(name).unwrap(), main, "{name}");
     }
@@ -467,6 +470,30 @@ fn a_resource_has_one_name() {
         .unwrap_err()
         .to_string()
         .contains("whole path"));
+
+    // By way of a link, also to a file or a directory that is not there yet.
+    let dir = std::env::temp_dir().join(format!("cv-bus-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("link/new.rs", dir.join("ahead")).unwrap();
+    std::os::unix::fs::symlink("round", dir.join("round")).unwrap();
+    let real = dir.canonicalize().unwrap().join("real");
+    for (name, is) in [
+        ("link/new.rs", "new.rs"),
+        ("ahead", "new.rs"),
+        ("link/../real/./new.rs", "new.rs"),
+        ("link/no/such.rs", "no/such.rs"),
+    ] {
+        let is = format!("file:{}", real.join(is).display());
+        for place in ["", "mac:"] {
+            let name = format!("file:{place}{}/{name}", dir.display());
+            assert_eq!(qualify(&name).unwrap(), is, "{name}");
+        }
+    }
+    for name in ["round", "no/../x.rs/.."] {
+        assert!(qualify(&format!("file:{}/{name}", dir.display())).is_err(), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What a person reads after the place was pointed at another hub.

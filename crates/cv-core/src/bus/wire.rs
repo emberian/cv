@@ -24,6 +24,9 @@ pub enum Signal {
         #[serde(default)]
         v: u32,
         place: String,
+        /// Every name that this machine goes by, as far as the place knows.
+        #[serde(default)]
+        places: Vec<String>,
         /// The hub database it is linked to, or was last.
         db: Option<String>,
         /// What it has promised to deliver and cannot deliver there: how much, and the first of it.
@@ -184,6 +187,7 @@ mod tests {
             Frame::Signal(Signal::Hello {
                 v: PROTOCOL,
                 place: "mac".into(),
+                places: vec!["mac".into()],
                 db: None,
                 kept: Vec::new(),
                 kept_count: 0,

@@ -173,7 +173,8 @@ pub enum Op {
     ///
     /// A thing has one name and one holder on the whole hub. `file:/path` is on the machine that asks,
     /// `file:<place>:/path` on that place's, `concept:` is the channel's own, and any other name is
-    /// taken as written.
+    /// taken as written. A path is refused unless it is plain: whole, and without `.`, `..` or an empty part.
+    /// Whoever asks resolves symlinks, which the hub cannot see.
     Lock {
         actor: Actor,
         resources: Vec<String>,
@@ -319,6 +320,9 @@ pub enum Reply {
         processes: Vec<Process>,
         /// Whether this told the hub anything an agent could notice.
         changed: bool,
+        /// Every name that the places on this machine go by: each is this machine in a `file:`.
+        #[serde(default)]
+        places: Vec<String>,
     },
     /// A spooled operation was refused. `seq` is the message that tells its agent, if there is one.
     Bounced {

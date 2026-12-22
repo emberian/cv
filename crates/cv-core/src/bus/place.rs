@@ -186,6 +186,7 @@ pub(super) fn run_in(dir: &Path, name: &str, reach: Reach, timing: Timing) -> Re
             waiting: BTreeMap::new(),
             last_id: 0,
             db: None,
+            places: vec![name.to_owned()],
             processes: HashSet::new(),
         }),
     });
@@ -234,6 +235,8 @@ struct State {
     last_id: u64,
     /// The hub database this place is linked to, or was last.
     db: Option<String>,
+    /// What this machine goes by, as the hub last told it.
+    places: Vec<String>,
     /// Where the live agents of this place run, as the hub last told it.
     processes: HashSet<Process>,
 }
@@ -285,6 +288,7 @@ impl Place {
         Signal::Hello {
             v: PROTOCOL,
             place: self.name.clone(),
+            places: state.places.clone(),
             db,
             kept_count: kept.len(),
             kept: kept.into_iter().take(KEPT_SHOWN).collect(),
@@ -459,8 +463,11 @@ impl Place {
             }
             Asker::Beat => {
                 match outcome? {
-                    Outcome::Ok(Reply::Present { db, processes, .. }) => {
+                    Outcome::Ok(Reply::Present {
+                        db, processes, places, ..
+                    }) => {
                         state.processes = processes.into_iter().collect();
+                        state.places = places;
                         state.db = Some(db);
                     }
                     Outcome::Refused(refusal) => {

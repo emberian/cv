@@ -1284,10 +1284,13 @@ impl Model {
                     processes.extend(a.process.clone().filter(|p| !processes.contains(p)));
                 }
                 processes.sort_by_key(|p| p.pid);
+                let machine = |home: &str| home.split(':').next().unwrap().to_owned();
+                let here = self.homes.iter().filter(|h| machine(&h.home) == machine(home));
                 Ok(Reply::Present {
                     db: self.db.clone(),
                     processes,
                     changed,
+                    places: here.map(|h| h.place.clone()).collect(),
                 })
             }
             Op::Done { actor, .. } => {

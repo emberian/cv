@@ -44,6 +44,7 @@ pub struct Client {
 struct Link {
     lines: Lines<UnixStream>,
     place: String,
+    places: Vec<String>,
     db: Option<String>,
     kept: (Vec<Kept>, usize),
 }
@@ -60,6 +61,7 @@ impl Link {
         let mut link = Self {
             lines: Lines::new(stream),
             place: String::new(),
+            places: Vec::new(),
             db: None,
             kept: (Vec::new(), 0),
         };
@@ -70,11 +72,15 @@ impl Link {
             ),
             Some(Frame::Signal(Signal::Hello {
                 place,
+                places,
                 db,
                 kept,
                 kept_count,
                 ..
-            })) => (link.place, link.db, link.kept) = (place, db, (kept, kept_count)),
+            })) => {
+                (link.place, link.places) = (place, places);
+                (link.db, link.kept) = (db, (kept, kept_count));
+            }
             Some(other) => bail!("the place began with {other:?}"),
             None => bail!("the place did not say hello within {RETURN_MAX:?}"),
         }
@@ -120,6 +126,11 @@ impl Client {
     /// The name of this machine's place.
     pub fn place(&self) -> &str {
         &self.link.place
+    }
+
+    /// Whether `place` is a name of this machine, by which a `file:` is one of its own.
+    pub fn is_here(&self, place: &str) -> bool {
+        place == self.link.place || self.link.places.iter().any(|name| name == place)
     }
 
     /// The hub database the place is linked to, or was last. `None` if it has not reached one yet.

@@ -551,7 +551,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let within = for_.as_deref().map(parse_for).transpose()?;
             let ttl_ms = ttl_ms(&ttl)?;
             let mut s = Session::open(&who, json)?;
-            return s.lock(qualified(&resources)?, ttl_ms, why, within);
+            return s.lock(s.qualified(&resources)?, ttl_ms, why, within);
         }
         BusCmd::Renew {
             resources,
@@ -563,7 +563,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let mut s = Session::open(&who, json)?;
             let op = Op::Renew {
                 actor: s.actor(),
-                resources: qualified(&resources)?,
+                resources: s.qualified(&resources)?,
                 ttl_ms,
             };
             let reply = s.call(op)?;
@@ -591,7 +591,7 @@ fn run(action: BusCmd) -> Result<i32> {
             let mut s = Session::open(&who, json)?;
             let op = Op::Release {
                 actor: s.actor(),
-                resources: qualified(&resources)?,
+                resources: s.qualified(&resources)?,
             };
             let reply = s.call(op)?;
             let Some(Reply::Released {
@@ -629,7 +629,7 @@ fn run(action: BusCmd) -> Result<i32> {
                 (Some(channel), None) => Some(channel.clone()),
                 _ => Some(Caller::find(who.pid)?.who(&who, link.db())?.actor.channel),
             };
-            let resource = qualify(&resource)?;
+            let resource = qualify(&resource, &|place| link.is_here(place))?;
             let op = Op::Check {
                 channel,
                 resource: resource.clone(),
@@ -712,6 +712,11 @@ impl Session {
 
     fn actor(&self) -> Actor {
         self.me.actor.clone()
+    }
+
+    fn qualified(&self, resources: &[String]) -> Result<Vec<String>> {
+        let is_here = |place: &str| self.link.is_here(place);
+        resources.iter().map(|resource| qualify(resource, &is_here)).collect()
     }
 
     fn call(&mut self, op: Op) -> Result<Option<Reply>> {
@@ -1528,12 +1533,10 @@ fn queued_text(behind: &[Blocker], more: usize, channel: &str) -> String {
 
 // Resources.
 
-fn qualified(raw: &[String]) -> Result<Vec<String>> {
-    raw.iter().map(|r| qualify(r)).collect()
-}
-
-/// A `file:` by its real path. The hub adds which machine that is on, and to a `concept:` its channel.
-fn qualify(raw: &str) -> Result<String> {
+/// A `file:` of this machine by its real path, also when a place of this machine is named with it. The hub
+/// adds which machine that is, and to a `concept:` its channel. What is on another machine cannot be looked
+/// at from here: it goes as written, and the hub refuses a path that is not plain.
+fn qualify(raw: &str, is_here: &dyn Fn(&str) -> bool) -> Result<String> {
     let Some((kind, rest)) = raw
         .split_once(':')
         .filter(|(kind, rest)| !kind.is_empty() && !kind.contains('/') && !rest.is_empty())
@@ -1542,9 +1545,13 @@ fn qualify(raw: &str) -> Result<String> {
             "{raw:?} needs a kind, so that everyone names it alike: file:{raw} for a file, or such as build:{raw}, concept:{raw}"
         ));
     };
-    if kind != "file" || rest.split_once(":/").is_some_and(|(place, _)| !place.contains('/')) {
-        return Ok(raw.to_owned());
-    }
+    let place = rest.split_once(":/").map(|(place, _)| place);
+    let rest = match place.filter(|place| !place.contains('/')) {
+        _ if kind != "file" => return Ok(raw.to_owned()),
+        None => rest,
+        Some(place) if is_here(place) => &rest[place.len() + 1..],
+        Some(_) => return Ok(raw.to_owned()),
+    };
     let cwd = cv_core::env::current_dir().context("reading the current directory")?;
     let path = match rest.strip_prefix("~/") {
         Some(rest) => crate::util::dirs_home().context("no home directory")?.join(rest),
@@ -1560,6 +1567,7 @@ fn qualify(raw: &str) -> Result<String> {
         .iter()
         .find(|p| p.exists())
         .or_else(|| places.iter().find(in_a_directory))
+        .or(path.is_absolute().then_some(&path))
     else {
         return Err(UsageError(format!(
             "file:{rest}: there is no such directory under {}. Give the whole path, or others will not collide with you",
@@ -1567,12 +1575,23 @@ fn qualify(raw: &str) -> Result<String> {
         ))
         .into());
     };
-    let real = match (found.canonicalize(), found.parent(), found.file_name()) {
-        (Ok(real), ..) => real,
-        (Err(_), Some(parent), Some(name)) => parent.canonicalize()?.join(name),
-        (Err(e), ..) => return Err(e).with_context(|| format!("file:{rest}")),
-    };
+    let real = real_path(found).with_context(|| format!("file:{rest}"))?;
     Ok(format!("file:{}", real.display()))
+}
+
+/// Without `.`, `..` and symlinks. What does not exist yet has the name it will have once it does.
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    let missing = match path.canonicalize() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
+        found => return found,
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(missing);
+    };
+    match std::fs::read_link(path) {
+        Ok(to) => real_path(&parent.join(to)),
+        Err(_) => Ok(real_path(parent)?.join(name)),
+    }
 }
 
 fn ttl_ms(s: &str) -> Result<i64> {

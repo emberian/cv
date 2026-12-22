@@ -642,10 +642,16 @@ impl At<'_> {
                         })
                     })?
                     .collect::<Result<_, _>>()?;
+                let places = self
+                    .tx
+                    .prepare_cached("SELECT place FROM places WHERE machine = ?1 ORDER BY id")?
+                    .query_map([machine_of(&self.request.home)], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
                 Ok(Reply::Present {
                     db: self.db.to_owned(),
                     processes,
                     changed,
+                    places,
                 })
             }
             Op::Overview { channel, ended } => Ok(Reply::Overview(self.overview(channel.as_deref(), *ended)?)),
@@ -1342,11 +1348,20 @@ impl At<'_> {
     }
 
     fn stored_file(&self, name: &str, path: &str) -> Step<String> {
-        if path.starts_with('/') {
-            return Ok(format!("file:{}:{path}", machine_of(&self.request.home)));
+        let place = match path.split_once(":/") {
+            _ if path.starts_with('/') => None,
+            Some((place, _)) => Some(place),
+            None => return Err(invalid(format!("{name}: name a file by its whole path")).into()),
+        };
+        // Two spellings would be two things. The hub cannot look at the file, so it takes one alone.
+        let path = place.map_or(path, |place| &path[place.len() + 1..]);
+        let is_plain = path == "/" || path[1..].split('/').all(|part| !matches!(part, "" | "." | ".."));
+        if !is_plain {
+            let reason = format!("{name}: name a file by its plain path, without `.`, `..`, `//` or a last `/`");
+            return Err(invalid(reason).into());
         }
-        let Some((place, _)) = path.split_once(":/") else {
-            return Err(invalid(format!("{name}: name a file by its whole path")).into());
+        let Some(place) = place else {
+            return Ok(format!("file:{}:{path}", machine_of(&self.request.home)));
         };
         let machine: Option<String> = self
             .tx
@@ -1356,7 +1371,7 @@ impl At<'_> {
         let Some(machine) = machine else {
             return Err(invalid(format!("{name}: no place goes by the name {place}")).into());
         };
-        Ok(format!("file:{machine}{}", &path[place.len()..]))
+        Ok(format!("file:{machine}:{path}"))
     }
 
     /// The same names as people read them, in order: a machine goes by the name of its first place.

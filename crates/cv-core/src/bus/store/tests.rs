@@ -338,6 +338,28 @@ fn a_file_is_named_by_its_machine_and_a_concept_by_its_channel() {
         "{refused:?}"
     );
 
+    for path in ["/./x", "/a/../x", "//x", "/x/", "/x/.", ":/x"] {
+        for name in [format!("file:{path}"), format!("file:far:{path}")] {
+            let refused = from(scratch, "scratch", lock(&bob, &[&name]));
+            assert!(
+                matches!(refused, Outcome::Refused(Refusal::Invalid { .. })),
+                "{name}: {refused:?}"
+            );
+        }
+    }
+    let present = from(
+        scratch,
+        "scratch",
+        Op::Presence {
+            dead: vec![],
+            turns: None,
+        },
+    );
+    assert!(
+        matches!(&present, Outcome::Ok(Reply::Present { places, .. }) if *places == ["new", "scratch"]),
+        "{present:?}"
+    );
+
     assert_eq!(first(from(main, "new", lock(&ann, &["concept:p"]))), "concept:cv:p");
     assert_eq!(
         first(from(scratch, "scratch", lock(&bob, &["concept:p"]))),

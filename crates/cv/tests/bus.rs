@@ -141,6 +141,15 @@ fn a_script_learns_from_the_exit_code_how_things_went() {
     m.ok("builder", &["lock", "gpu:one"]);
     let (code, text) = m.cv("lead", &["lock", "gpu:one"]);
     assert!(code == 3 && text.contains("builder holds gpu:one"), "{text}");
+    // One file, by its path and by the name of this machine's place.
+    let file = m.home.join("a.rs").display().to_string();
+    m.ok("builder", &["lock", &format!("file:{file}")]);
+    let other = format!("file:here:{}/bus/../a.rs", m.home.display());
+    let (code, text) = m.cv("lead", &["lock", &other]);
+    assert!(code == 3 && text.contains("builder holds file:here:"), "{text}");
+    let (code, text) = m.cv("lead", &["lock", "file:far:/x/../y"]);
+    assert!(code == 4 && text.contains("plain path"), "{text}");
+    m.cv("lead", &["lock", "gpu:one"]);
     let gave_up = m.ok("lead", &["release", "gpu:one"]);
     assert!(gave_up.contains("Gave up the turn for gpu:one"), "{gave_up}");
     let (code, text) = m.cv("lead", &["release", "gpu:one"]);

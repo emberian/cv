@@ -249,7 +249,7 @@ transcript moment that sent the message. `cv bus` prints it when the two are ove
 
 A place says three things a hub does not:
 
-    ← {"hello":   {"v": 2, "place": "mac", "db": "<database id>", "kept": [], "kept_count": 0}}
+    ← {"hello":   {"v": 2, "place": "mac", "places": ["mac"], "db": "<database id>", "kept": [], "kept_count": 0}}
                                                            first, to every client
     ← {"spooled": {"id": 3}}
     ← {"failed":  {"id": 3, "reason": "the hub cannot be reached, …"}}
@@ -282,6 +282,7 @@ Unix only for now. `client.rs` is the seam the verbs are written against:
     impl Client {
         pub fn connect() -> Result<Client>;                 // the place's socket, or an error naming the fix
         pub fn place(&self) -> &str;
+        pub fn is_here(&self, place: &str) -> bool;         // whether a `file:` with that name is on this machine
         pub fn db(&self) -> Option<&str>;                   // the hub database the place is linked to, or was last
         pub fn kept(&self) -> (&[Kept], usize);             // what the place cannot deliver there
         pub fn call(&mut self, op: Op) -> Result<Answer>;   // one operation, its own op_id; NoAnswer without a hub
@@ -347,6 +348,15 @@ A resource is a name with a kind, and has one holder on the whole hub.
   same file when a place is renamed, and is the same one for two homes on that machine. People read
   `file:<place>:<path>`, with the name that the machine's first place has now, and may write any of its
   places' names.
+
+  A file has one name however it is spelled. `cv bus` resolves every path on its own machine, whether or not a
+  place is named with it: relative parts and symlinks go, and a file that does not exist yet has the name it
+  will have. The answer to a place's `presence` lists the names its machine goes by, and its hello passes them
+  on. A path on another machine cannot be looked at from here. The hub takes it only if it is plain, that is
+  whole and without `.`, `..`, `//` or a `/` at the end, and refuses it otherwise. A symlink over there is not
+  noticed: name such a file as the overview shows it, or by its real path. Where a disk ignores
+  the case of names, a file that exists has the name on the disk, and one that does not exist yet the name as
+  typed, so two agents that create `New.rs` and `new.rs` do not collide.
 - `concept:` is a thing that the agents of one project must not build twice, so it belongs to a channel:
   `concept:parser` is kept and shown as `concept:<channel>:parser`.
 - Everything else (`gpu:hbox`, `build:persvati`) is taken as written, in every channel alike.
