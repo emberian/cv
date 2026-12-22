@@ -39,10 +39,13 @@ impl Hub {
             other => panic!("{other:?}"),
         }
     }
-    fn wait(&mut self, actor: &Actor, queued: Option<&Queued>, agents: &[&str]) -> Result<Woken> {
-        let agents: Vec<String> = agents.iter().map(|a| a.to_string()).collect();
+    fn wait(&mut self, actor: &Actor, queued: Option<&Queued>) -> Result<Woken> {
         let deadline = Instant::now() + Duration::from_millis(50);
-        wait_for(self, actor, queued, &agents, false, deadline)
+        wait_for(self, actor, queued, false, deadline)
+    }
+    fn wait_for_end(&mut self, actor: &Actor, agents: &[&str]) -> Ended {
+        let runs = agents.iter().map(|agent| run_named(agent).unwrap()).collect();
+        wait_for_end(self, actor, runs, Instant::now() + Duration::from_millis(50)).unwrap()
     }
 }
 
@@ -111,22 +114,13 @@ fn a_wait_returns_with_what_happened() {
     let mut hub = Hub::new();
     let (a, b) = (hub.join("a", 1), hub.join("b", 2));
 
-    let nothing = hub.wait(&a, None, &["b", "c"]).unwrap();
+    let nothing = hub.wait(&a, None).unwrap();
     assert!(!nothing.happened());
-    let text = timeout_text(
-        &nothing,
-        "cv",
-        &["b".into(), "c".into()],
-        Duration::from_secs(5),
-        " --as a",
-    );
-    assert!(
-        text.contains("Time ran out") && text.contains("Not joined yet: c"),
-        "{text}"
-    );
+    let text = timeout_text(&nothing, "cv", Duration::from_secs(5), " --as a");
+    assert!(text.contains("Time ran out"), "{text}");
 
     hub.meanwhile = vec![say(&b, Some("a"), "first line\nsecond line")];
-    let mail = hub.wait(&a, None, &[]).unwrap();
+    let mail = hub.wait(&a, None).unwrap();
     assert!(
         mail.text("cv", "")
             .contains("b to you: \n    first line\n    second line\n"),
@@ -135,20 +129,82 @@ fn a_wait_returns_with_what_happened() {
     );
 
     // Not acknowledged, so a wait whose process died printing gives it again.
-    assert_eq!(hub.wait(&a, None, &[]).unwrap().mail.messages, mail.mail.messages);
+    assert_eq!(hub.wait(&a, None).unwrap().mail.messages, mail.mail.messages);
     let through = mail.mail.messages[0].seq;
     hub.ask(Op::Ack {
         actor: a.clone(),
         through,
         direct_only: false,
     });
+    assert!(!hub.wait(&a, None).unwrap().happened());
+}
 
-    hub.meanwhile = vec![Op::Done {
-        actor: b,
-        summary: "it is in".into(),
+/// `cv bus wait builder && publish`: what ends it, and what must not.
+#[test]
+fn a_wait_for_an_agent_ends_with_its_work_and_with_nothing_else() {
+    let mut hub = Hub::new();
+    let (a, b, c) = (hub.join("a", 1), hub.join("b", 2), hub.join("c", 3));
+    let done = |actor: &Actor, summary: &str| Op::Done {
+        actor: actor.clone(),
+        summary: summary.into(),
+    };
+    hub.meanwhile = vec![say(&c, Some("a"), "unrelated"), say(&b, Some("a"), "halfway")];
+    let still = hub.wait_for_end(&a, &["b", "d"]);
+    assert_eq!(still.code, NOT_YET);
+    let text = still.text(Duration::from_secs(5));
+    assert!(
+        text.starts_with("b@1 has not finished.\nd has not joined yet.\nTime ran out after"),
+        "{text}"
+    );
+
+    // It finishes, and before anyone looks a successor has its name. The wait began with the first.
+    hub.meanwhile = vec![say(&c, None, "a pause"), done(&b, "it is in")];
+    let first = hub.wait_for_end(&a, &["b"]);
+    assert_eq!(first.code, 0);
+    assert!(first.text(WHILE).contains("b@1 finished at ") && first.text(WHILE).contains(": it is in\n"));
+    let second = hub.join("b", 4);
+    let runs = vec![Run {
+        name: "b".into(),
+        incarnation: Some(1),
     }];
-    let ended = hub.wait(&a, None, &["b"]).unwrap();
-    assert_eq!(ended.text("cv", ""), "b has finished: it is in\n");
+    let looked = wait_for_end(&mut hub, &a, runs, Instant::now()).unwrap();
+    assert_eq!((looked.code, looked.runs[0].1.as_ref().unwrap().superseded), (0, true));
+    assert_eq!(hub.wait_for_end(&a, &["b"]).code, NOT_YET);
+    let shown = render_overview(&overview(&mut hub, None, false).unwrap(), false, false);
+    assert!(shown.contains("finished: b@1\n"), "{shown}");
+    let all = render_overview(&overview(&mut hub, None, true).unwrap(), true, false);
+    assert!(all.contains("b@1  mac  finished  it is in"), "{all}");
+
+    // All of them, not one; and an end without a word is no success.
+    hub.meanwhile = vec![done(&second, "again")];
+    assert_eq!(hub.wait_for_end(&a, &["b", "c"]).code, NOT_YET);
+    hub.meanwhile = vec![Op::Presence {
+        dead: vec![process(3)],
+        turns: None,
+    }];
+    let gone = hub.wait_for_end(&a, &["b", "c"]);
+    assert_eq!(gone.code, NO);
+    assert!(gone.text(WHILE).contains("c@1 is gone: it ended without `done`."));
+    // A run that has not begun is waited for.
+    assert_eq!(hub.wait_for_end(&a, &["b@3"]).code, NOT_YET);
+    assert!(run_named("b@x").is_err());
+}
+const WHILE: Duration = Duration::from_secs(5);
+
+/// Otherwise each would wait for the other until the time runs out.
+#[test]
+fn a_question_from_the_agent_waited_for_is_brought_at_once() {
+    let mut hub = Hub::new();
+    let (a, b) = (hub.join("a", 1), hub.join("b", 2));
+    hub.meanwhile = vec![Op::Ask {
+        actor: b,
+        to: "a".into(),
+        body: "which one?".into(),
+    }];
+    let asked = hub.wait_for_end(&a, &["b"]);
+    assert_eq!(asked.code, NOT_YET);
+    assert!(!asked.text(WHILE).contains("Time ran out"));
+    assert_eq!(asked.json()["messages"][0]["body"], "which one?");
 }
 
 #[test]
@@ -158,16 +214,16 @@ fn a_wait_keeps_the_turn_and_brings_the_lock() {
     hub.ask(lock(&b, &["build:x"]));
     let x = queued(&mut hub, &a, &["build:x"]);
 
-    let still = hub.wait(&a, Some(&x), &[]).unwrap();
+    let still = hub.wait(&a, Some(&x)).unwrap();
     assert!(!still.happened());
-    let text = timeout_text(&still, "cv", &[], Duration::from_secs(5), "");
+    let text = timeout_text(&still, "cv", Duration::from_secs(5), "");
     assert!(text.contains("Queued, not locked. b holds build:x (why)."), "{text}");
 
     hub.meanwhile = vec![Op::Release {
         actor: b,
         resources: Vec::new(),
     }];
-    let woken = hub.wait(&a, Some(&x), &[]).unwrap();
+    let woken = hub.wait(&a, Some(&x)).unwrap();
     assert_eq!(woken.granted[0].resource, "build:x");
     assert!(
         woken.text("cv", " --as a").contains("cv bus release build:x --as a"),
@@ -188,12 +244,12 @@ fn a_wait_ends_with_the_turn_it_waits_for() {
         resources: Vec::new(),
     };
     hub.meanwhile = vec![release(&a)];
-    let woken = hub.wait(&a, Some(&x), &[]).unwrap();
+    let woken = hub.wait(&a, Some(&x)).unwrap();
     assert!(woken.only_turn_over() && woken.granted.is_empty());
     assert!(woken.text("cv", "").contains("Not locked: build:x. That turn is over"));
     // The thing is free now, and the old wait still gets nothing.
     hub.ask(release(&b));
-    let again = hub.wait(&a, Some(&x), &[]).unwrap();
+    let again = hub.wait(&a, Some(&x)).unwrap();
     assert!(again.only_turn_over());
     assert!(overview(&mut hub, None, false).unwrap().leases.is_empty());
 }
@@ -260,10 +316,13 @@ fn a_hub_out_of_reach_is_said_when_the_time_runs_out() {
     let mut hub = Hub::new();
     let a = hub.join("a", 1);
     hub.reachable = false;
-    let woken = hub.wait(&a, None, &["b"]).unwrap();
-    let text = timeout_text(&woken, "cv", &["b".into()], Duration::from_secs(5), "");
+    let woken = hub.wait(&a, None).unwrap();
+    let text = timeout_text(&woken, "cv", Duration::from_secs(5), "");
     assert!(text.contains("something may have, unseen: no link"), "{text}");
-    assert!(!text.contains("Not ended"), "it is not known: {text}");
+    let ended = hub.wait_for_end(&a, &["b"]);
+    assert_eq!(ended.code, NOT_YET);
+    let text = ended.text(WHILE);
+    assert!(text.contains("is not known: no link"), "{text}");
 }
 
 /// What does not fit one harness's output is left unread, not cut.
@@ -464,14 +523,14 @@ fn a_stop_is_shown_from_every_side() {
         }),
     };
     hub.meanwhile = vec![turns(&[&main, &bob], &[&child])];
-    let woken = hub.wait(&bob, None, &["child"]).unwrap();
-    assert!(woken.only_stopped());
-    let text = woken.text("cv", "");
+    let woken = hub.wait_for_end(&bob, &["child"]);
+    assert_eq!(woken.code, STOPPED);
+    let text = woken.text(WHILE);
     assert!(
-        text.contains("child has stopped without `done`") && text.contains("SendMessage to a17"),
+        text.contains("child@1 has stopped without `done`") && text.contains("SendMessage to a17"),
         "{text}"
     );
-    assert_eq!(woken.json()["stopped"][0]["state"], "stopped");
+    assert_eq!(woken.json()["agents"][0]["state"], "stopped");
 
     let ask = |actor: &Actor| Op::Ask {
         actor: actor.clone(),
@@ -487,7 +546,7 @@ fn a_stop_is_shown_from_every_side() {
         "child has stopped. main can resume it and has been told."
     );
     assert!(said(&mut hub, &main).contains("Resume it: SendMessage to a17"));
-    let told = hub.wait(&main, None, &[]).unwrap().text("cv", "");
+    let told = hub.wait(&main, None).unwrap().text("cv", "");
     assert!(
         told.contains("the bus tells you: child has stopped, and #1 waits for it"),
         "{told}"
@@ -516,8 +575,5 @@ fn a_stop_is_shown_from_every_side() {
         "{later}"
     );
     assert!(!later.contains("child"), "{later}");
-    assert_eq!(
-        hub.wait(&bob, None, &["child"]).unwrap().ended[0].state,
-        AgentState::Gone
-    );
+    assert_eq!(hub.wait_for_end(&bob, &["child"]).code, NO);
 }

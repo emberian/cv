@@ -104,7 +104,7 @@ enum Step {
     /// Speak with the handle from before the last join. Spooled words come back when refused.
     Stale {
         who: usize,
-        lock: bool,
+        what: usize,
         spooled: bool,
     },
     /// Somebody else speaks as this agent: from another home, or meaning another hub's agent.
@@ -241,7 +241,7 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
             },
             24 => Step::Stale {
                 who,
-                lock: rng.one_in(3),
+                what: rng.below(3),
                 spooled: rng.one_in(2),
             },
             25 | 26 => Step::Resend { back: rng.below(12) },
@@ -350,6 +350,8 @@ struct MHome {
 struct Model {
     wall: i64,
     agents: Vec<MAgent>,
+    /// The runs whose name somebody else has now, as they ended.
+    earlier: Vec<MAgent>,
     leases: Vec<MLease>,
     fences: Vec<(String, i64)>,
     /// In the order they were asked.
@@ -393,6 +395,10 @@ impl Model {
         }
         self.leases.retain(|l| l.left > 0);
         self.turns.retain(|t| t.left > 0);
+        // Also when this request is refused: the look that follows each of them tells the hub the time.
+        for agent in self.agents.iter_mut().chain(&mut self.earlier) {
+            agent.ended_at = agent.ended_at.map(|at| at.min(wall));
+        }
         // BUS.md: a name another home has is refused, and changes nothing.
         if self
             .homes
@@ -412,9 +418,6 @@ impl Model {
             for agent in self.agents.iter_mut().filter(|a| a.home == request.home) {
                 agent.turn = AgentState::Unseen;
             }
-        }
-        for agent in &mut self.agents {
-            agent.ended_at = agent.ended_at.map(|at| at.min(wall));
         }
         let heard = MHome {
             home: request.home.clone(),
@@ -459,7 +462,7 @@ impl Model {
             }
             Err(refusal) => {
                 *self = before;
-                let (true, Op::Say { actor, .. }) = (request.spooled, &request.op) else {
+                let Some((actor, _)) = request.op.said().filter(|_| request.spooled) else {
                     return Outcome::Refused(refusal);
                 };
                 let name = key(actor);
@@ -969,6 +972,11 @@ impl Model {
                     && (same_process || (same_session && process.is_none() && old.process.is_none()));
                 if !still_running {
                     self.forget_claims(name);
+                    self.earlier.push(MAgent {
+                        ended: old.ended.or(Some(AgentState::Gone)),
+                        ended_at: old.ended_at.or(Some(self.wall)),
+                        ..old.clone()
+                    });
                 }
                 let agent = &mut self.agents[i];
                 agent.incarnation += i64::from(!still_running);
@@ -1183,6 +1191,12 @@ impl Model {
                 })
             }
             Op::Done { actor, .. } => {
+                let is = |a: &&mut MAgent| a.name == key(actor) && a.incarnation == actor.incarnation;
+                let cut_off = |a: &&mut MAgent| a.ended == Some(AgentState::Gone) && a.home == home;
+                if let Some(run) = self.earlier.iter_mut().filter(is).find(cut_off) {
+                    run.ended = Some(AgentState::Done);
+                    return Ok(Reply::Done);
+                }
                 let i = self.speaker(actor)?;
                 for m in self.messages.iter_mut().filter(|m| m.from == key(actor)) {
                     m.ask = m.ask.map(|state| if state == "open" { "moot" } else { state });
@@ -1213,18 +1227,23 @@ impl Model {
 
     /// The parts of an overview a history can change, as text.
     fn overview(&self) -> String {
-        let mut agents: Vec<&MAgent> = self.agents.iter().collect();
-        agents.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut agents: Vec<&MAgent> = self.agents.iter().chain(&self.earlier).collect();
+        agents.sort_by_key(|a| (a.name.clone(), a.incarnation));
         let mut out = String::new();
         let all = agents.len();
         agents.retain(|a| a.ended_at.is_none_or(|at| self.wall - at < DAY));
         let _ = writeln!(out, "hidden {}", all - agents.len());
         for a in agents {
-            let unread = self.unread(a, true).len();
+            let has_name = self
+                .agents
+                .iter()
+                .any(|b| (&b.name, b.incarnation) == (&a.name, a.incarnation));
+            let unread = if has_name { self.unread(a, true).len() } else { 0 };
             let _ = writeln!(
                 out,
-                "{} {} {:?} {:?} unread {unread}",
+                "{}@{} {} {:?} {:?} unread {unread}",
                 a.name,
+                a.incarnation,
                 self.home(a).place,
                 self.state(a),
                 a.session
@@ -1299,8 +1318,8 @@ fn overview_text(o: &Overview) -> String {
     for a in &o.agents {
         let _ = writeln!(
             out,
-            "{}/{} {} {:?} {:?} unread {}",
-            a.channel, a.name, a.place, a.state, a.session, a.unread_direct
+            "{}/{}@{} {} {:?} {:?} unread {}",
+            a.channel, a.name, a.incarnation, a.place, a.state, a.session, a.unread_direct
         );
     }
     for LeaseRow {
@@ -1652,9 +1671,14 @@ impl Run {
                     },
                 )?;
             }
-            Step::Stale { who, lock, spooled } => {
+            Step::Stale { who, what, spooled } => {
                 if let Some((actor, home)) = self.handles[who].iter().rev().nth(1).cloned() {
-                    let op = if lock {
+                    let op = if what == 0 {
+                        Op::Done {
+                            actor,
+                            summary: "late".into(),
+                        }
+                    } else if what == 1 {
                         Op::Lock {
                             actor,
                             resources: vec!["p".into()],

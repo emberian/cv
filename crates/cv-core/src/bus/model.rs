@@ -74,6 +74,13 @@ impl From<&Actor> for Who {
     }
 }
 
+/// One agent's work under a name, from its join to its end. Without `incarnation`, whoever has the name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub name: String,
+    pub incarnation: Option<i64>,
+}
+
 /// The operating-system process an agent runs in, exact across pid reuse and reboots.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Process {
@@ -203,10 +210,10 @@ pub enum Op {
         channel: Option<String>,
         ended: bool,
     },
-    /// The rows of these agents, whenever they ended.
+    /// How these runs stand, whenever they ended and whoever has the name now.
     Agents {
         channel: String,
-        names: Vec<String>,
+        runs: Vec<Run>,
     },
 }
 
@@ -309,8 +316,9 @@ pub enum Reply {
         seq: Option<i64>,
     },
     Overview(Overview),
+    /// One for each run asked for, in that order; `None` where there has been none.
     Agents {
-        agents: Vec<AgentRow>,
+        agents: Vec<Option<AgentRow>>,
     },
 }
 
@@ -455,6 +463,9 @@ pub struct PlaceRow {
 pub struct AgentRow {
     pub channel: String,
     pub name: String,
+    pub incarnation: i64,
+    /// Another agent has taken up the name since. How this one ended stays on record.
+    pub superseded: bool,
     pub place: String,
     pub state: AgentState,
     pub session: Option<String>,

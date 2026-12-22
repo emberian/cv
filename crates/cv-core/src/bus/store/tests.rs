@@ -837,6 +837,66 @@ fn a_message_to_oneself_is_delivered() {
     assert_eq!(bodies, ["after the compaction, look at x"]);
 }
 
+fn run(name: &str, incarnation: Option<i64>) -> Run {
+    Run {
+        name: name.into(),
+        incarnation,
+    }
+}
+
+/// Three agents under one name: one finished, one was replaced where it stood, and one is at work.
+#[test]
+fn how_a_run_ended_is_on_record_after_the_name_has_passed_on() {
+    let mut w = World::new();
+    let done = |actor: &Actor, summary: &str| Op::Done {
+        actor: actor.clone(),
+        summary: summary.into(),
+    };
+    let first = w.join("mac", "a", 1);
+    w.ok(done(&first, "the first is in"));
+    let second = w.join("mac", "a", 2);
+    let third = w.join("mac", "a", 3); // Its session went on in another process.
+    let rows = |w: &mut World| match w.ok(Op::Agents {
+        channel: "c".into(),
+        runs: vec![run("a", Some(1)), run("a", Some(2)), run("a", None), run("a", Some(4))],
+    }) {
+        Reply::Agents { agents } => agents
+            .into_iter()
+            .map(|a| a.map(|a| (a.incarnation, a.superseded, a.state, a.status)))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    let landed = Some((1, true, AgentState::Done, Some("the first is in".to_owned())));
+    let working = Some((3, false, AgentState::Live, None));
+    assert_eq!(
+        rows(&mut w),
+        [
+            landed.clone(),
+            Some((2, true, AgentState::Gone, None)),
+            working.clone(),
+            None
+        ]
+    );
+    // The second's last word was on its way, and is its own and not its successor's.
+    w.ok(done(&second, "the second too"));
+    let late = Some((2, true, AgentState::Done, Some("the second too".to_owned())));
+    assert_eq!(rows(&mut w), [landed, late, working, None]);
+    assert!(matches!(
+        w.refused(done(&second, "once more")),
+        Refusal::Superseded { .. }
+    ));
+    assert!(matches!(
+        w.refused(done(&first, "once more")),
+        Refusal::Superseded { .. }
+    ));
+    assert_eq!(
+        w.state("a"),
+        AgentState::Done,
+        "the overview lists all three, the first one first"
+    );
+    w.ok(say(&third, None, "still here"));
+}
+
 #[test]
 fn a_successor_does_not_speak_for_its_predecessor() {
     let mut w = World::new();
@@ -865,7 +925,7 @@ fn a_successor_does_not_speak_for_its_predecessor() {
     }) else {
         panic!()
     };
-    assert_eq!((&o.agents[0].session, &o.agents[0].status), (&None, &None));
+    assert_eq!((&o.agents[1].session, &o.agents[1].status), (&None, &None));
     // Nor can the predecessor's session take the name back from under it.
     assert!(matches!(w.refused(unnamed(Some("a"), 9)), Refusal::NameTaken { .. }));
 }
@@ -1205,10 +1265,11 @@ fn who_ended_over_a_day_ago_is_counted_and_not_listed() {
     // Someone who waits for it still learns that it ended.
     let op = Op::Agents {
         channel: "c".into(),
-        names: vec!["a".into(), "nobody".into()],
+        runs: vec![run("a", None), run("nobody", None)],
     };
     let Reply::Agents { agents } = w.ok(op) else { panic!() };
-    assert_eq!((agents.len(), agents[0].state), (1, AgentState::Done));
+    assert_eq!(agents[0].as_ref().unwrap().state, AgentState::Done);
+    assert_eq!(agents[1], None);
     // An agent that is still here is listed however long it has been silent.
     assert_eq!(w.state(&b.name), AgentState::Unseen);
 }

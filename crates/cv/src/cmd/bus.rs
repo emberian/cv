@@ -2,7 +2,7 @@
 //! the hub's (`cv_core::bus`); this file says who is calling ([`caller`]), asks, and prints.
 //!
 //! Exit codes: 0 done, 1 it broke, 2 the call was wrong, 3 not yet (queued, or the time ran out),
-//! 4 the answer is no, 5 an agent waited for has stopped and can be resumed.
+//! 4 the answer is no, 5 an agent waited for has stopped: it has not finished, and can be resumed.
 
 mod caller;
 mod calls;
@@ -123,17 +123,23 @@ pub(crate) enum BusCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Return when something happens for you: mail, an answer, a lock you are queued for, or a named
-    /// agent ending or stopping. Prints what happened. Exits 3 when the time runs out, and 5 when all
-    /// that happened is that an agent stopped: it has not finished, and can be resumed.
+    /// Without names: return when something happens for you, which is mail, an answer, or the lock you are
+    /// queued for, and print it. With names: return when the work of those agents is over, and for
+    /// nothing else, so that `cv bus wait builder && publish` publishes only what builder finished.
+    ///
+    /// With names it exits 0 when every one of them has said `done`; 4 when one has ended without saying
+    /// so; 5 when one has stopped, which is not finished, and can be resumed; 3 when the time runs out,
+    /// or one of them asks you something, which is printed. It waits for the agent that has the name when
+    /// it first looks, and a successor under that name does not count. To mean one run and no other, add
+    /// its number, as the overview and this command print it: `builder@2`.
     Wait {
-        /// Also return when one of these agents finishes, stops, or its process ends.
+        /// Agents whose work to wait for.
         agents: Vec<String>,
         /// How long (`30s`, `5m`). Keep it under your harness's limit for one command.
         #[arg(long = "for", value_name = "DURATION", default_value = WAIT)]
         for_: String,
         /// Do not return for messages to everyone.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "agents")]
         direct: bool,
         #[command(flatten)]
         who: WhoArgs,
@@ -469,7 +475,7 @@ fn run(action: BusCmd) -> Result<i32> {
                         }
                         return Ok(STOPPED);
                     }
-                    s.wait(Goal::Answer(seq), Vec::new(), within, true)
+                    s.wait(Goal::Answer(seq), within, true)
                 }
                 None => {
                     s.sent(&reply, &to, true)?;
@@ -511,14 +517,18 @@ fn run(action: BusCmd) -> Result<i32> {
             json,
         } => {
             let within = parse_for(&for_)?;
+            let runs: Vec<Run> = agents.iter().map(|agent| run_named(agent)).collect::<Result<_>>()?;
             let mut s = Session::open(&who, json)?;
-            if agents.contains(&s.me.actor.name) {
+            if runs.is_empty() {
+                return s.wait(Goal::Anything, within, direct);
+            }
+            if runs.iter().any(|run| run.name == s.me.actor.name) {
                 return usage(format!(
                     "{} is you. Name other agents to wait for, or none",
                     s.me.actor.name
                 ));
             }
-            return s.wait(Goal::Anything, agents, within, direct);
+            return s.wait_for_end(runs, within);
         }
         BusCmd::Lock {
             resources,
@@ -789,7 +799,7 @@ impl Session {
                 self.caller.set_turn(&self.me, queued.clone())?;
                 self.me.queued = Some(queued);
                 match within {
-                    Some(within) => self.wait(Goal::Lock, Vec::new(), within, true),
+                    Some(within) => self.wait(Goal::Lock, within, true),
                     None => {
                         if self.json {
                             print_json(&reply)?;
@@ -815,16 +825,13 @@ impl Session {
         self.caller.end_turn(&self.me, turn)
     }
 
-    fn wait(&mut self, goal: Goal, agents: Vec<String>, within: Duration, direct: bool) -> Result<i32> {
+    fn wait(&mut self, goal: Goal, within: Duration, direct: bool) -> Result<i32> {
         let mut what: Vec<String> = vec![match goal {
             Goal::Answer(seq) => format!("the answer to #{seq}"),
             _ => "mail".into(),
         }];
         if let Some(q) = &self.me.queued {
             what.push(format!("the lock on {}", clean(&q.resources.join(", "))));
-        }
-        if !agents.is_empty() {
-            what.push(format!("{} to end or stop", agents.join(" or ")));
         }
         eprintln!(
             "cv bus: waiting for {}, for {}",
@@ -833,20 +840,10 @@ impl Session {
         );
         let deadline = Instant::now() + within;
         let queued = self.me.queued.clone();
-        let woken = wait_for(
-            &mut self.link,
-            &self.me.actor,
-            queued.as_ref(),
-            &agents,
-            direct,
-            deadline,
-        );
+        let woken = wait_for(&mut self.link, &self.me.actor, queued.as_ref(), direct, deadline);
         let woken = self.noting_loss(woken)?;
         if !woken.happened() && !self.json {
-            println!(
-                "{}",
-                timeout_text(&woken, &self.me.actor.channel, &agents, within, &self.suffix)
-            );
+            println!("{}", timeout_text(&woken, &self.me.actor.channel, within, &self.suffix));
         } else {
             self.show(&woken)?;
         }
@@ -854,7 +851,6 @@ impl Session {
             self.end_turn(queued.turn)?;
         }
         Ok(match goal {
-            Goal::Anything if woken.only_stopped() => STOPPED,
             Goal::Anything if woken.only_turn_over() => NO,
             Goal::Anything if woken.happened() => 0,
             Goal::Lock if !woken.granted.is_empty() => 0,
@@ -875,6 +871,44 @@ impl Session {
         })
     }
 
+    /// Until the work of all of `runs` is over.
+    fn wait_for_end(&mut self, runs: Vec<Run>, within: Duration) -> Result<i32> {
+        let names: Vec<String> = runs.iter().map(run_name).collect();
+        eprintln!(
+            "cv bus: waiting for {} to finish, for {}",
+            names.join(" and "),
+            fmt_duration(within.as_millis() as u64)
+        );
+        if let Some(queued) = &self.me.queued {
+            eprintln!(
+                "cv bus: this does not keep your turn for {}; cv bus wait{} without names does",
+                clean(&queued.resources.join(", ")),
+                self.suffix
+            );
+        }
+        let ended = wait_for_end(&mut self.link, &self.me.actor, runs, Instant::now() + within);
+        let ended = self.noting_loss(ended)?;
+        if self.json {
+            print_json(&ended.json())?;
+        } else {
+            print!("{}", ended.text(within));
+        }
+        if let Some(mail) = ended.asked {
+            if self.json {
+                // It is in the object above.
+                self.read(&mail)?;
+            } else {
+                self.show(&Woken {
+                    mail,
+                    ..Woken::default()
+                })?;
+            }
+        } else {
+            self.hint_unread();
+        }
+        Ok(ended.code)
+    }
+
     /// Print what happened, and only then mark its mail read: a call that dies first shows it again.
     fn show(&mut self, woken: &Woken) -> Result<()> {
         let mut out = std::io::stdout().lock();
@@ -885,11 +919,15 @@ impl Session {
         }
         out.flush()?;
         drop(out);
-        if let Some(last) = woken.mail.messages.last() {
+        self.read(&woken.mail)
+    }
+
+    fn read(&mut self, mail: &Mail) -> Result<()> {
+        if let Some(last) = mail.messages.last() {
             let ack = Op::Ack {
                 actor: self.actor(),
                 through: last.seq,
-                direct_only: woken.mail.direct,
+                direct_only: mail.direct,
             };
             if let Err(e) = self.call(ack) {
                 eprintln!("These could not be marked read and will be shown again: {e:#}");
@@ -1021,30 +1059,20 @@ struct Mail {
 struct Woken {
     granted: Vec<Lease>,
     mail: Mail,
-    ended: Vec<AgentRow>,
-    stopped: Vec<AgentRow>,
     behind: Vec<Blocker>,
     /// What the turn was for that this waited for, and which is over: given up, replaced or lapsed.
     turn_over: Option<Vec<String>>,
-    /// Agents waited for that have not joined.
-    absent: Vec<String>,
     /// Why the last question to the hub failed, when it did.
     unreachable: Option<String>,
 }
 
 impl Woken {
     fn happened(&self) -> bool {
-        self.only_stopped()
-            || self.turn_over.is_some()
-            || !(self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty())
+        self.turn_over.is_some() || !self.granted.is_empty() || !self.mail.messages.is_empty()
     }
 
     fn only_turn_over(&self) -> bool {
-        self.turn_over.is_some() && self.mail.messages.is_empty() && self.ended.is_empty() && self.stopped.is_empty()
-    }
-
-    fn only_stopped(&self) -> bool {
-        !self.stopped.is_empty() && self.granted.is_empty() && self.mail.messages.is_empty() && self.ended.is_empty()
+        self.turn_over.is_some() && self.mail.messages.is_empty()
     }
 
     fn json(&self) -> Value {
@@ -1053,8 +1081,6 @@ impl Woken {
             "granted": self.granted,
             "messages": self.mail.messages,
             "more": self.mail.more,
-            "ended": self.ended,
-            "stopped": self.stopped,
             "queued_behind": self.behind,
             "turn_over": self.turn_over,
             "unreachable": self.unreachable,
@@ -1084,32 +1110,6 @@ impl Woken {
                 out += "Read it again before you edit: it may have changed since you last did. ";
             }
             out += &format!("Afterwards: cv bus release {}{suffix}\n", names.join(" "));
-        }
-        for agent in &self.ended {
-            out += &match (agent.state, &agent.status) {
-                (AgentState::Done, Some(status)) => {
-                    format!("{} has finished: {}\n", clean(&agent.name), body(status))
-                }
-                (AgentState::Done, None) => format!("{} has finished.\n", clean(&agent.name)),
-                (_, Some(status)) => format!(
-                    "{} is gone: its process ended without a last word. Its last status: {}\n",
-                    clean(&agent.name),
-                    body(status)
-                ),
-                (_, None) => format!("{} is gone: its process ended without a word.\n", clean(&agent.name)),
-            };
-        }
-        for agent in &self.stopped {
-            out += &format!(
-                "{} has stopped without `done`: {}{}\n",
-                clean(&agent.name),
-                how_to_resume(&agent.conversation),
-                agent
-                    .status
-                    .as_ref()
-                    .map(|status| format!(" Its last status: {}", body(status)))
-                    .unwrap_or_default()
-            );
         }
         for m in &self.mail.messages {
             out += &message(m, suffix);
@@ -1152,6 +1152,155 @@ fn message(m: &Message, suffix: &str) -> String {
     out
 }
 
+/// How a wait for agents came out.
+struct Ended {
+    code: i32,
+    /// Each run as it stood last, and its row once it has joined.
+    runs: Vec<(Run, Option<AgentRow>)>,
+    /// One of them asked the waiter something, and may be waiting for the answer.
+    asked: Option<Mail>,
+    unreachable: Option<String>,
+}
+
+impl Ended {
+    fn json(&self) -> Value {
+        let runs: Vec<&Option<AgentRow>> = self.runs.iter().map(|(_, row)| row).collect();
+        rfc3339(json!({
+            "finished": self.code == 0,
+            "agents": runs,
+            "messages": self.asked.as_ref().map_or(&[][..], |mail| &mail.messages),
+            "unreachable": self.unreachable,
+        }))
+    }
+
+    fn text(&self, within: Duration) -> String {
+        let mut out = String::new();
+        for (run, row) in &self.runs {
+            out += &format!("{}\n", standing(run, row.as_ref()));
+        }
+        if self.code == NOT_YET && self.asked.is_none() {
+            out += &format!("Time ran out after {}.", fmt_duration(within.as_millis() as u64));
+            if let Some(why) = &self.unreachable {
+                out += &format!(" How they stand now is not known: {why}");
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn standing(run: &Run, row: Option<&AgentRow>) -> String {
+    let name = run_name(run);
+    let Some(row) = row else {
+        return format!("{name} has not joined yet.");
+    };
+    let status = row.status.as_ref().map(|status| body(status));
+    let last = |status: Option<String>| status.map_or(String::new(), |s| format!(" Its last status: {s}"));
+    match row.state {
+        AgentState::Done => format!(
+            "{name} finished at {}{}",
+            row.ended_at.map_or("?".into(), clock),
+            status.map_or(".".into(), |s| format!(": {s}"))
+        ),
+        AgentState::Gone => format!("{name} is gone: it ended without `done`.{}", last(status)),
+        AgentState::Stopped => format!(
+            "{name} has stopped without `done`: {}{}",
+            how_to_resume(&row.conversation),
+            last(status)
+        ),
+        AgentState::Live | AgentState::Unseen => format!("{name} has not finished.{}", last(status)),
+        AgentState::Unknown => format!("{name} has not finished, as far as is known: its machine is silent."),
+    }
+}
+
+/// `builder`, or one run of it, `builder@2`.
+fn run_named(text: &str) -> Result<Run> {
+    let Some((name, number)) = text.split_once('@') else {
+        return Ok(Run {
+            name: text.into(),
+            incarnation: None,
+        });
+    };
+    match number.parse() {
+        Ok(number) if number > 0 => Ok(Run {
+            name: name.into(),
+            incarnation: Some(number),
+        }),
+        _ => usage(format!(
+            "{text:?} is no agent: write a name, or one of its runs, such as {name}@2"
+        )),
+    }
+}
+
+fn run_name(run: &Run) -> String {
+    match run.incarnation {
+        Some(number) => format!("{}@{number}", clean(&run.name)),
+        None => clean(&run.name),
+    }
+}
+
+/// Wait until every run is over, or one of them will not come to its end by waiting. Nothing else ends
+/// it: not other mail, and not what a successor under the same name does.
+fn wait_for_end(link: &mut dyn Link, actor: &Actor, mut runs: Vec<Run>, deadline: Instant) -> Result<Ended> {
+    let mut rows = vec![None; runs.len()];
+    loop {
+        let looked = look_at(link, actor, &mut runs, &mut rows);
+        let unreachable = match &looked {
+            Err(e) if e.is::<NoAnswer>() => Some(format!("{e:#}")),
+            _ => None,
+        };
+        let asked = match looked {
+            Err(e) if unreachable.is_none() => return Err(e),
+            looked => looked.unwrap_or_default(),
+        };
+        let is = |row: &Option<AgentRow>, state| row.as_ref().is_some_and(|row| row.state == state);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let code = if rows.iter().any(|row| is(row, AgentState::Gone)) {
+            Some(NO)
+        } else if rows.iter().any(|row| is(row, AgentState::Stopped)) {
+            Some(STOPPED)
+        } else if rows.iter().all(|row| is(row, AgentState::Done)) {
+            Some(0)
+        } else {
+            (asked.is_some() || left.is_zero()).then_some(NOT_YET)
+        };
+        if let Some(code) = code {
+            return Ok(Ended {
+                code,
+                runs: runs.into_iter().zip(rows).collect(),
+                asked: asked.filter(|_| code == NOT_YET),
+                unreachable,
+            });
+        }
+        link.changed(left.min(ASK_AGAIN))?;
+    }
+}
+
+/// How the runs stand, each held to the first agent seen under its name; and the mail, if one of them
+/// has asked something.
+fn look_at(
+    link: &mut dyn Link,
+    actor: &Actor,
+    runs: &mut [Run],
+    rows: &mut [Option<AgentRow>],
+) -> Result<Option<Mail>> {
+    let op = Op::Agents {
+        channel: actor.channel.clone(),
+        runs: runs.to_vec(),
+    };
+    let reply = ask_hub(link, op)?;
+    let Some(Reply::Agents { agents }) = reply else {
+        return unexpected(&reply);
+    };
+    for ((run, row), found) in runs.iter_mut().zip(rows).zip(agents) {
+        run.incarnation = run.incarnation.or(found.as_ref().map(|found| found.incarnation));
+        *row = found;
+    }
+    let mail = unread(link, actor, true)?;
+    let asks = |m: &Message| m.kind == MessageKind::Ask && runs.iter().any(|run| run.name == m.from);
+    Ok(mail.messages.iter().any(asks).then_some(mail))
+}
+
 fn unread(link: &mut dyn Link, actor: &Actor, direct: bool) -> Result<Mail> {
     let reply = ask_hub(
         link,
@@ -1191,13 +1340,12 @@ fn wait_for(
     link: &mut dyn Link,
     actor: &Actor,
     queued: Option<&Queued>,
-    agents: &[String],
     direct: bool,
     deadline: Instant,
 ) -> Result<Woken> {
     loop {
         let mut woken = Woken::default();
-        if let Err(e) = look(link, actor, queued, agents, direct, &mut woken) {
+        if let Err(e) = look(link, actor, queued, direct, &mut woken) {
             if !e.is::<NoAnswer>() {
                 return Err(e);
             }
@@ -1211,14 +1359,7 @@ fn wait_for(
     }
 }
 
-fn look(
-    link: &mut dyn Link,
-    actor: &Actor,
-    queued: Option<&Queued>,
-    agents: &[String],
-    direct: bool,
-    woken: &mut Woken,
-) -> Result<()> {
+fn look(link: &mut dyn Link, actor: &Actor, queued: Option<&Queued>, direct: bool, woken: &mut Woken) -> Result<()> {
     if let Some(queued) = queued {
         let op = Op::Collect {
             actor: actor.clone(),
@@ -1235,24 +1376,6 @@ fn look(
         }
     }
     woken.mail = unread(link, actor, direct)?;
-    if !agents.is_empty() {
-        let op = Op::Agents {
-            channel: actor.channel.clone(),
-            names: agents.to_vec(),
-        };
-        let reply = ask_hub(link, op)?;
-        let Some(Reply::Agents { agents: rows }) = reply else {
-            return unexpected(&reply);
-        };
-        for name in agents {
-            match rows.iter().find(|row| row.name == *name) {
-                Some(row) if matches!(row.state, AgentState::Done | AgentState::Gone) => woken.ended.push(row.clone()),
-                Some(row) if row.state == AgentState::Stopped => woken.stopped.push(row.clone()),
-                Some(_) => {}
-                None => woken.absent.push(name.clone()),
-            }
-        }
-    }
     Ok(())
 }
 
@@ -1279,7 +1402,7 @@ fn released_text(given: &[String], gave_up: &[String], lost: &[String], unheld: 
     out
 }
 
-fn timeout_text(woken: &Woken, channel: &str, agents: &[String], within: Duration, suffix: &str) -> String {
+fn timeout_text(woken: &Woken, channel: &str, within: Duration, suffix: &str) -> String {
     let mut out = format!(
         "Time ran out: nothing happened for you in {}.",
         fmt_duration(within.as_millis() as u64)
@@ -1292,11 +1415,6 @@ fn timeout_text(woken: &Woken, channel: &str, agents: &[String], within: Duratio
             "\n{} Your turn is kept for 60s: ask again with cv bus wait{suffix}, or give it up with cv bus release.",
             queued_text(&woken.behind, channel)
         );
-    }
-    if !woken.absent.is_empty() {
-        out += &format!("\nNot joined yet: {}.", woken.absent.join(", "));
-    } else if !agents.is_empty() && woken.unreachable.is_none() {
-        out += &format!("\nNeither ended nor known to have stopped: {}.", agents.join(", "));
     }
     out
 }
@@ -1498,7 +1616,14 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
         let agents: Vec<&AgentRow> = o.agents.iter().filter(|a| a.channel == channel).collect();
         let is_here = |a: &AgentRow| a.ended_at.is_none();
         let (shown, ended): (Vec<&AgentRow>, Vec<&AgentRow>) = agents.iter().partition(|a| all || is_here(a));
-        let name_width = shown.iter().map(|a| a.name.chars().count()).max().unwrap_or(0);
+        let name_of = |a: &AgentRow| {
+            if a.superseded {
+                format!("{}@{}", clean(&a.name), a.incarnation)
+            } else {
+                clean(&a.name)
+            }
+        };
+        let name_width = shown.iter().map(|a| name_of(a).chars().count()).max().unwrap_or(0);
         let place_width = shown.iter().map(|a| a.place.chars().count()).max().unwrap_or(0);
         for a in &shown {
             let state = match a.state {
@@ -1535,7 +1660,7 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
             }
             out += &format!(
                 "  {:<name_width$}  {:<place_width$}  {state:<8}  {doing}\n",
-                clean(&a.name),
+                name_of(a),
                 clean(&a.place)
             );
         }
@@ -1543,11 +1668,7 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
             (AgentState::Done, "finished"),
             (AgentState::Gone, "gone, their processes ended without a word"),
         ] {
-            let names: Vec<String> = ended
-                .iter()
-                .filter(|a| a.state == state)
-                .map(|a| clean(&a.name))
-                .collect();
+            let names: Vec<String> = ended.iter().filter(|a| a.state == state).map(|a| name_of(a)).collect();
             if !names.is_empty() {
                 let more = names.len().saturating_sub(8);
                 let tail = if more > 0 {

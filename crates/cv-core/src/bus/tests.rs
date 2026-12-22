@@ -498,16 +498,20 @@ fn what_was_said_to_one_hub_is_never_delivered_to_another() {
     });
     let agents = Op::Agents {
         channel: "c".into(),
-        names: vec!["ann".into()],
+        runs: vec![Run {
+            name: "ann".into(),
+            incarnation: None,
+        }],
     };
     let Answer::Hub(Outcome::Ok(Reply::Agents { agents })) = home.client().client.call(agents).unwrap() else {
         panic!()
     };
+    let first = agents[0].as_ref().unwrap();
     assert_eq!(
-        (agents[0].state, agents[0].status.as_deref()),
+        (first.state, first.status.as_deref()),
         (AgentState::Done, Some("three"))
     );
-    assert_eq!(agents[0].unread_direct, 2);
+    assert_eq!(first.unread_direct, 2);
 }
 
 #[test]
@@ -1032,10 +1036,13 @@ fn a_place_tells_how_the_turns_stand_and_an_outage_repeats_nothing() {
     let state = |name: &str| {
         let op = Op::Agents {
             channel: "c".into(),
-            names: vec![name.into()],
+            runs: vec![Run {
+                name: name.into(),
+                incarnation: None,
+            }],
         };
         match home.client().client.call(op) {
-            Ok(Answer::Hub(Outcome::Ok(Reply::Agents { agents }))) => Some(agents[0].state),
+            Ok(Answer::Hub(Outcome::Ok(Reply::Agents { agents }))) => Some(agents[0].as_ref()?.state),
             _ => None,
         }
     };

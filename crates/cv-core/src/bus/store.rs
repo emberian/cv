@@ -44,6 +44,20 @@ CREATE TABLE agents (
     direct_cursor INTEGER NOT NULL, broadcast_cursor INTEGER NOT NULL,
     PRIMARY KEY (channel, name)
 ) WITHOUT ROWID;
+-- How the runs ended whose name somebody else has taken up.
+CREATE TABLE earlier (
+    channel TEXT NOT NULL, name TEXT NOT NULL, incarnation INTEGER NOT NULL, home TEXT NOT NULL,
+    session TEXT, conversation TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('gone', 'done')), ended_at INTEGER NOT NULL,
+    goal TEXT, status TEXT, status_at INTEGER,
+    PRIMARY KEY (channel, name, incarnation)
+) WITHOUT ROWID;
+CREATE VIEW runs AS
+    SELECT channel, name, incarnation, 0 AS superseded, home, session, conversation, state, ended_at,
+           goal, status, status_at, direct_cursor FROM agents
+    UNION ALL
+    SELECT channel, name, incarnation, 1, home, session, conversation, state, ended_at,
+           goal, status, status_at, NULL FROM earlier;
 CREATE INDEX agents_process ON agents(home, pid) WHERE ended_at IS NULL;
 CREATE INDEX agents_stopped ON agents(channel, name) WHERE state = 'stopped';
 CREATE TABLE messages (
@@ -276,6 +290,7 @@ fn set_clock(tx: &Connection, now: i64) -> rusqlite::Result<()> {
         tx.execute("UPDATE places SET seen_at = seen_at + ?1", [step])?;
         tx.execute("UPDATE agents SET status_at = ?1 WHERE status_at > ?1", [now])?;
         tx.execute("UPDATE agents SET ended_at = ?1 WHERE ended_at > ?1", [now])?;
+        tx.execute("UPDATE earlier SET ended_at = ?1 WHERE ended_at > ?1", [now])?;
         tx.execute("UPDATE ops SET at = ?1 WHERE at > ?1", [now])?;
     } else if step > DAY_MS {
         // Nobody could resend anything meanwhile, so that time does not age an answer.
@@ -426,6 +441,23 @@ impl At<'_> {
             }
             Op::Done { actor, summary } => {
                 check_body(summary)?;
+                // The last word of one that was cut off may come after a successor took its name.
+                let earlier = self.tx.execute(
+                    "UPDATE earlier SET state = 'done', status = ?4, status_at = ?5
+                     WHERE channel = ?1 AND name = ?2 AND incarnation = ?3 AND state = 'gone' AND home = ?6 AND ?7",
+                    params![
+                        actor.channel,
+                        actor.name,
+                        actor.incarnation,
+                        summary,
+                        self.now,
+                        self.request.home,
+                        actor.db == self.db
+                    ],
+                )?;
+                if earlier == 1 {
+                    return Ok(Reply::Done);
+                }
                 self.speaker(actor)?;
                 self.tx.execute(
                     "UPDATE agents SET status = ?3, status_at = ?4 WHERE channel = ?1 AND name = ?2",
@@ -567,10 +599,13 @@ impl At<'_> {
                 })
             }
             Op::Overview { channel, ended } => Ok(Reply::Overview(self.overview(channel.as_deref(), *ended)?)),
-            Op::Agents { channel, names } => {
+            Op::Agents { channel, runs } => {
                 let mut agents = Vec::new();
-                for name in names {
-                    agents.extend(self.rows(Some(channel), Some(name), None)?);
+                for run in runs {
+                    let mut found = self.rows(Some(channel), Some(&run.name), None)?;
+                    // The last is whoever has the name now.
+                    found.retain(|row| run.incarnation.is_none_or(|wanted| wanted == row.incarnation));
+                    agents.push(found.pop());
                 }
                 Ok(Reply::Agents { agents })
             }
@@ -627,6 +662,12 @@ impl At<'_> {
             return Err(invalid(format!("a channel's name has no colon: {channel:?}")).into());
         }
         check_name("name", name)?;
+        if name.contains('@') {
+            return Err(invalid(format!(
+                "an agent's name has no @, which tells its runs apart: {name:?}"
+            ))
+            .into());
+        }
         if session.is_none() && process.is_none() {
             return Err(invalid("join with a session or a process, so the name has an owner").into());
         }
@@ -659,6 +700,13 @@ impl At<'_> {
                 let same = present && (same_process || (same_session && process.is_none() && old.process.is_none()));
                 if !same {
                     self.drop_claims(channel, name)?;
+                    self.tx.execute(
+                        "INSERT INTO earlier
+                         SELECT channel, name, incarnation, home, session, conversation,
+                                iif(ended_at IS NULL, 'gone', state), ifnull(ended_at, ?3), goal, status, status_at
+                         FROM agents WHERE channel = ?1 AND name = ?2",
+                        params![channel, name, self.now],
+                    )?;
                 }
                 let incarnation = if same { old.incarnation } else { old.incarnation + 1 };
                 (
@@ -677,9 +725,11 @@ impl At<'_> {
                 session = excluded.session, pid = excluded.pid, started = excluded.started,
                 boot = excluded.boot, state = 'live', conversation = excluded.conversation,
                 ended_at = NULL, waker_told = NULL,
-                -- A successor takes over the name and its mail, not what its predecessor was doing.
+                -- A successor takes over the name and its mail, not what its predecessor was doing. Nor does
+                -- one that goes on after `done` come with the result of what it finished.
                 goal = CASE WHEN ?12 THEN ifnull(excluded.goal, goal) ELSE excluded.goal END,
-                status = CASE WHEN ?12 THEN status END, status_at = CASE WHEN ?12 THEN status_at END",
+                status = CASE WHEN ?12 AND state <> 'done' THEN status END,
+                status_at = CASE WHEN ?12 AND state <> 'done' THEN status_at END",
             params![
                 channel,
                 name,
@@ -1399,10 +1449,10 @@ impl At<'_> {
                 "SELECT a.channel, a.name, p.place, a.state, p.seen_at, a.session, a.goal, a.status, a.status_at,
                     (SELECT count(*) FROM messages m
                      WHERE m.channel = a.channel AND m.recipient = a.name AND m.seq > a.direct_cursor),
-                    a.conversation, a.ended_at
-                 FROM agents a JOIN places p USING (home)
+                    a.conversation, a.ended_at, a.incarnation, a.superseded
+                 FROM runs a JOIN places p USING (home)
                  WHERE (?1 IS NULL OR a.channel = ?1) AND (?2 IS NULL OR a.name = ?2)
-                   AND (?3 IS NULL OR a.ended_at IS NULL OR a.ended_at > ?3) ORDER BY a.channel, a.name",
+                   AND (?3 IS NULL OR a.ended_at IS NULL OR a.ended_at > ?3) ORDER BY a.channel, a.name, a.incarnation",
             )?
             .query_map(params![channel, name, ended_after], |r| {
                 Ok(AgentRow {
@@ -1417,6 +1467,8 @@ impl At<'_> {
                     unread_direct: r.get(9)?,
                     conversation: conversation_from(r.get(10)?),
                     ended_at: r.get(11)?,
+                    incarnation: r.get(12)?,
+                    superseded: r.get(13)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -1438,7 +1490,7 @@ impl At<'_> {
             .collect::<Result<_, _>>()?;
         let agents = self.rows(channel, None, (!ended).then_some(self.now - ENDED_SHOWN_MS))?;
         let all: i64 = self.tx.query_row(
-            "SELECT count(*) FROM agents WHERE ?1 IS NULL OR channel = ?1",
+            "SELECT count(*) FROM runs WHERE ?1 IS NULL OR channel = ?1",
             [channel],
             |r| r.get(0),
         )?;
