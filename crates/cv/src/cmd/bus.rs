@@ -443,6 +443,13 @@ fn run(action: BusCmd) -> Result<i32> {
                     if let Some(caution) = caution(&s.me.actor.name, &to, recipient, waker.as_ref()) {
                         eprintln!("cv bus: {caution}");
                     }
+                    // This is how it is told. A notice comes only for a stop that nobody has mentioned yet.
+                    if recipient == Some(AgentState::Stopped) {
+                        if json {
+                            print_json(&reply)?;
+                        }
+                        return Ok(STOPPED);
+                    }
                     s.wait(Goal::Answer(seq), Vec::new(), within, true)
                 }
                 None => {

@@ -60,7 +60,7 @@ impl Link for Hub {
             "op": Op::Overview { channel: None, ended: false },
         }))?;
         request.op = op;
-        Ok(Answer::Hub(self.bus.apply(&request, self.now)?))
+        Ok(Answer::Hub(self.bus.apply(&request, self.now)?.outcome))
     }
     fn changed(&mut self, _within: Duration) -> Result<bool> {
         if self.meanwhile.is_empty() {

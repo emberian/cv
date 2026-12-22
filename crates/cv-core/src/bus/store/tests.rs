@@ -14,8 +14,8 @@ impl World {
             ops: 0,
         }
     }
-    fn send(&mut self, place: &str, op_id: &str, op: Op) -> Outcome {
-        let request = Request {
+    fn request(&self, place: &str, op_id: &str, op: Op) -> Request {
+        Request {
             v: PROTOCOL,
             id: 0,
             place: place.into(),
@@ -24,8 +24,11 @@ impl World {
             spooled: false,
             said_at: None,
             op,
-        };
-        self.bus.apply(&request, self.now).unwrap()
+        }
+    }
+    fn send(&mut self, place: &str, op_id: &str, op: Op) -> Outcome {
+        let request = self.request(place, op_id, op);
+        self.bus.apply(&request, self.now).unwrap().outcome
     }
     fn at(&mut self, place: &str, op: Op) -> Outcome {
         self.ops += 1;
@@ -309,7 +312,8 @@ fn a_silent_place_is_unknown_and_its_leases_run_to_their_ttl() {
             turns: None,
         },
     );
-    assert_eq!(w.state("b"), AgentState::Live);
+    // How its turn stood before is not known to be so still.
+    assert_eq!(w.state("b"), AgentState::Unseen);
 }
 
 #[test]
@@ -734,6 +738,74 @@ fn a_stop_is_told_once_to_the_asker_and_once_to_whoever_can_resume_it() {
     assert_eq!(notices(&mut w, &main).len(), 2);
 }
 
+/// It stopped before the silence and was asked during it, so no change of state shows the stop.
+#[test]
+fn a_question_asked_during_a_silence_is_told_of_when_the_place_is_back() {
+    let mut w = World::new();
+    let main = conversation(&mut w, "main", Conversation::Main);
+    let child = sub(&mut w, "child");
+    turns(&mut w, &[&main], &[&child]);
+    w.now += PLACE_SILENT_MS + 1;
+    let asker = w.join("hbox", "asker", 9);
+    w.at("hbox", ask(&asker, "child"));
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (0, 0));
+    for _ in 0..2 {
+        turns(&mut w, &[&main], &[&child]);
+        assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (1, 1));
+    }
+    // Out of sight it is resumed, reads that, and stops again. What comes then is news to its parent.
+    w.now += PLACE_SILENT_MS + 1;
+    w.ok(Op::Reply {
+        actor: child.clone(),
+        ask: 1,
+        body: "the left one".into(),
+    });
+    w.ok(Op::Ack {
+        actor: child.clone(),
+        through: i64::MAX,
+        direct_only: false,
+    });
+    w.at("hbox", ask(&asker, "child"));
+    turns(&mut w, &[&main], &[&child]);
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (2, 2));
+}
+
+/// The answer to a question says that its recipient has stopped. One that was spooled has no reader.
+#[test]
+fn a_question_to_a_stopped_agent_is_told_of_in_its_answer_or_by_a_notice() {
+    let mut w = World::new();
+    let (main, asker) = (
+        conversation(&mut w, "main", Conversation::Main),
+        w.join("mac", "asker", 9),
+    );
+    let child = sub(&mut w, "child");
+    turns(&mut w, &[&main, &asker], &[&child]);
+    assert!(matches!(
+        w.ok(ask(&asker, "child")),
+        Reply::Sent {
+            recipient: Some(AgentState::Stopped),
+            ..
+        }
+    ));
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (0, 1));
+    let mut late = w.request("mac", "late", ask(&asker, "child"));
+    late.spooled = true;
+    let applied = w.bus.apply(&late, w.now).unwrap();
+    assert!(applied.told, "whoever waits must look again");
+    assert_eq!((notices(&mut w, &asker).len(), notices(&mut w, &main).len()), (1, 1));
+}
+
+/// A parent that joins after its child has stopped was not there to be told.
+#[test]
+fn whoever_can_resume_an_agent_is_told_on_arrival() {
+    let mut w = World::new();
+    let (child, asker) = (sub(&mut w, "child"), w.join("mac", "asker", 9));
+    turns(&mut w, &[&asker], &[&child]);
+    w.ok(ask(&asker, "child"));
+    let main = conversation(&mut w, "main", Conversation::Main);
+    assert_eq!(notices(&mut w, &main).len(), 1);
+}
+
 #[test]
 fn what_a_place_cannot_read_does_not_look_live() {
     let mut w = World::new();
@@ -840,7 +912,7 @@ fn who_ended_over_a_day_ago_is_counted_and_not_listed() {
     let Reply::Agents { agents } = w.ok(op) else { panic!() };
     assert_eq!((agents.len(), agents[0].state), (1, AgentState::Done));
     // An agent that is still here is listed however long it has been silent.
-    assert_eq!(w.state(&b.name), AgentState::Live);
+    assert_eq!(w.state(&b.name), AgentState::Unseen);
 }
 
 #[test]

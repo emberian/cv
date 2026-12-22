@@ -112,6 +112,11 @@ enum Step {
         pid: usize,
     },
     Wait(i64),
+    /// Every place is silent, and then one agent is heard, asking another something.
+    Outage {
+        who: usize,
+        to: usize,
+    },
     /// The hub's wall clock is set, while no time passes.
     SetClock(i64),
 }
@@ -225,6 +230,11 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
                 spooled: rng.one_in(2),
             },
             25 | 26 => Step::Resend { back: rng.below(12) },
+            // Silence, with something asked meanwhile, and then the place is heard again.
+            28 => Step::Outage {
+                who,
+                to: rng.below(agents),
+            },
             27 => Step::Rename {
                 home: rng.below(PLACES.len()),
                 to: rng.below(PLACES.len() + 1),
@@ -262,8 +272,6 @@ struct MAgent {
     ended_at: Option<i64>,
     /// While present: `Live`, `Stopped` or `Unseen`.
     turn: AgentState,
-    /// Its waker has been told that something waits for it, since it last worked.
-    waker_told: bool,
     direct: i64,
     broadcast: i64,
 }
@@ -291,8 +299,18 @@ struct MMessage {
     session: Option<String>,
     said_at: Option<i64>,
     ask: Option<&'static str>,
-    /// The asker has been told, for good, that the recipient stopped.
-    stop_told: bool,
+}
+/// Something the hub has made known to somebody.
+#[derive(Clone, PartialEq)]
+enum Known {
+    /// Whoever sent this message knows that its recipient had stopped.
+    Stop { seq: i64 },
+    /// This waker, by name and incarnation, knows that message `seq` waits for the stopped `agent`.
+    Waits {
+        agent: String,
+        waker: (String, i64),
+        seq: i64,
+    },
 }
 #[derive(Clone)]
 struct MHome {
@@ -312,13 +330,22 @@ struct Model {
     messages: Vec<MMessage>,
     answered: Vec<(String, Reply)>,
     homes: Vec<MHome>,
-    /// What the request at hand says about its time.
+    known: Vec<Known>,
+    /// What the request at hand says about its time, and whether somebody waits for its answer.
     said_at: Option<i64>,
+    heard: bool,
 }
 
 impl Model {
     fn apply(&mut self, request: &Request, wall: i64) -> Outcome {
+        let outcome = self.answer(request, wall);
+        while self.tell_someone() {}
+        outcome
+    }
+
+    fn answer(&mut self, request: &Request, wall: i64) -> Outcome {
         self.said_at = request.said_at;
+        self.heard = !request.spooled;
         let elapsed = (wall - self.wall).max(0);
         self.wall = wall;
         self.leases.iter_mut().for_each(|l| l.left -= elapsed);
@@ -335,6 +362,16 @@ impl Model {
             return Outcome::Refused(Refusal::PlaceTaken {
                 place: request.place.clone(),
             });
+        }
+        // BUS.md: what a place said before a silence is no longer known to be so.
+        if self
+            .homes
+            .iter()
+            .any(|h| h.home == request.home && h.unheard > PLACE_SILENT_MS)
+        {
+            for agent in self.agents.iter_mut().filter(|a| a.home == request.home) {
+                agent.turn = AgentState::Unseen;
+            }
         }
         self.homes.retain(|h| h.home != request.home);
         for agent in &mut self.agents {
@@ -389,13 +426,9 @@ impl Model {
                         session: None,
                         said_at: None,
                         ask: None,
-                        stop_told: false,
                     });
                     self.messages.len() as i64
                 });
-                if let Some(seq) = seq {
-                    self.waits_for(&actor.name, seq);
-                }
                 let reply = Reply::Bounced { refusal, seq };
                 self.answered.push((request.op_id.clone(), reply.clone()));
                 Outcome::Ok(reply)
@@ -440,19 +473,15 @@ impl Model {
             agent: id.clone(),
         })
     }
-    /// Message `seq` waits for `name`: its waker hears of it, unless it has since `name` last worked.
-    fn waits_for(&mut self, name: &str, seq: i64) {
-        let (Some(waker), Some(i)) = (self.waker(name), self.find(name)) else {
-            return;
-        };
-        if !std::mem::replace(&mut self.agents[i].waker_told, true) {
-            self.notice(name, &waker.name, seq);
-        }
+    /// It works, so what was said of its last stop is over.
+    fn works(&mut self, name: &str) {
+        self.known
+            .retain(|k| !matches!(k, Known::Waits { agent, .. } if agent == name));
     }
-    fn notice(&mut self, about: &str, to: &str, re: i64) {
+    fn hub_writes(&mut self, kind: MessageKind, about: &str, to: &str, re: i64) {
         self.messages.push(MMessage {
             at: self.wall,
-            kind: MessageKind::Notice,
+            kind,
             from: about.into(),
             to: Some(to.into()),
             re: Some(re),
@@ -460,41 +489,118 @@ impl Model {
             session: None,
             said_at: None,
             ask: None,
-            stop_told: false,
         });
-        self.waits_for(to, self.messages.len() as i64);
     }
-    fn stops(&mut self, name: &str) {
-        let waker = self.waker(name);
-        for i in 0..self.messages.len() {
-            let m = &mut self.messages[i];
-            if m.ask != Some("open") || m.to.as_deref() != Some(name) || m.stop_told {
+    /// Direct messages to `name` that it has not dealt with: unread, or a question without its answer.
+    fn waiting(&self, name: &str) -> Vec<i64> {
+        let read = self.agents[self.find(name).unwrap()].direct;
+        (1..=self.messages.len() as i64)
+            .filter(|seq| {
+                let m = &self.messages[*seq as usize - 1];
+                m.to.as_deref() == Some(name) && (m.ask == Some("open") || *seq > read)
+            })
+            .collect()
+    }
+    /// BUS.md, *Who is told*: the first thing that is so and that somebody should know and does not.
+    fn tell_someone(&mut self) -> bool {
+        let open: Vec<(i64, String, String, AgentState)> = (1..=self.messages.len() as i64)
+            .filter_map(|seq| {
+                let m = &self.messages[seq as usize - 1];
+                let to = m.to.clone().filter(|_| m.ask == Some("open"))?;
+                let state = self.recipient(&to).unwrap();
+                Some((seq, m.from.clone(), to, state))
+            })
+            .collect();
+        for (seq, asker, to, state) in &open {
+            if matches!(state, AgentState::Gone | AgentState::Done) {
+                self.messages[*seq as usize - 1].ask = Some("bounced");
+                self.hub_writes(MessageKind::Bounce, to, asker, *seq);
+                return true;
+            }
+        }
+        for (seq, asker, to, state) in &open {
+            let stop = Known::Stop { seq: *seq };
+            if *state == AgentState::Stopped && !self.known.contains(&stop) {
+                self.known.push(stop);
+                if let Some(waker) = self.waker(to).filter(|w| w.name == *asker) {
+                    self.waker_knows(to, &waker.name, *seq); // The one notice says both.
+                }
+                self.hub_writes(MessageKind::Notice, to, asker, *seq);
+                return true;
+            }
+        }
+        let mut names: Vec<String> = self.agents.iter().map(|a| a.name.clone()).collect();
+        names.sort();
+        for name in names {
+            let Some(waker) = self.waker(&name) else { continue };
+            let waiting = self.waiting(&name);
+            let who = (
+                waker.name.clone(),
+                self.agents[self.find(&waker.name).unwrap()].incarnation,
+            );
+            let knows = |k: &Known| {
+                matches!(k, Known::Waits { agent, waker, seq }
+                    if *agent == name && *waker == who && waiting.contains(seq))
+            };
+            if self.known.iter().any(knows) {
                 continue;
             }
-            m.stop_told = true;
-            let asker = m.from.clone();
-            if waker.as_ref().is_some_and(|w| w.name == asker) {
-                let me = self.find(name).unwrap();
-                self.agents[me].waker_told = true;
+            let news = waiting.iter().find(|seq| {
+                let own = self.messages[**seq as usize - 1].from == waker.name;
+                !(own && self.known.contains(&Known::Stop { seq: **seq }))
+            });
+            if let Some(seq) = news.copied() {
+                self.waker_knows(&name, &waker.name, seq);
+                self.hub_writes(MessageKind::Notice, &name, &waker.name, seq);
+                return true;
             }
-            self.notice(name, &asker, i as i64 + 1);
         }
-        let read = self.agents[self.find(name).unwrap()].direct;
-        let waiting = (1..=self.messages.len() as i64).find(|seq| {
-            let m = &self.messages[*seq as usize - 1];
-            m.to.as_deref() == Some(name) && (m.ask == Some("open") || *seq > read)
-        });
-        if let Some(seq) = waiting {
-            self.waits_for(name, seq);
-        }
+        false
     }
-    fn sent(&mut self, from: &str, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Reply {
-        let waker = to.and_then(|to| self.waker(to));
-        if let (Some(waker), Some(to)) = (&waker, to) {
-            if waker.name != from {
-                self.waits_for(to, seq);
+    fn waker_knows(&mut self, agent: &str, waker: &str, seq: i64) {
+        self.works(agent);
+        let incarnation = self.agents[self.find(waker).unwrap()].incarnation;
+        self.known.push(Known::Waits {
+            agent: agent.into(),
+            waker: (waker.into(), incarnation),
+            seq,
+        });
+    }
+    /// Not by the rules above but by what they are for: nobody waits for a stopped agent unawares, or
+    /// is told of it twice.
+    fn nobody_is_left_untold(&self) -> Result<(), String> {
+        for (i, m) in self.messages.iter().enumerate().filter(|(_, m)| m.ask.is_some()) {
+            let seq = i as i64 + 1;
+            let to = m.to.as_deref().unwrap();
+            let state = self.recipient(to).unwrap();
+            let told = |kind| {
+                let by = |t: &&MMessage| t.kind == kind && t.re == Some(seq) && t.to.as_ref() == Some(&m.from);
+                self.messages.iter().filter(by).count()
+            };
+            // A parent hears again of what waits for its child each time the child has worked and stopped.
+            let of = |name: &str| &self.agents[self.find(name).unwrap()];
+            let parent = of(&m.from).conversation == Conversation::Main && of(&m.from).home == of(to).home;
+            let answered = self.known.contains(&Known::Stop { seq });
+            if m.ask == Some("open") && matches!(state, AgentState::Gone | AgentState::Done) {
+                return Err(format!("#{seq} is open and {to} has ended"));
+            }
+            if m.ask == Some("open") && state == AgentState::Stopped && told(MessageKind::Notice) == 0 && !answered {
+                return Err(format!(
+                    "{} was not told that {to} stopped without answering #{seq}",
+                    m.from
+                ));
+            }
+            if told(MessageKind::Bounce) > 1 || (told(MessageKind::Notice) > 1 && !parent) {
+                return Err(format!("{} was told twice of #{seq}", m.from));
             }
         }
+        Ok(())
+    }
+    fn sent(&mut self, to: Option<&str>, seq: i64, recipient: Option<AgentState>) -> Reply {
+        if recipient == Some(AgentState::Stopped) && self.heard {
+            self.known.push(Known::Stop { seq });
+        }
+        let waker = to.and_then(|to| self.waker(to));
         Reply::Sent { seq, recipient, waker }
     }
     fn speaker(&self, actor: &Actor) -> Result<usize, Refusal> {
@@ -536,7 +642,6 @@ impl Model {
             session: self.agents[i].session.clone(),
             said_at: self.said_at,
             ask: (kind == MessageKind::Ask).then_some("open"),
-            stop_told: false,
         });
         self.messages.len() as i64
     }
@@ -544,38 +649,11 @@ impl Model {
         self.leases.retain(|l| l.holder != name);
         self.turns.retain(|t| t.name != name);
     }
-    fn bounce(&mut self, name: &str) {
-        let first = self.messages.len();
-        for i in 0..self.messages.len() {
-            let ask = &mut self.messages[i];
-            if ask.ask == Some("open") && ask.to.as_deref() == Some(name) {
-                ask.ask = Some("bounced");
-                let to = Some(ask.from.clone());
-                self.messages.push(MMessage {
-                    at: self.wall,
-                    kind: MessageKind::Bounce,
-                    from: name.into(),
-                    to,
-                    re: Some(i as i64 + 1),
-                    body: String::new(),
-                    session: None,
-                    said_at: None,
-                    ask: None,
-                    stop_told: false,
-                });
-            }
-        }
-        for i in first..self.messages.len() {
-            let asker = self.messages[i].to.clone().unwrap();
-            self.waits_for(&asker, i as i64 + 1);
-        }
-    }
     fn depart(&mut self, i: usize, state: AgentState) {
         self.agents[i].ended = Some(state);
         self.agents[i].ended_at = self.agents[i].ended_at.or(Some(self.wall));
         let name = self.agents[i].name.clone();
         self.forget_claims(&name);
-        self.bounce(&name);
     }
     /// Unread by `agent`. One's own broadcasts are not news, but a note to oneself is mail.
     fn unread(&self, agent: &MAgent, direct_only: bool) -> Vec<i64> {
@@ -738,7 +816,6 @@ impl Model {
                         ended_at: None,
                         conversation: conversation.clone(),
                         turn: AgentState::Live,
-                        waker_told: false,
                         direct: now,
                         broadcast: now,
                     });
@@ -768,10 +845,10 @@ impl Model {
                 agent.ended_at = None;
                 agent.conversation = conversation.clone();
                 agent.turn = AgentState::Live;
-                agent.waker_told = false;
                 // A successor does not speak in its predecessor's session.
                 agent.session = session.clone().or(old.session.filter(|_| same_process));
                 let agent = self.agents[i].clone();
+                self.works(name);
                 let unread = self.unread(&agent, false).len() as i64;
                 Ok(joined(name, agent.incarnation, same_process || same_session, unread))
             }
@@ -779,7 +856,7 @@ impl Model {
                 let i = self.speaker(actor)?;
                 let recipient = to.as_ref().map(|to| self.recipient(to)).transpose()?;
                 let seq = self.post(i, MessageKind::Say, to.as_deref(), None, body);
-                Ok(self.sent(&actor.name, to.as_deref(), seq, recipient))
+                Ok(self.sent(to.as_deref(), seq, recipient))
             }
             Op::Ask { actor, to, body } => {
                 let i = self.speaker(actor)?;
@@ -788,10 +865,7 @@ impl Model {
                 }
                 let state = self.recipient(to)?;
                 let seq = self.post(i, MessageKind::Ask, Some(to), None, body);
-                if matches!(state, AgentState::Gone | AgentState::Done) {
-                    self.bounce(to);
-                }
-                Ok(self.sent(&actor.name, Some(to), seq, Some(state)))
+                Ok(self.sent(Some(to), seq, Some(state)))
             }
             Op::Reply { actor, ask, body } => {
                 let i = self.speaker(actor)?;
@@ -806,7 +880,7 @@ impl Model {
                 let asker = question.from.clone();
                 let recipient = Some(self.recipient(&asker)?);
                 let seq = self.post(i, MessageKind::Reply, Some(&asker), Some(*ask), body);
-                Ok(self.sent(&actor.name, Some(&asker), seq, recipient))
+                Ok(self.sent(Some(&asker), seq, recipient))
             }
             Op::Inbox {
                 actor,
@@ -920,7 +994,7 @@ impl Model {
                     self.depart(i, AgentState::Gone);
                 }
                 if let Some(turns) = turns {
-                    let mut stopping = Vec::new();
+                    let mut working = Vec::new();
                     for a in self.agents.iter_mut().filter(|a| a.ended.is_none() && a.home == home) {
                         let is = |x: &Actor| x.name == a.name && x.incarnation == a.incarnation;
                         let turn = if turns.working.iter().any(is) {
@@ -935,14 +1009,12 @@ impl Model {
                         }
                         changed = true;
                         a.turn = turn;
-                        a.waker_told &= turn != AgentState::Live;
-                        if turn == AgentState::Stopped {
-                            stopping.push(a.name.clone());
+                        if turn == AgentState::Live {
+                            working.push(a.name.clone());
                         }
                     }
-                    stopping.sort();
-                    for name in stopping {
-                        self.stops(&name);
+                    for name in working {
+                        self.works(&name);
                     }
                 }
                 let mut processes: Vec<Process> = Vec::new();
@@ -1096,7 +1168,11 @@ impl Run {
     }
 
     fn send(&mut self, request: Request) -> Result<Outcome, String> {
-        let mut got = self.bus.apply(&request, self.wall).map_err(|e| format!("fault: {e}"))?;
+        let mut got = self
+            .bus
+            .apply(&request, self.wall)
+            .map_err(|e| format!("fault: {e}"))?
+            .outcome;
         let _ = writeln!(
             self.trace,
             "  {} {} {} {:?}\n      -> {got:?}",
@@ -1141,13 +1217,15 @@ impl Run {
                 ended: false,
             },
         };
-        let Outcome::Ok(Reply::Overview(seen)) = self.bus.apply(&look, self.wall).map_err(|e| e.to_string())? else {
+        let Outcome::Ok(Reply::Overview(seen)) = self.bus.apply(&look, self.wall).map_err(|e| e.to_string())?.outcome
+        else {
             return Err("no overview".into());
         };
         let (seen, expected) = (overview_text(&seen), self.model.overview());
         if seen != expected {
             return Err(format!("the overview is\n{seen}and the model says\n{expected}"));
         }
+        self.model.nobody_is_left_untold()?;
         self.sent.push(request);
         Ok(got)
     }
@@ -1393,6 +1471,10 @@ impl Run {
                 }
             }
             Step::Wait(ms) => self.wall += ms,
+            Step::Outage { who, to } => {
+                self.wall += PLACE_SILENT_MS + 1;
+                self.step(&Step::Ask { who, to })?;
+            }
             Step::SetClock(by) => self.wall += by,
         }
         Ok(())
@@ -1437,6 +1519,20 @@ impl Run {
     }
 }
 
+impl Run {
+    /// Each inbox, whole: what a history never happened to read must agree as well.
+    fn read_everything(&mut self) -> Result<(), String> {
+        for who in 0..NAMES.len() {
+            self.by(who, |actor| Op::Inbox {
+                actor,
+                direct_only: false,
+                limit: 500,
+            })?;
+        }
+        Ok(())
+    }
+}
+
 fn process(pid: usize) -> Process {
     Process {
         pid: pid as i64,
@@ -1450,7 +1546,8 @@ fn run(steps: &[Step]) -> Result<(), String> {
     let result = steps
         .iter()
         .try_for_each(|step| run.step(step))
-        .and_then(|()| run.drain());
+        .and_then(|()| run.drain())
+        .and_then(|()| run.read_everything());
     result.map_err(|why| format!("{}\n{why}", run.trace))
 }
 

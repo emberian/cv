@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 
 use super::serve::{bus_dir, log, serve, survive_broken_pipes, Seat, Ticks};
 use super::wire::{Frame, Signal};
-use super::{Bus, Op, Outcome, Reply, Request, Response};
+use super::{Applied, Bus, Op, Outcome, Reply, Request, Response};
 
 /// Be this home's hub until stopped. A second one fails at once.
 pub fn run() -> Result<()> {
@@ -44,8 +44,8 @@ pub(super) fn run_in(dir: &Path) -> Result<()> {
             .unwrap_or_else(PoisonError::into_inner)
             .apply(&request, now_ms());
         match applied {
-            Ok(outcome) => {
-                if others_can_see(&request, &outcome) {
+            Ok(Applied { outcome, told }) => {
+                if told || others_can_see(&request, &outcome) {
                     counted.advance();
                 }
                 Frame::Response(Response {

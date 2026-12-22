@@ -24,4 +24,4 @@ mod tests;
 mod wire;
 
 pub use model::*;
-pub use store::{Bus, BusError};
+pub use store::{Applied, Bus, BusError};
