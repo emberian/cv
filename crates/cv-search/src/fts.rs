@@ -1016,7 +1016,7 @@ fn sweep_refs_after(
         }
         if !rebuild && plan.jobs.is_empty() && plan.missing.is_empty() && !compact {
             cv_core::catalog::finish_pass();
-            Coverage::progress(dir, total, 0);
+            Coverage::progress(dir, plan.unchanged, 0);
             return Ok(Swept {
                 total,
                 copies,
@@ -1044,8 +1044,10 @@ fn sweep_refs_after(
     // search most likely means, and the next pass goes on from there.
     jobs.sort_by_key(|j| std::cmp::Reverse(j.r.updated_at.and_then(|t| t.timestamp_nanos_opt()).unwrap_or(j.mtime)));
     let mut ran = Ran::default();
+    // Sub-agents count: they are most of what a first pass reads.
+    let found = unchanged + jobs.iter().filter(|job| job.fts).count();
     while !jobs.is_empty() {
-        Coverage::progress(dir, total, jobs.len());
+        Coverage::progress(dir, found, jobs.len());
         if background {
             crate::refresh::check_room(dir, jobs.iter().map(source_bytes).sum())?;
         }
@@ -1055,7 +1057,7 @@ fn sweep_refs_after(
             compact(dir, &index, &mut writer)?;
         }
     }
-    Coverage::progress(dir, total, 0);
+    Coverage::progress(dir, found, 0);
 
     // Reap only identities absent from completed discovery. A failed read is still present,
     // so rebuilding retains its last good body too.
@@ -11503,6 +11505,8 @@ mod tests {
         assert_eq!(pass_needed_over(&dir, &refs), Some(false));
         write_subagent(&parent, "agent2", "gamma child");
         assert_eq!(pass_needed_over(&dir, &refs), Some(true));
+        sweep(&dir, refs, false).unwrap();
+        assert_eq!(Coverage::read(&dir).unwrap().sessions, 3, "a sub-agent counts");
     }
 
     #[test]

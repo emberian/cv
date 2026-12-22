@@ -106,7 +106,7 @@ pub struct Coverage {
     pub as_of: Option<i64>,
     /// When the latest pass began.
     pub began: i64,
-    /// The sessions the latest pass found, and those of them it has not read yet. `None` until it
+    /// The sessions and sub-agents the latest pass found, and those of them it has not read yet. `None` until it
     /// has compared them with the index.
     pub sessions: usize,
     pub unread: Option<usize>,
@@ -181,7 +181,7 @@ impl Coverage {
                 ago(at)
             ),
             (None, Some(unread)) => format!(
-                "the index is being built and holds {} of {} sessions so far, newest first; the rest were not searched{stopped}",
+                "the index is being built and holds {} of {} sessions and sub-agents so far, newest first; the rest were not searched{stopped}",
                 self.sessions.saturating_sub(unread),
                 self.sessions
             ),
