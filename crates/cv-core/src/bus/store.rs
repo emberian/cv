@@ -748,8 +748,12 @@ impl At<'_> {
                 // Sub-agents share both with their parent, and are others all the same.
                 let same_one = old.conversation == *conversation;
                 let same_session = same_one && session.is_some() && old.session.as_deref() == session;
-                let same_process =
-                    same_one && process.is_some() && old.process.as_ref() == process && old.home == self.request.home;
+                // One that joined before anything told what it was may say later that it is the main one.
+                let turns_out = old.conversation == Conversation::Unknown && *conversation == Conversation::Main;
+                let same_process = (same_one || turns_out)
+                    && process.is_some()
+                    && old.process.as_ref() == process
+                    && old.home == self.request.home;
                 if same_process {
                     session = session.or(old.session.as_deref());
                 }

@@ -1535,6 +1535,39 @@ fn a_sub_agent_cannot_resume_as_its_sibling_or_its_parent() {
     assert_eq!(conversation(&mut w, "main", Conversation::Main), main);
 }
 
+/// It goes on under another session id, or joined before anything told which conversation it was.
+#[test]
+fn a_conversation_keeps_its_run_when_its_session_changes_or_becomes_known() {
+    let mut w = World::new();
+    let main = conversation(&mut w, "main", Conversation::Unknown);
+    let child = sub(&mut w, "child");
+    w.lock(&main, &["x"]);
+    turns(&mut w, &[&main], &[&child]);
+    w.ok(ask(&main, "child"));
+    let go_on = |session: &str, conversation| Op::Join {
+        channel: "c".into(),
+        name: "main".into(),
+        session: Some(session.into()),
+        process: Some(process(1)),
+        goal: None,
+        conversation,
+    };
+    for session in ["s", "s, pruned"] {
+        let Reply::Joined { actor, resumed, .. } = w.ok(go_on(session, Conversation::Main)) else {
+            panic!()
+        };
+        assert_eq!((actor, resumed), (main.clone(), true));
+    }
+    assert_eq!(blockers(&w.lock(&child, &["x"])), [("main", true)]);
+    // It is known now as the one that can resume its child.
+    w.now += ON_ITS_WAY_MS;
+    assert!(notices(&mut w, &main)[0].contains("SendMessage to id-of-child"));
+    assert!(matches!(
+        w.refused(go_on("s, pruned", Conversation::Unknown)),
+        Refusal::NameTaken { .. }
+    ));
+}
+
 #[test]
 fn a_main_conversation_that_stops_has_nobody_to_wake_it() {
     let mut w = World::new();

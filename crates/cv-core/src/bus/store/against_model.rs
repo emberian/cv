@@ -117,6 +117,12 @@ enum Step {
     },
     /// What becomes of the answer to the next thing that is said.
     Next(Fate),
+    /// Something is said to one that has stopped, by one whose place hears no answer, and time passes.
+    Unheard {
+        who: usize,
+        to: usize,
+        asks: bool,
+    },
     /// Each place sends again what it kept, and whoever was slow to say that an answer arrived says so.
     CatchUp,
     /// Send an earlier request again, `op_id` and all.
@@ -176,9 +182,9 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
         let kind = if only_locks {
             rng.below(12)
         } else if mostly_turns && rng.one_in(2) {
-            30 + rng.below(8)
+            30 + rng.below(9)
         } else {
-            rng.below(38)
+            rng.below(39)
         };
         out.push(match kind {
             0..=4 => Step::Lock {
@@ -287,6 +293,11 @@ fn steps(rng: &mut Rng) -> Vec<Step> {
             }
             36 => Step::Next(if rng.one_in(2) { Fate::Lost } else { Fate::Slow }),
             37 => Step::CatchUp,
+            38 => Step::Unheard {
+                who,
+                to: rng.below(agents),
+                asks: rng.one_in(2),
+            },
             _ => Step::Check {
                 what: rng.below(things),
                 back: rng.below(2) as i64,
@@ -1039,7 +1050,9 @@ impl Model {
                 };
                 let old = self.agents[i].clone();
                 let same_one = old.conversation == *conversation;
-                let same_process = same_one && process.is_some() && old.process == *process && old.home == home;
+                let turns_out = old.conversation == Conversation::Unknown && *conversation == Conversation::Main;
+                let same_place = process.is_some() && old.process == *process && old.home == home;
+                let same_process = (same_one || turns_out) && same_place;
                 let same_session = same_one && session.is_some() && old.session == *session;
                 if old.ended.is_none() && !same_process && !same_session {
                     return Err(Refusal::NameTaken {
@@ -1957,6 +1970,24 @@ impl Run {
                 }
             }
             Step::Next(fate) => self.fate = fate,
+            Step::Unheard { who, to, asks } => {
+                // As its own place sees it now, along with the others there.
+                if let Some((stopped, home)) = self.handles[to].last().cloned() {
+                    let turns = Some(Turns {
+                        working: vec![],
+                        stopped: vec![stopped],
+                    });
+                    self.op(&home, Op::Presence { dead: vec![], turns })?;
+                }
+                self.fate = Fate::Lost;
+                self.step(&if asks {
+                    Step::Ask { who, to }
+                } else {
+                    Step::Say { who, to: Some(to) }
+                })?;
+                self.wall += ON_ITS_WAY;
+                self.step(&Step::Check { what: 0, back: 0 })?;
+            }
             Step::CatchUp => {
                 for mut request in std::mem::take(&mut self.kept) {
                     request.place = self.called(&request.home);

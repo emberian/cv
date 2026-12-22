@@ -275,6 +275,24 @@ impl Known {
     fn is(&self, joined: &Joined) -> bool {
         self.agent == joined.agent && (self.agent.is_some() || self.session == joined.session)
     }
+
+    /// Why this caller may not use `name`, and what it can do.
+    fn is_not(&self, name: &str, joined: &Joined) -> String {
+        let other = joined
+            .agent
+            .as_deref()
+            .or(joined.session.as_deref())
+            .unwrap_or("unnamed");
+        if self.agent.is_some() || joined.agent.is_some() {
+            return format!("{name} is another agent ({other}), not you. Take a name of your own: {JOIN}");
+        }
+        format!(
+            "{name} joined from this process as another conversation ({other}), and nothing shows that yours goes on \
+             from it. If you are that agent, and your conversation only has a new id, take your name back: \
+             cv bus join {name} --channel {} --resume. If not, take another name: {JOIN}",
+            joined.actor.channel
+        )
+    }
 }
 
 /// The harness process that is calling, and the conversation in it.
@@ -387,7 +405,69 @@ impl Caller {
         if here.is_empty() && !all.is_empty() {
             return usage(format!("{ELSEWHERE}. First: {JOIN}"));
         }
-        pick(&here, who, self.known.as_ref())
+        self.pick(here, who)
+    }
+
+    /// A record under an id that this conversation had before counts as its own. The transcripts are read
+    /// only when the ids alone would refuse the call.
+    fn pick(&self, mut here: Vec<Joined>, who: &WhoArgs) -> Result<Joined> {
+        let refused = match pick(&here, who, self.known.as_ref()) {
+            Ok(me) => return Ok(me),
+            Err(refused) => refused,
+        };
+        let mut found = Vec::new();
+        for (at, joined) in here.iter_mut().enumerate() {
+            if self.goes_on_from(joined) {
+                found.push((at, std::mem::replace(&mut joined.session, self.session.clone())));
+            }
+        }
+        if found.is_empty() {
+            return Err(refused);
+        }
+        let mut me = pick(&here, who, self.known.as_ref())?;
+        // As it is on record: `Caller::adopt` changes that once the hub knows.
+        if let Some((_, session)) = found.into_iter().find(|(at, _)| here[*at].actor == me.actor) {
+            me.session = session;
+        }
+        Ok(me)
+    }
+
+    /// Whether `joined` was this main conversation under an earlier id.
+    fn goes_on_from(&self, joined: &Joined) -> bool {
+        let main = self.kind == Kind::Claude && self.known.as_ref().is_some_and(|known| known.agent.is_none());
+        let before = joined.session.as_deref().and_then(|s| s.strip_prefix("claude:"));
+        match (&self.transcript, before) {
+            (Some(now), Some(before)) if main && joined.agent.is_none() && joined.session != self.session => {
+                cv_core::lineage::claude_goes_on_from(now, before)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the record of `me` lags behind what this call shows: another session id, or no transcript to
+    /// watch. A record without one, of an agent that was not known when it joined, may be a sub-agent's for
+    /// whom its parent speaks, so a call that names it does not settle that.
+    pub fn is_news_of(&self, me: &Joined, named: bool) -> bool {
+        let speaks_for_itself = self.known.as_ref().is_some_and(|known| known.agent == me.agent);
+        let certain = me.agent.is_some() || me.watch.is_some() || !named;
+        speaks_for_itself && certain && (me.session != self.session || me.watch.is_none()) && self.watch().is_some()
+    }
+
+    /// Record `me` as this call shows it, once `ask` has put it to the hub, which must know the same run.
+    pub fn adopt(&self, me: &mut Joined, ask: impl FnOnce() -> Result<Actor>) -> Result<()> {
+        let now = joined::change(&self.bus, &self.file(), |all| {
+            let Some(mine) = all.iter_mut().find(|other| other.actor == me.actor) else {
+                return Ok(None);
+            };
+            let watch = self.watch();
+            if ask()? == mine.actor {
+                (mine.session, mine.watch) = (self.session.clone(), watch);
+                mine.joined_at = now_ms(); // The place begins a new look at it.
+            }
+            Ok(Some(mine.clone()))
+        })?;
+        *me = now.unwrap_or_else(|| me.clone());
+        Ok(())
     }
 
     fn file(&self) -> PathBuf {
@@ -399,32 +479,48 @@ impl Caller {
     }
 
     /// Record a join under a lock, so that two sub-agents cannot take one name at the same time.
-    /// `ask` puts it to the hub.
-    pub fn join(&self, db: Option<&str>, channel: &str, name: &str, ask: impl FnOnce() -> Result<Actor>) -> Result<()> {
+    /// `ask` puts it to the hub. `resume` is the agent's word that it joined under this name before.
+    pub fn join(
+        &self,
+        db: Option<&str>,
+        channel: &str,
+        name: &str,
+        resume: bool,
+        ask: impl FnOnce() -> Result<Actor>,
+    ) -> Result<()> {
         joined::change(&self.bus, &self.file(), |all| {
             // A name at another hub is another agent, and that record is still good there.
             let same = |other: &Joined| {
                 other.actor.channel == channel && other.actor.name == name && db.is_none_or(|db| db == other.actor.db)
             };
             if let Some(old) = all.iter().find(|other| same(other)) {
-                if !self.known.as_ref().is_some_and(|me| me.is(old)) {
+                let Some(known) = &self.known else {
                     return usage(format!(
                         "{name} was already joined from this {} at {}. If that was you, you are still joined: \
                          go on with --as {name}. If it was another agent, take another name",
                         self.whose(),
                         super::clock(old.joined_at)
                     ));
+                };
+                let by_its_word = resume && known.agent.is_none() && old.agent.is_none();
+                if !(known.is(old) || by_its_word || self.goes_on_from(old)) {
+                    return usage(known.is_not(name, old));
                 }
             }
             let watch = self.watch();
             let actor = ask()?;
+            // The same run still has the turn it queued for.
+            let queued = all
+                .iter()
+                .find(|other| other.actor == actor)
+                .and_then(|old| old.queued.clone());
             all.retain(|other| !(same(other) && other.actor.db == actor.db));
             all.push(Joined {
                 actor,
                 session: self.session.clone(),
                 agent: self.agent().map(str::to_owned),
                 joined_at: now_ms(),
-                queued: None,
+                queued,
                 watch,
             });
             Ok(())
@@ -584,14 +680,10 @@ fn pick(joined: &[Joined], who: &WhoArgs, known: Option<&Known>) -> Result<Joine
         ([me], Some(name)) => {
             // A main conversation may speak for a sub-agent of its own process, to finish it when it
             // has ended. No one else may use another's name.
-            let may = known.is_none_or(|k| k.is(me) || (k.agent.is_none() && me.agent.is_some()));
-            if !may {
-                return usage(format!(
-                    "{name} is another agent ({}), not you. Take a name of your own: {JOIN}",
-                    me.agent.as_deref().or(me.session.as_deref()).unwrap_or("unnamed")
-                ));
+            match known {
+                Some(k) if !(k.is(me) || (k.agent.is_none() && me.agent.is_some())) => usage(k.is_not(name, me)),
+                _ => Ok((*me).clone()),
             }
-            Ok((*me).clone())
         }
         ([me], None) => Ok((*me).clone()),
         ([], Some(name)) => usage(format!(
@@ -860,6 +952,10 @@ mod tests {
         let second = known("codex:2", None);
         assert_eq!(name(&threads, &nobody, Some(&second)), "b");
         assert!(name(&threads, &who(Some("a"), None), Some(&second)).contains("codex:1"));
+        // The same word from both sides, and it names the way back.
+        let again = second.is_not("a", &threads[0]);
+        assert!(again.contains("cv bus join a --channel cv --resume"), "{again}");
+        assert!(name(&threads, &who(Some("a"), None), Some(&second)).contains(&again));
 
         let twice = [me("root", "cv", s), me("root", "sig", s)];
         assert!(name(&twice, &nobody, Some(&root)).contains("--channel"));
@@ -870,6 +966,75 @@ mod tests {
                 .channel,
             "sig"
         );
+    }
+
+    /// ember prunes a long conversation in place: the process stays, and the session has a new id.
+    #[test]
+    fn a_pruned_conversation_is_still_the_agent_it_was() {
+        let dir = std::env::temp_dir().join(format!("cv-bus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let message = |n: u32| format!("{{\"type\":\"user\",\"uuid\":\"{n:036}\"}}\n");
+        let from =
+            |id: &str| format!("{{\"type\":\"derived-from\",\"sessions\":[{{\"id\":\"{id}\",\"via\":\"resume\"}}]}}\n");
+        for (id, text) in [
+            ("s", message(1) + &message(2)),
+            ("pruned", message(2) + &from("s")),
+            ("cleared", message(3)),
+        ] {
+            std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+        }
+        let caller = |session: &str, agent: Option<&str>| Caller {
+            process: cv_core::bus::place::process_of(std::process::id().into()).unwrap(),
+            session: Some(format!("claude:{session}")),
+            kind: Kind::Claude,
+            known: Some(known(&format!("claude:{session}"), agent)),
+            transcript: Some(dir.join(format!("{session}.jsonl"))),
+            bus: dir.clone(),
+        };
+        let sub = Joined {
+            agent: Some("a1".into()),
+            ..me("sub", "cv", Some("claude:s"))
+        };
+        let first = me("root", "cv", Some("claude:s"));
+        joined::change(&dir, &caller("s", None).file(), |all| {
+            *all = vec![first.clone(), sub];
+            Ok(())
+        })
+        .unwrap();
+        let as_root = who(Some("root"), None);
+        let join = |caller: &Caller, resume| {
+            caller
+                .join(Some("db"), "cv", "root", resume, || Ok(first.actor.clone()))
+                .map_err(|e| e.to_string())
+        };
+        for (other, agent, way_back) in [("cleared", None, true), ("pruned", Some("a1"), false)] {
+            let other = caller(other, agent);
+            let refused = other.who(&as_root, Some("db")).unwrap_err().to_string();
+            assert_eq!(refused.contains("--resume"), way_back, "{refused}");
+            assert_eq!(join(&other, false).unwrap_err(), refused, "both say the same");
+        }
+        assert!(
+            join(&caller("pruned", Some("a1")), true).is_err(),
+            "a sub-agent's word does not do"
+        );
+
+        let pruned = caller("pruned", None);
+        assert_eq!(pruned.who(&who(None, None), Some("db")).unwrap().actor, first.actor);
+        let mut found = pruned.who(&as_root, Some("db")).unwrap();
+        assert_eq!(found, first);
+        // Nothing told what it was when it joined, so a call that names it may be its parent's.
+        assert!(!pruned.is_news_of(&found, true) && pruned.is_news_of(&found, false));
+        pruned.adopt(&mut found, || bail!("no hub")).unwrap_err();
+        assert_eq!(pruned.read().unwrap()[0], first, "it is asked again the next time");
+        pruned.adopt(&mut found, || Ok(first.actor.clone())).unwrap();
+        assert_eq!((&found.session, &found.actor), (&pruned.session, &first.actor));
+        assert_eq!(found.watch.as_ref().unwrap().transcript, dir.join("pruned.jsonl"));
+        assert_eq!(pruned.read().unwrap()[0], found);
+        assert!(!pruned.is_news_of(&found, false));
+        // By its word alone, where nothing shows it.
+        join(&caller("cleared", None), true).unwrap();
+        assert_eq!(pruned.read().unwrap()[1].session.as_deref(), Some("claude:cleared"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

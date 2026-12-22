@@ -304,6 +304,18 @@ Each verb is a new process, so `caller.rs` looks for what outlives it. Seen on m
   the hook, once a session has sub-agents (their transcripts exist before their first command) every
   call from it must say `--as <name>`. No sub-agent may use another's name; the main conversation may,
   to run `cv bus done --as <name>` for one it will not resume.
+- **A conversation under a new id** is the same agent. Pruned, compacted or forked in place, a Claude Code
+  conversation keeps its process and gets another session. Its next `cv bus` call finds the record of its
+  earlier id when two things say so: a `derived-from` record in the transcript that names the earlier session
+  as resumed or compacted, and a message that both transcripts hold, followed back one session at a time. It
+  keeps its name, run, mail and locks, the hub learns the new session, and the watch moves to the new
+  transcript. Until that call the old one is watched, and shows it as stopped. `/clear` leaves neither trace,
+  so what begins there is another agent. Where nothing shows it, every refusal names the one way back,
+  `cv bus join <name> --channel <c> --resume`, which takes the agent's word; a sub-agent's is not taken. In a
+  new process, `join` with the same session or after the old process has ended takes the name up as a new run.
+- **Joined before the hook.** An agent that joined when nothing told which conversation it was has no watch,
+  and is `unseen`. Once the hook is there, the main conversation's first call without `--as`, or a plain
+  `cv bus join` under its name again, puts that right.
 - **Codex's sandbox** denies sockets. `cv hooks install codex --bus` writes `rules/cv-bus.rules`, which
   lets the agent verbs run outside it. Checked with 0.179.0: only when the whole command is made of
   such verbs. With a redirection, a here-document, a substitution, a variable set in front or any other

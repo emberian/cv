@@ -72,6 +72,11 @@ pub(crate) enum BusCmd {
         /// never the shell a command runs in.
         #[arg(long)]
         pid: Option<i64>,
+        /// Take your own name back, with its mail and locks: you joined under it from this process, and
+        /// your conversation has a new id since. cv sees that by itself after a prune, a compaction or a
+        /// fork, and asks for your word only where nothing shows it.
+        #[arg(long)]
+        resume: bool,
         #[arg(long)]
         json: bool,
     },
@@ -427,8 +432,9 @@ fn run(action: BusCmd) -> Result<i32> {
             goal,
             channel,
             pid,
+            resume,
             json,
-        } => return join(name, goal, channel, pid, json),
+        } => return join(name, goal, channel, pid, resume, json),
         BusCmd::Say { to, text, who, json } => {
             let mut s = Session::open(&who, json)?;
             let to = (to != "all").then_some(to);
@@ -678,8 +684,18 @@ struct Session {
 impl Session {
     fn open(who: &WhoArgs, json: bool) -> Result<Self> {
         let caller = Caller::find(who.pid)?;
-        let link = connect()?;
-        let me = caller.who(who, link.db())?;
+        let mut link = connect()?;
+        let mut me = caller.who(who, link.db())?;
+        if caller.is_news_of(&me, who.as_.is_some()) {
+            let (channel, name) = (me.actor.channel.clone(), me.actor.name.clone());
+            // Without the hub's word the record stays as it is, and the next call tries again.
+            let _ = caller.adopt(&mut me, || {
+                match ask_hub(&mut link, join_op(&caller, channel, name, None))? {
+                    Some(Reply::Joined { actor, .. }) => Ok(actor),
+                    other => unexpected(&other),
+                }
+            });
+        }
         let mut suffix = String::new();
         if let Some(name) = &who.as_ {
             suffix = format!(" --as {name}");
@@ -970,7 +986,25 @@ fn spooled_or(reply: &Option<Reply>) -> Value {
     }
 }
 
-fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, json: bool) -> Result<i32> {
+fn join_op(caller: &Caller, channel: String, name: String, goal: Option<String>) -> Op {
+    Op::Join {
+        channel,
+        name,
+        session: caller.session.clone(),
+        process: Some(caller.process.clone()),
+        goal,
+        conversation: caller.conversation(),
+    }
+}
+
+fn join(
+    name: String,
+    goal: Option<String>,
+    channel: String,
+    pid: Option<i64>,
+    resume: bool,
+    json: bool,
+) -> Result<i32> {
     if name == "all" {
         return usage("`all` means everyone in `cv bus say all`. Take another name");
     }
@@ -978,16 +1012,8 @@ fn join(name: String, goal: Option<String>, channel: String, pid: Option<i64>, j
     let mut link = connect()?;
     let mut reply = None;
     let db = link.db().map(str::to_owned);
-    let joined = caller.join(db.as_deref(), &channel, &name, || {
-        let op = Op::Join {
-            channel: channel.clone(),
-            name: name.clone(),
-            session: caller.session.clone(),
-            process: Some(caller.process.clone()),
-            goal,
-            conversation: caller.conversation(),
-        };
-        reply = ask_hub(&mut link, op)?;
+    let joined = caller.join(db.as_deref(), &channel, &name, resume, || {
+        reply = ask_hub(&mut link, join_op(&caller, channel.clone(), name.clone(), goal))?;
         match &reply {
             Some(Reply::Joined { actor, .. }) => Ok(actor.clone()),
             None => bail!("the hub cannot be reached, so the name cannot be promised. Try again when it is back"),

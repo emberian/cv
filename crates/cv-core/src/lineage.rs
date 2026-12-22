@@ -587,14 +587,15 @@ pub fn effective_message_count(r: &SessionRef) -> Option<usize> {
 /// `derived-from` record that names the earlier session as resumed or compacted, and a message that both
 /// transcripts hold, since the record alone may name what the process had open. `/clear` leaves neither.
 pub fn claude_goes_on_from(now: &Path, before: &str) -> bool {
-    let mut seen = HashSet::new();
+    // Only those that were reached: one that shares nothing with a late session may with an earlier one.
+    let mut reached = HashSet::from([now.to_path_buf()]);
     let mut steps = vec![now.to_path_buf()];
     while let Some(path) = steps.pop() {
         let Ok(later) = std::fs::read(&path) else { continue };
         let messages: HashSet<&[u8]> = message_ids(&later).collect();
         for id in claude_derived_from(&later) {
             let earlier_path = path.with_file_name(format!("{id}.jsonl"));
-            if !seen.insert(id.clone()) || earlier_path == path {
+            if reached.contains(&earlier_path) {
                 continue;
             }
             let Ok(earlier) = std::fs::read(&earlier_path) else {
@@ -604,6 +605,7 @@ pub fn claude_goes_on_from(now: &Path, before: &str) -> bool {
                 if id == before {
                     return true;
                 }
+                reached.insert(earlier_path.clone());
                 steps.push(earlier_path);
             }
         }
