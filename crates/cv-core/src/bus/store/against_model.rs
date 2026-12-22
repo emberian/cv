@@ -895,7 +895,11 @@ impl Model {
         if !behind.is_empty() {
             behind.sort_by(|a, b| (!a.holds, &a.resource, &a.who).cmp(&(!b.holds, &b.resource, &b.who)));
             self.turns.iter_mut().find(|t| t.name == me).unwrap().left = QUEUE_KEEP_MS;
-            return Reply::Queued { turn: mine.id, behind };
+            return Reply::Queued {
+                turn: mine.id,
+                behind,
+                more: 0,
+            };
         }
         self.turns.retain(|t| t.name != me);
         self.lapsed.retain(|(who, r)| who != me || !mine.wants.contains(r));

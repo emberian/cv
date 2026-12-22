@@ -194,9 +194,13 @@ impl Outbox {
     fn send(&self, frame: Frame) -> io::Result<()> {
         let line = match (frame.encode(), &frame) {
             (Ok(line), _) => line,
-            (Err(long), Frame::Response(response)) => refused(response.id, format!("the answer is lost: {long}"))
-                .encode()
-                .map_err(io::Error::other)?,
+            // Not a refusal: that would say that nothing was done.
+            (Err(long), Frame::Response(response)) => Frame::Signal(Signal::Failed {
+                id: response.id,
+                reason: format!("the answer is lost, and this may have been done: {long}"),
+            })
+            .encode()
+            .map_err(io::Error::other)?,
             (Err(long), _) => return Err(io::Error::other(long)),
         };
         let mut stream = self.0.lock().unwrap();

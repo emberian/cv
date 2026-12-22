@@ -5,10 +5,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Request, Response, Who};
-
-/// The longest line, its newline not counted.
-pub const MAX_LINE: usize = 1 << 20;
+use super::{Request, Response, Who, MAX_LINE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {

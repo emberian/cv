@@ -191,6 +191,24 @@ fn a_wait_for_an_agent_ends_with_its_work_and_with_nothing_else() {
 }
 const WHILE: Duration = Duration::from_secs(5);
 
+/// What each of them came to is more than one answer holds.
+#[test]
+fn a_wait_for_many_reads_all_of_their_long_results() {
+    let mut hub = Hub::new();
+    let a = hub.join("a", 1);
+    let names: Vec<String> = (0..17).map(|n| format!("b{n}")).collect();
+    for (n, name) in names.iter().enumerate() {
+        let actor = hub.join(name, 10 + n as i64);
+        let summary = format!("{n} {}", "x".repeat(MAX_BODY_BYTES - 10));
+        hub.ask(Op::Done { actor, summary });
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let ended = hub.wait_for_end(&a, &names);
+    assert_eq!((ended.code, ended.runs.len()), (0, 17));
+    let last = ended.runs[16].1.as_ref().unwrap().status.as_ref().unwrap();
+    assert!(last.starts_with("16 x") && last.len() > MAX_BODY_BYTES - 10);
+}
+
 /// Otherwise each would wait for the other until the time runs out.
 #[test]
 fn a_question_from_the_agent_waited_for_is_brought_at_once() {
@@ -286,7 +304,7 @@ fn a_holder_in_another_channel_is_shown_with_its_channel() {
     let Reply::Queued { behind, .. } = hub.ask(lock(&ours, &["gpu:hbox"])) else {
         panic!()
     };
-    let text = queued_text(&behind, "cv");
+    let text = queued_text(&behind, 0, "cv");
     assert!(text.contains("a in channel lean holds gpu:hbox (why)."), "{text}");
     assert!(text.contains("cv bus join"), "{text}");
     let shown = render_overview(&overview(&mut hub, Some("cv".into()), false).unwrap(), false, false);

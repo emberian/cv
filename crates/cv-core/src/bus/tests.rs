@@ -17,7 +17,7 @@ use super::client::{Answer, Client, NoAnswer};
 use super::place::{process_of, Reach, Timing, TIMING};
 use super::serve::Seat;
 use super::spool::Spool;
-use super::wire::{Frame, Lines, MAX_LINE};
+use super::wire::{Frame, Lines};
 use super::*;
 use crate::lanes::TurnWatch;
 

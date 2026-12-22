@@ -15,8 +15,17 @@ const OPS_KEEP_MS: i64 = 14 * DAY_MS;
 const DAY_MS: i64 = 86_400_000;
 /// An inbox answer stops growing here, as JSON, so that it fits one line of the wire.
 const PAGE_BYTES: usize = 512 * 1024;
-/// The longest name of a resource.
+/// No answer is longer: a line of the wire, less what goes around the answer.
+const ANSWER_BYTES: usize = MAX_LINE - 1024;
+/// The longest name of a resource, a session or a harness's id.
 const MAX_NAME_BYTES: usize = 1024;
+/// What one agent may hold or ask for at once, and the length of all their names. Every answer about
+/// them fits a line.
+const MAX_THINGS: usize = 256;
+const MAX_THINGS_BYTES: usize = 64 * 1024;
+/// How much of what is in the way of a turn is named, and how long the reasons given for it are.
+const BLOCKERS_SHOWN: usize = 50;
+const REASON_BYTES: usize = 200;
 /// An overview over this many bytes of JSON has its long texts cut, for the same reason.
 const OVERVIEW_BYTES: usize = 900 * 1024;
 
@@ -184,6 +193,9 @@ impl Bus {
         if request.home.is_empty() {
             return Ok(Outcome::Refused(invalid("the request does not say which home it is from")).into());
         }
+        if request.home.len() > 4 * MAX_NAME_BYTES || request.place.len() > 128 {
+            return Ok(Outcome::Refused(invalid("the name of its place or home is too long")).into());
+        }
         // Asking changes only the time and that the place was heard, which a power cut may take back.
         let durable = if request.op.is_read() { "NORMAL" } else { "FULL" };
         self.conn.pragma_update(None, "synchronous", durable)?;
@@ -240,6 +252,7 @@ impl Bus {
             db: &self.db,
         })
         .run(&op)
+        .and_then(fits_a_line)
         {
             Ok(reply) => {
                 if remembered {
@@ -310,6 +323,17 @@ fn may_use_name(tx: &Connection, request: &Request) -> rusqlite::Result<bool> {
     )
 }
 
+/// Asked before anything is committed: a refusal says that nothing was done.
+fn fits_a_line(reply: Reply) -> Step<Reply> {
+    let bytes = serde_json::to_vec(&reply)?.len();
+    if bytes > ANSWER_BYTES {
+        let reason =
+            format!("the answer would be {bytes} bytes, over the {ANSWER_BYTES} that fit; ask for less at once");
+        return Err(invalid(reason).into());
+    }
+    Ok(reply)
+}
+
 fn remember(tx: &Connection, request: &Request, reply: &Reply, now: i64) -> Result<(), BusError> {
     tx.execute(
         "INSERT INTO ops VALUES (?1, ?2, ?3)",
@@ -371,6 +395,10 @@ fn check_body(body: &str) -> Result<(), Refusal> {
     if body.trim().is_empty() {
         return Err(invalid("the text is empty"));
     }
+    check_length(body)
+}
+
+fn check_length(body: &str) -> Result<(), Refusal> {
     if body.len() > MAX_BODY_BYTES {
         return Err(invalid(format!(
             "{} bytes is over the {MAX_BODY_BYTES} limit; write a file and name it",
@@ -600,12 +628,17 @@ impl At<'_> {
             }
             Op::Overview { channel, ended } => Ok(Reply::Overview(self.overview(channel.as_deref(), *ended)?)),
             Op::Agents { channel, runs } => {
-                let mut agents = Vec::new();
+                let (mut agents, mut bytes) = (Vec::new(), 0);
                 for run in runs {
                     let mut found = self.rows(Some(channel), Some(&run.name), None)?;
                     // The last is whoever has the name now.
                     found.retain(|row| run.incarnation.is_none_or(|wanted| wanted == row.incarnation));
-                    agents.push(found.pop());
+                    let found = found.pop();
+                    bytes += serde_json::to_vec(&found)?.len() + 1;
+                    if bytes > PAGE_BYTES && !agents.is_empty() {
+                        break;
+                    }
+                    agents.push(found);
                 }
                 Ok(Reply::Agents { agents })
             }
@@ -670,6 +703,17 @@ impl At<'_> {
         }
         if session.is_none() && process.is_none() {
             return Err(invalid("join with a session or a process, so the name has an owner").into());
+        }
+        check_length(goal.unwrap_or_default())?;
+        let sub = match conversation {
+            Conversation::Sub(id) => id,
+            _ => "",
+        };
+        let boot = process.map_or("", |process| &process.boot);
+        for id in [session.unwrap_or_default(), sub, boot] {
+            if id.len() > MAX_NAME_BYTES || id.chars().any(char::is_control) {
+                return Err(invalid(format!("not the id of a session, an agent or a boot: {id:?}")).into());
+            }
         }
         let before = self.agent(channel, name)?;
         let mut session = session;
@@ -1190,6 +1234,7 @@ impl At<'_> {
     /// The names things have for the hub, whoever asks and from wherever: a file by its machine, which
     /// outlasts any name a place goes by, and a concept by its channel.
     fn stored(&self, channel: Option<&str>, resources: &[String]) -> Step<BTreeSet<String>> {
+        check_things(resources)?;
         let mut stored = BTreeSet::new();
         for name in resources {
             if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
@@ -1259,6 +1304,8 @@ impl At<'_> {
             return Err(invalid("name at least one resource").into());
         }
         check_ttl(ttl_ms)?;
+        check_length(intent.unwrap_or_default())?;
+        check_things(&(&self.held(&me)? | &wanted))?;
         // One turn per agent. Asking for the same things keeps it; asking for others begins another.
         let same = Queue::load(self.tx)?
             .turns
@@ -1331,7 +1378,16 @@ impl At<'_> {
                 blocker.resource = self.shown_as(&blocker.resource)?;
             }
             behind.sort_by(|a, b| (!a.holds, &a.resource, &a.who).cmp(&(!b.holds, &b.resource, &b.who)));
-            return Ok(Reply::Queued { turn: turn.id, behind });
+            let more = behind.len().saturating_sub(BLOCKERS_SHOWN);
+            behind.truncate(BLOCKERS_SHOWN);
+            for reason in behind.iter_mut().filter_map(|blocker| blocker.intent.as_mut()) {
+                cut(reason, REASON_BYTES);
+            }
+            return Ok(Reply::Queued {
+                turn: turn.id,
+                behind,
+                more,
+            });
         }
         self.tx.execute("DELETE FROM turns WHERE id = ?1", [turn.id])?;
         let expires = self.now + turn.ttl_ms;
@@ -1375,6 +1431,8 @@ impl At<'_> {
         let turn = queue.turns.get(&me);
         let queued = turn.map(|turn| turn.resources.clone()).unwrap_or_default();
         let named = if resources.is_empty() {
+            // Of what has lapsed, as much as fits: the rest is told of the next time.
+            let lapsed: BTreeSet<String> = lapsed.iter().take(MAX_THINGS).cloned().collect();
             &(&held | &lapsed) | &queued
         } else {
             self.stored(Some(&me.channel), resources)?
@@ -1536,6 +1594,7 @@ impl At<'_> {
             leases,
             open_asks,
             hidden,
+            left_out: 0,
         };
         for longest in [1_000, 200, 60] {
             if serde_json::to_vec(&overview)?.len() <= OVERVIEW_BYTES {
@@ -1554,6 +1613,27 @@ impl At<'_> {
             let before = overview.agents.len();
             overview.agents.retain(|a| a.ended_at.is_none_or(|at| at > until));
             overview.hidden += (before - overview.agents.len()) as i64;
+        }
+        while serde_json::to_vec(&overview)?.len() > OVERVIEW_BYTES {
+            let Overview {
+                agents,
+                leases,
+                open_asks,
+                ..
+            } = &mut overview;
+            let (a, l, q) = (agents.len(), leases.len(), open_asks.len());
+            let longest = a.max(l).max(q);
+            if longest == 0 {
+                break;
+            }
+            if a == longest {
+                agents.truncate(longest / 2);
+            } else if l == longest {
+                leases.truncate(longest / 2);
+            } else {
+                open_asks.truncate(longest / 2);
+            }
+            overview.left_out += longest - longest / 2;
         }
         Ok(overview)
     }
@@ -1708,11 +1788,28 @@ fn shorten(overview: &mut Overview, longest: usize) {
     let leases = overview.leases.iter_mut().map(|l| &mut l.intent);
     let asks = overview.open_asks.iter_mut().map(|q| &mut q.body);
     for text in agents.chain(leases).flatten().chain(asks) {
-        if text.len() > longest {
-            text.truncate(text.floor_char_boundary(longest));
-            text.push('…');
-        }
+        cut(text, longest);
     }
+}
+
+fn cut(text: &mut String, longest: usize) {
+    if text.len() > longest {
+        text.truncate(text.floor_char_boundary(longest));
+        text.push('…');
+    }
+}
+
+fn check_things<'r>(names: impl IntoIterator<Item = &'r String>) -> Result<(), Refusal> {
+    let (count, bytes) = names
+        .into_iter()
+        .fold((0, 0), |(n, bytes), name| (n + 1, bytes + name.len()));
+    if count > MAX_THINGS || bytes > MAX_THINGS_BYTES {
+        return Err(invalid(format!(
+            "{count} things with names of {bytes} bytes; one agent holds or names at most {MAX_THINGS} at once, \
+             of {MAX_THINGS_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn check_ttl(ttl_ms: i64) -> Result<i64, Refusal> {

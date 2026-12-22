@@ -794,7 +794,7 @@ impl Session {
                 self.hint_unread();
                 Ok(0)
             }
-            Some(Reply::Queued { turn, behind }) => {
+            Some(Reply::Queued { turn, behind, more }) => {
                 let queued = Queued { turn: *turn, resources };
                 self.caller.set_turn(&self.me, queued.clone())?;
                 self.me.queued = Some(queued);
@@ -806,7 +806,7 @@ impl Session {
                         } else {
                             println!(
                                 "{} Your turn is kept for 60s after each time you ask. To wait for it: cv bus wait{}",
-                                queued_text(behind, &self.me.actor.channel),
+                                queued_text(behind, *more, &self.me.actor.channel),
                                 self.suffix
                             );
                         }
@@ -1060,6 +1060,7 @@ struct Woken {
     granted: Vec<Lease>,
     mail: Mail,
     behind: Vec<Blocker>,
+    more_behind: usize,
     /// What the turn was for that this waited for, and which is over: given up, replaced or lapsed.
     turn_over: Option<Vec<String>>,
     /// Why the last question to the hub failed, when it did.
@@ -1120,7 +1121,7 @@ impl Woken {
         if !self.happened() {
             out += "Nothing unread.\n";
         } else if self.granted.is_empty() && !self.behind.is_empty() {
-            out += &format!("{}\n", queued_text(&self.behind, channel));
+            out += &format!("{}\n", queued_text(&self.behind, self.more_behind, channel));
         }
         out
     }
@@ -1284,14 +1285,17 @@ fn look_at(
     runs: &mut [Run],
     rows: &mut [Option<AgentRow>],
 ) -> Result<Option<Mail>> {
-    let op = Op::Agents {
-        channel: actor.channel.clone(),
-        runs: runs.to_vec(),
-    };
-    let reply = ask_hub(link, op)?;
-    let Some(Reply::Agents { agents }) = reply else {
-        return unexpected(&reply);
-    };
+    let mut agents = Vec::new();
+    while agents.len() < runs.len() {
+        let op = Op::Agents {
+            channel: actor.channel.clone(),
+            runs: runs[agents.len()..].to_vec(),
+        };
+        match ask_hub(link, op)? {
+            Some(Reply::Agents { agents: some }) if !some.is_empty() => agents.extend(some),
+            other => return unexpected(&other),
+        }
+    }
     for ((run, row), found) in runs.iter_mut().zip(rows).zip(agents) {
         run.incarnation = run.incarnation.or(found.as_ref().map(|found| found.incarnation));
         *row = found;
@@ -1367,7 +1371,9 @@ fn look(link: &mut dyn Link, actor: &Actor, queued: Option<&Queued>, direct: boo
         };
         match link.call(op)? {
             Answer::Hub(Outcome::Ok(Reply::Granted { leases, .. })) => woken.granted = leases,
-            Answer::Hub(Outcome::Ok(Reply::Queued { behind, .. })) => woken.behind = behind,
+            Answer::Hub(Outcome::Ok(Reply::Queued { behind, more, .. })) => {
+                (woken.behind, woken.more_behind) = (behind, more);
+            }
             Answer::Hub(Outcome::Refused(Refusal::TurnOver { .. })) => {
                 woken.turn_over = Some(queued.resources.clone());
             }
@@ -1413,7 +1419,7 @@ fn timeout_text(woken: &Woken, channel: &str, within: Duration, suffix: &str) ->
     if !woken.behind.is_empty() {
         out += &format!(
             "\n{} Your turn is kept for 60s: ask again with cv bus wait{suffix}, or give it up with cv bus release.",
-            queued_text(&woken.behind, channel)
+            queued_text(&woken.behind, woken.more_behind, channel)
         );
     }
     out
@@ -1428,7 +1434,7 @@ fn named(who: &Who, channel: &str) -> String {
     }
 }
 
-fn queued_text(behind: &[Blocker], channel: &str) -> String {
+fn queued_text(behind: &[Blocker], more: usize, channel: &str) -> String {
     let mut out = String::from("Queued, not locked.");
     for b in behind {
         out += &format!(
@@ -1441,6 +1447,9 @@ fn queued_text(behind: &[Blocker], channel: &str) -> String {
                 .map(|why| format!(" ({})", truncate(&clean(why), 100)))
                 .unwrap_or_default()
         );
+    }
+    if more > 0 {
+        out += &format!(" And {more} more are in the way.");
     }
     if behind.iter().any(|b| b.who.channel != channel) {
         out += " Another channel is another project: to speak to its agents, cv bus join it.";
@@ -1732,6 +1741,12 @@ fn render_overview(o: &Overview, all: bool, wide: bool) -> String {
         if asks.is_empty() {
             out += "    none\n";
         }
+    }
+    if o.left_out > 0 {
+        out += &format!(
+            "\n{} more agents, locks and questions do not fit here: cv bus overview --channel <one>\n",
+            o.left_out
+        );
     }
     if o.hidden > 0 {
         out += &format!("\n{} more ended over a day ago: cv bus overview --all\n", o.hidden);

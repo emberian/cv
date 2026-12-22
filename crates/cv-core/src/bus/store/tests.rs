@@ -1007,6 +1007,172 @@ fn an_overview_of_long_texts_is_cut_to_fit_a_line() {
     assert_eq!(shown(&mut w, 3..20), format!("{}…", "é".repeat(500)));
 }
 
+fn as_long_as_a_line(outcome: &Outcome) -> bool {
+    serde_json::to_vec(outcome).unwrap().len() < MAX_LINE - 100
+}
+
+#[test]
+fn a_request_whose_answer_would_not_fit_is_refused_whole() {
+    let mut w = World::new();
+    let a = w.join("mac", "a", 1);
+    let lock = |resources: Vec<String>| Op::Lock {
+        actor: a.clone(),
+        resources,
+        ttl_ms: 10_000,
+        intent: Some("w".repeat(4096)),
+    };
+    let names = |of: std::ops::Range<usize>| -> Vec<String> { of.map(|n| format!("r:{n}")).collect() };
+    assert!(matches!(w.refused(lock(names(0..300))), Refusal::Invalid { .. }));
+    let held = |w: &mut World| match w.ok(Op::Overview {
+        channel: None,
+        ended: false,
+    }) {
+        Reply::Overview(o) => o.leases.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(held(&mut w), 0);
+    let granted = w.speak(lock(names(0..256)));
+    assert!(matches!(granted, Outcome::Ok(Reply::Granted { .. })) && as_long_as_a_line(&granted));
+    // The limit is on what it holds, however it was asked for.
+    assert!(matches!(w.refused(lock(names(256..257))), Refusal::Invalid { .. }));
+    assert_eq!(held(&mut w), 256);
+
+    // Where nothing else bounds the answer: more processes than a line can list, and the one that ended
+    // with them is not half reported.
+    let boot = "b".repeat(1_000);
+    let long = |pid| Process {
+        pid,
+        started: 1,
+        boot: boot.clone(),
+    };
+    for pid in 1..=1_100 {
+        let mut op = join(&format!("p{pid}"), "s", pid);
+        if let Op::Join { process, .. } = &mut op {
+            *process = Some(long(pid));
+        }
+        assert!(matches!(w.at("hbox", op), Outcome::Ok(_)));
+    }
+    let dead = Op::Presence {
+        dead: vec![long(1)],
+        turns: None,
+    };
+    assert!(matches!(w.at("hbox", dead), Outcome::Refused(Refusal::Invalid { .. })));
+    assert_eq!(w.state("p1"), AgentState::Live);
+}
+
+/// The longest names there can be, each byte of which takes two on the wire, and everything about them.
+#[test]
+fn every_answer_about_the_most_an_agent_can_hold_fits_a_line() {
+    let mut w = World::new();
+    let place = "\"".repeat(128);
+    let mut joined = Vec::new();
+    for n in 0..16 {
+        let mut request = w.request(
+            &place,
+            &format!("j{n}"),
+            join(&format!("{n}{}", "\"".repeat(120)), "s", n),
+        );
+        request.home = "m:/a".into();
+        match w.bus.apply(&request, w.now).unwrap().outcome {
+            Outcome::Ok(Reply::Joined { actor, .. }) => joined.push(actor),
+            other => panic!("{other:?}"),
+        }
+    }
+    let ask = |w: &mut World, op: Op| {
+        w.ops += 1;
+        let mut request = w.request(&place, &format!("o{}", w.ops), op);
+        request.home = "m:/a".into();
+        let outcome = w.bus.apply(&request, w.now).unwrap().outcome;
+        assert!(as_long_as_a_line(&outcome));
+        match outcome {
+            Outcome::Ok(reply) => reply,
+            other => panic!("{other:?}"),
+        }
+    };
+    let things = |round: usize| -> Vec<String> {
+        let long = "\"".repeat(230);
+        (0..256).map(|n| format!("file:/{round}/{n}/{long}")).collect()
+    };
+    let lock = |actor: &Actor, resources| Op::Lock {
+        actor: actor.clone(),
+        resources,
+        ttl_ms: 1_000,
+        intent: Some("\u{1}".to_string().repeat(MAX_BODY_BYTES)),
+    };
+    for round in 0..3 {
+        assert!(matches!(
+            ask(&mut w, lock(&joined[0], things(round))),
+            Reply::Granted { .. }
+        ));
+        w.now += 1_000; // All of it lapses, and nobody hears of it yet.
+    }
+    ask(&mut w, lock(&joined[0], things(3)));
+    for actor in &joined[1..] {
+        let Reply::Queued { behind, more, .. } = ask(&mut w, lock(actor, things(3))) else {
+            panic!()
+        };
+        assert_eq!(
+            behind.len() + more,
+            256 * (1 + joined.iter().position(|a| a == actor).unwrap() - 1)
+        );
+    }
+    ask(
+        &mut w,
+        Op::Renew {
+            actor: joined[0].clone(),
+            resources: vec![],
+            ttl_ms: 1_000,
+        },
+    );
+    let Reply::Overview(o) = ask(
+        &mut w,
+        Op::Overview {
+            channel: None,
+            ended: true,
+        },
+    ) else {
+        panic!()
+    };
+    assert!(o.left_out > 0);
+    // What lapsed is told in parts, none of it lost.
+    let mut lost = 0;
+    for _ in 0..3 {
+        let Reply::Released { lost: some, .. } = ask(&mut w, release(&joined[0], &[])) else {
+            panic!()
+        };
+        lost += some.len();
+    }
+    assert_eq!(lost, 3 * 256);
+}
+
+#[test]
+fn agents_with_long_words_are_read_in_parts() {
+    let mut w = World::new();
+    let runs: Vec<Run> = (0..17).map(|n| run(&format!("a{n}"), None)).collect();
+    for (n, run) in runs.iter().enumerate() {
+        let actor = w.join("mac", &run.name, n as i64);
+        let text = "\u{1}".repeat(MAX_BODY_BYTES);
+        w.ok(Op::Status { actor, text });
+    }
+    let mut read = Vec::new();
+    while read.len() < runs.len() {
+        let outcome = w.at(
+            "mac",
+            Op::Agents {
+                channel: "c".into(),
+                runs: runs[read.len()..].to_vec(),
+            },
+        );
+        assert!(as_long_as_a_line(&outcome));
+        let Outcome::Ok(Reply::Agents { agents }) = outcome else {
+            panic!()
+        };
+        assert!(!agents.is_empty());
+        read.extend(agents.into_iter().map(|a| a.unwrap().name));
+    }
+    assert_eq!(read[16], "a16");
+}
+
 /// A main conversation and its sub-agents, all in process 1 on `mac`, and what the place says of them.
 fn conversation(w: &mut World, name: &str, conversation: Conversation) -> Actor {
     let op = Op::Join {

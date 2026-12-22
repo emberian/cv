@@ -13,6 +13,8 @@ pub const PLACE_SILENT_MS: i64 = 30_000;
 /// An agent that ended leaves the default overview after this long.
 pub const ENDED_SHOWN_MS: i64 = 86_400_000;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// The longest line on the wire, its newline not counted.
+pub const MAX_LINE: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -285,7 +287,9 @@ pub enum Reply {
     Queued {
         /// What [`Op::Collect`] asks for.
         turn: i64,
+        /// The first of what is in the way, holders before others who wait, and how much more there is.
         behind: Vec<Blocker>,
+        more: usize,
     },
     Renewed {
         leases: Vec<Lease>,
@@ -316,7 +320,8 @@ pub enum Reply {
         seq: Option<i64>,
     },
     Overview(Overview),
-    /// One for each run asked for, in that order; `None` where there has been none.
+    /// One for each run asked for, in that order; `None` where there has been none. Fewer than were
+    /// asked for when no more fit one answer: ask again for the rest.
     Agents {
         agents: Vec<Option<AgentRow>>,
     },
@@ -450,6 +455,8 @@ pub struct Overview {
     pub open_asks: Vec<OpenAsk>,
     /// Agents left out because they ended long ago.
     pub hidden: i64,
+    /// Agents, leases and questions left out because all of them would not fit one answer.
+    pub left_out: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
