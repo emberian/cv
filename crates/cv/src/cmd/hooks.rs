@@ -1569,7 +1569,11 @@ fn invalid_frame(name: HookName, parse_err: Option<&serde_json::Error>) {
         println!(
             "{}",
             json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",
-            "permissionDecisionReason":"cv could not verify this hook frame"}})
+            "permissionDecisionReason":format!(
+                "cv hook {} could not read what the harness sent it about this call, so it could not check it. \
+                 Nothing was found against the call: run it again",
+                name.as_str()
+            )}})
         );
     } else if !matches!(
         name,
@@ -1585,12 +1589,27 @@ fn invalid_frame(name: HookName, parse_err: Option<&serde_json::Error>) {
     }
 }
 
-const INPUT_CAP: usize = 256 * 1024;
+/// How long to wait for the harness's frame, and how large it may be. A hook that only observes loses
+/// an observation by giving up, so it is quick. One that decides about a call must hear the question:
+/// a busy machine delivers it late, and a `Write` carries its whole file.
+fn input_limits(name: HookName) -> (std::time::Duration, usize) {
+    match name {
+        HookName::Retired | HookName::Receipt | HookName::Edit | HookName::Bus => {
+            (std::time::Duration::from_secs(5), 64 << 20)
+        }
+        HookName::Compact
+        | HookName::Start
+        | HookName::Decisions
+        | HookName::Lane
+        | HookName::Hint
+        | HookName::Nudge => (std::time::Duration::from_millis(8), 256 << 10),
+    }
+}
 
 #[cfg(unix)]
-fn read_frame() -> Option<Vec<u8>> {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_millis(8);
+fn read_frame(wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
+    use std::time::Instant;
+    let deadline = Instant::now() + wait;
     let mut fd = libc::pollfd {
         fd: libc::STDIN_FILENO,
         events: libc::POLLIN,
@@ -1635,7 +1654,7 @@ fn read_frame() -> Option<Vec<u8>> {
         if n == 0 {
             return Some(raw);
         }
-        if raw.len() + n > INPUT_CAP {
+        if raw.len() + n > cap {
             return None;
         }
         raw.extend_from_slice(&chunk[..n]);
@@ -1643,20 +1662,15 @@ fn read_frame() -> Option<Vec<u8>> {
 }
 
 #[cfg(not(unix))]
-fn read_frame() -> Option<Vec<u8>> {
+fn read_frame(wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        if std::io::stdin()
-            .take(INPUT_CAP as u64 + 1)
-            .read_to_end(&mut bytes)
-            .is_ok()
-            && bytes.len() <= INPUT_CAP
-        {
+        if std::io::stdin().take(cap as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= cap {
             let _ = tx.send(bytes);
         }
     });
-    rx.recv_timeout(std::time::Duration::from_millis(8)).ok()
+    rx.recv_timeout(wait).ok()
 }
 
 /// `cv hook <name>`: read stdin, run the body, print its one-line JSON (or nothing). A body that
@@ -1692,7 +1706,8 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
         );
         return Ok(());
     };
-    let payload = match read_frame() {
+    let (wait, cap) = input_limits(name);
+    let payload = match read_frame(wait, cap) {
         Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if v.is_object() => v,
             Ok(_) => {

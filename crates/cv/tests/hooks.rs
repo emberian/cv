@@ -1632,6 +1632,39 @@ fn hooks_whisper_uptake_and_baggage_in_doctor_and_events() {
     }
 }
 
+/// On 2026-12-17 a guard that waited 8 ms for its input refused 397 calls of agents nobody had
+/// retired, because the machine was busy.
+#[test]
+fn the_retired_guard_lets_a_late_or_a_large_call_through() {
+    use std::io::Write as _;
+    let w = World::new("hooks-late-large");
+    let call = |tool: &str, input| {
+        with(
+            common(&w, "active", "PreToolUse"),
+            json!({"tool_name": tool, "tool_input": input}),
+        )
+    };
+    let large = call(
+        "Write",
+        json!({"file_path": "/work/proj/a", "content": "x".repeat(2 << 20)}),
+    );
+    assert_eq!(hook(&w, "retired", &large, &[]), "");
+
+    let mut guard = w
+        .cv_command()
+        .args(["hook", "retired", "--harness", "claude"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let late = call("Bash", json!({"command": "true"})).to_string();
+    guard.stdin.take().unwrap().write_all(late.as_bytes()).unwrap();
+    let out = guard.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+}
+
 /// #tooth: a missing receipt must still stop forwarding. Malformed input
 /// cannot turn either explicitly installed enforcement hook into an observation.
 #[test]

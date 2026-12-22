@@ -332,7 +332,8 @@ fn hooks_show_reports_seven_hooks_codex_post_tool_use_start_over_2000_msgs_and_c
             "edit",
             "retired",
             "receipt",
-            "nudge"
+            "nudge",
+            "bus"
         ]
     );
 
