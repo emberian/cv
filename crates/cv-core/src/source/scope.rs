@@ -27,6 +27,8 @@ struct State {
     entries: HashMap<Key, Slot>,
     /// Retained bytes per namespace.
     bytes: HashMap<&'static str, usize>,
+    /// [`listed`].
+    listed: HashMap<(TypeId, PathBuf), Arc<dyn Any + Send + Sync>>,
 }
 
 /// Say once per namespace that its inventories stopped being retained: each later use reloads.
@@ -70,6 +72,28 @@ impl Context {
 
 pub(crate) fn inventory_scoped() -> bool {
     Context::current().is_some()
+}
+
+/// What this operation first found under `directory`, for a listing whose check costs a `stat` of
+/// every directory in it: checked anew for each of a store's thousands of transcripts it costs
+/// more than reading what changed. Like a [`super::Probe`]'s observations it stands for the rest
+/// of the operation, and the next one looks again. Outside an operation `find` always runs.
+pub(crate) fn listed<T: Send + Sync + 'static>(
+    directory: &Path,
+    find: impl FnOnce() -> Option<Arc<T>>,
+) -> Option<Arc<T>> {
+    let Some(context) = Context::current() else {
+        return find();
+    };
+    let state = || context.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (TypeId::of::<T>(), directory.to_path_buf());
+    let known = state().listed.get(&key).cloned();
+    if let Some(Ok(known)) = known.map(Arc::downcast::<T>) {
+        return Some(known);
+    }
+    let found = find()?;
+    state().listed.insert(key, found.clone());
+    Some(found)
 }
 
 /// A caller captures baseline identities before reading, returns its typed metadata index,

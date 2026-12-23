@@ -26,11 +26,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_PROJECTS: usize = 64;
 const MAX_SEGMENTS: usize = 1024;
+const MAX_JOINED: usize = 8192;
 
 /// One contiguous byte slice `[start, end)` of an agent segment file in chain order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,7 +193,11 @@ impl ProjectAgents {
     }
 }
 
-fn project_agents(project: &Path, mut probe: Option<&mut Probe>) -> Option<Arc<ProjectAgents>> {
+fn project_agents(project: &Path, probe: Option<&mut Probe>) -> Option<Arc<ProjectAgents>> {
+    crate::source::listed(project, || current_agents(project, probe))
+}
+
+fn current_agents(project: &Path, mut probe: Option<&mut Probe>) -> Option<Arc<ProjectAgents>> {
     type ProjectMemo = HashMap<PathBuf, Arc<ProjectAgents>>;
     static MEMO: OnceLock<Mutex<ProjectMemo>> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
@@ -296,10 +301,11 @@ thread_local! {
     static SEGMENT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+type SegmentMemo = HashMap<PathBuf, (FileId, Arc<Segment>)>;
+static SEGMENTS: LazyLock<Mutex<SegmentMemo>> = LazyLock::new(Default::default);
+
 fn scan_segment(path: &Path) -> Option<Arc<Segment>> {
-    type SegmentMemo = HashMap<PathBuf, (FileId, Arc<Segment>)>;
-    static MEMO: OnceLock<Mutex<SegmentMemo>> = OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
+    let memo = &SEGMENTS;
 
     let md = fs::symlink_metadata(path).ok()?;
     if !md.file_type().is_file() {
@@ -445,33 +451,190 @@ impl CandidateSet {
     }
 }
 
-fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
-    let single = || {
-        vec![RunSlice {
-            path: path.to_path_buf(),
-            start: 0,
-            end: u64::MAX,
-        }]
-    };
-    let Some((session, below)) = place(path) else {
-        return single();
-    };
-    let Some(project) = project else {
-        return single();
-    };
-    let holders = project.holders(below);
-    if holders.iter().all(|dir| dir == session) {
-        return single();
+/// What the segments of one agent name in one project say of each other: which slices each file
+/// continues, and which file continues it last. Deciding it reads every segment whole; an agent
+/// adopted or resumed into several sessions has many, of megabytes each, and a pass over the
+/// store asks for all of them. So the answer is kept, in this process and in the catalog's
+/// `source_dependencies`, under the identities of exactly the files it was decided from: a
+/// segment added, gone or changed is another key, and the segments are read again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Joined {
+    /// `<session>` directory and file identity of every segment, in [`ProjectAgents`] order.
+    segments: Vec<(String, FileId)>,
+    /// For each segment its [`slices`]: `(segment, start, end)`.
+    slices: Vec<Vec<(usize, u64, u64)>>,
+    /// For each segment its [`tip`].
+    tips: Vec<usize>,
+}
+
+static JOINED: LazyLock<Mutex<HashMap<PathBuf, Arc<Joined>>>> = LazyLock::new(Default::default);
+
+/// The tag names what [`slices`] and [`tip`] decide: a change to either changes it.
+impl crate::source::Payload for Joined {
+    const TAG: &'static str = "agent-segments";
+}
+
+impl Joined {
+    /// The answers for `below`, when `project` lists it under more than one session and every
+    /// segment is a readable file that did not move while it was read.
+    fn of(project: &ProjectAgents, below: &Path) -> Option<Arc<Joined>> {
+        let memo = || JOINED.lock().unwrap_or_else(PoisonError::into_inner);
+        let holders = project.holders(below);
+        let identified = || -> Option<Vec<(String, FileId)>> {
+            holders
+                .iter()
+                .map(|dir| {
+                    let md = fs::symlink_metadata(dir.join(below)).ok()?;
+                    let id = md.file_type().is_file().then(|| FileId::of(&md)).flatten()?;
+                    Some((dir_name(dir)?.to_owned(), id))
+                })
+                .collect()
+        };
+        let segments = identified()?;
+        let key = holders.first()?.parent()?.join(below);
+        let known = memo().get(&key).filter(|known| known.segments == segments).cloned();
+        if known.is_some() {
+            return known;
+        }
+        let stored = Self::stored(&key).filter(|stored| stored.segments == segments);
+        let recalled = stored.is_some();
+        let joined = Arc::new(match stored {
+            Some(stored) => stored,
+            None => Self::decide(&CandidateSet::load(project, below), segments)?,
+        });
+        if !recalled {
+            if identified()? != joined.segments {
+                return None;
+            }
+            joined.store(&key);
+        }
+        let mut memo = memo();
+        if memo.len() >= MAX_JOINED && !memo.contains_key(&key) {
+            memo.clear();
+        }
+        memo.insert(key, Arc::clone(&joined));
+        Some(joined)
     }
 
-    let set = CandidateSet::load(project, below);
+    fn decide(set: &CandidateSet, segments: Vec<(String, FileId)>) -> Option<Joined> {
+        // A segment that could not be read is not in the set: nothing to remember.
+        if set.files.len() != segments.len() {
+            return None;
+        }
+        let at = |path: &Path| set.files.iter().position(|(p, _, _)| p == path);
+        Some(Joined {
+            slices: set
+                .files
+                .iter()
+                .map(|(path, _, _)| {
+                    slices(set, path)
+                        .into_iter()
+                        .map(|slice| Some((at(&slice.path)?, slice.start, slice.end)))
+                        .collect()
+                })
+                .collect::<Option<_>>()?,
+            tips: set
+                .files
+                .iter()
+                .map(|(path, _, _)| at(&tip(set, path)))
+                .collect::<Option<_>>()?,
+            segments,
+        })
+    }
+
+    fn slices_of(&self, project: &Path, session: &str, below: &Path) -> Option<Vec<RunSlice>> {
+        let at = self.segments.iter().position(|(name, _)| name == session)?;
+        self.slices
+            .get(at)?
+            .iter()
+            .map(|&(segment, start, end)| {
+                Some(RunSlice {
+                    path: project.join(&self.segments.get(segment)?.0).join(below),
+                    start,
+                    end,
+                })
+            })
+            .collect()
+    }
+
+    fn tip_of(&self, project: &Path, session: &str, below: &Path) -> Option<PathBuf> {
+        let at = self.segments.iter().position(|(name, _)| name == session)?;
+        Some(project.join(&self.segments.get(*self.tips.get(at)?)?.0).join(below))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn stored(key: &Path) -> Option<Joined> {
+        let conn = crate::catalog::open_db()?;
+        Some(crate::source::record_in::<Joined>(&conn, Self::CONSUMER, &Self::row(key)?)?.payload)
+    }
+
+    /// One statement, so a kill leaves the old answer or the new. A busy catalog is not waited
+    /// for: the next process decides again.
+    #[cfg(feature = "sqlite")]
+    fn store(&self, key: &Path) {
+        use crate::source::{Baseline, Record};
+        if crate::env::frozen() {
+            return;
+        }
+        let Some((conn, row)) = crate::catalog::open_db().zip(Self::row(key)) else {
+            return;
+        };
+        let none = Baseline {
+            primary: None,
+            stamp: None,
+            rows: None,
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(100));
+        crate::source::replace_in(&conn, Self::CONSUMER, &row, &Record::new(none, self.clone()));
+    }
+
+    #[cfg(feature = "sqlite")]
+    const CONSUMER: &'static str = <Self as crate::source::Payload>::TAG;
+
+    #[cfg(feature = "sqlite")]
+    fn row(key: &Path) -> Option<SessionRef> {
+        key.to_str()?;
+        Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    fn stored(_key: &Path) -> Option<Joined> {
+        None
+    }
+    #[cfg(not(feature = "sqlite"))]
+    fn store(&self, _key: &Path) {}
+}
+
+/// `path` alone, whole: no other session holds a segment of it.
+fn unsplit(path: &Path) -> Vec<RunSlice> {
+    vec![RunSlice {
+        path: path.to_path_buf(),
+        start: 0,
+        end: u64::MAX,
+    }]
+}
+
+fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
+    let Some(((session, below), project)) = place(path).zip(project) else {
+        return unsplit(path);
+    };
+    if project.holders(below).iter().all(|dir| dir == session) {
+        return unsplit(path);
+    }
+    Joined::of(project, below)
+        .and_then(|joined| joined.slices_of(session.parent()?, dir_name(session)?, below))
+        .unwrap_or_else(|| slices(&CandidateSet::load(project, below), path))
+}
+
+/// The slices `path` is read as, root to tip, among the segments of `set`.
+fn slices(set: &CandidateSet, path: &Path) -> Vec<RunSlice> {
     let temp_seg;
     let temp_runs;
     let (_, start_runs) = match set.get(path) {
         Some(found) => found,
         None => {
             let Some(seg) = scan_segment(path) else {
-                return single();
+                return unsplit(path);
             };
             temp_runs = seg.effective_runs(|parent| set.files.iter().any(|(_, s, _)| s.uuids.contains(parent)));
             temp_seg = seg;
@@ -480,7 +643,7 @@ fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice
         }
     };
     let Some(last_run) = start_runs.last() else {
-        return single();
+        return unsplit(path);
     };
 
     let mut visited: HashSet<(PathBuf, u64)> = HashSet::new();
@@ -543,11 +706,7 @@ fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice
 /// Unsplit agents return one full-file slice `(path, 0..u64::MAX)` in 1 `HashMap` lookup.
 pub(super) fn runs(path: &Path) -> Vec<RunSlice> {
     let Some((session, _)) = place(path) else {
-        return vec![RunSlice {
-            path: path.to_path_buf(),
-            start: 0,
-            end: u64::MAX,
-        }];
+        return unsplit(path);
     };
     let project = session.parent().and_then(|p| project_agents(p, None));
     runs_in_project(path, project.as_deref())
@@ -726,91 +885,96 @@ impl Beside {
             return path.to_path_buf();
         }
 
-        let set = CandidateSet::load(project, below);
-        let Some((start_seg, start_runs)) = set.get(path) else {
-            return path.to_path_buf();
-        };
-        let Some(last_run) = start_runs.last() else {
-            return path.to_path_buf();
-        };
+        Joined::of(project, below)
+            .and_then(|joined| joined.tip_of(session.parent()?, dir_name(session)?, below))
+            .unwrap_or_else(|| tip(&CandidateSet::load(project, below), path))
+    }
+}
 
-        let mut cur_path = path.to_path_buf();
-        let mut cur_seg = Arc::clone(start_seg);
-        let mut cur_run = last_run.clone();
-        let mut visited: HashSet<(PathBuf, u64)> = HashSet::new();
-        visited.insert((cur_path.clone(), cur_run.start));
+/// `path`, or the segment of `set` that continues it, followed to the newest.
+fn tip(set: &CandidateSet, path: &Path) -> PathBuf {
+    let Some((start_seg, start_runs)) = set.get(path) else {
+        return path.to_path_buf();
+    };
+    let Some(last_run) = start_runs.last() else {
+        return path.to_path_buf();
+    };
 
-        while let Some((next_path, next_seg, next_run)) = self.next_run(&set, &cur_path, &cur_seg, &cur_run, &visited) {
-            visited.insert((next_path.clone(), next_run.start));
-            cur_path = next_path;
-            cur_seg = next_seg;
-            cur_run = next_run;
-        }
-        cur_path
+    let mut cur_path = path.to_path_buf();
+    let mut cur_seg = Arc::clone(start_seg);
+    let mut cur_run = last_run.clone();
+    let mut visited: HashSet<(PathBuf, u64)> = HashSet::new();
+    visited.insert((cur_path.clone(), cur_run.start));
+
+    while let Some((next_path, next_seg, next_run)) = next_run(set, &cur_path, &cur_seg, &cur_run, &visited) {
+        visited.insert((next_path.clone(), next_run.start));
+        cur_path = next_path;
+        cur_seg = next_seg;
+        cur_run = next_run;
+    }
+    cur_path
+}
+
+fn next_run(
+    set: &CandidateSet,
+    cur_path: &Path,
+    cur_seg: &Segment,
+    cur_run: &Run,
+    visited: &HashSet<(PathBuf, u64)>,
+) -> Option<(PathBuf, Arc<Segment>, Run)> {
+    // Rule 2(i): unjoined `/resume` split whose external_parent names a record in `cur_run`.
+    if let Some((cand_path, cand_seg, _, r)) = set
+        .files
+        .iter()
+        .filter(|(cand_path, _, _)| cand_path != cur_path)
+        .flat_map(|(cand_path, cand_seg, cand_runs)| {
+            cand_runs
+                .iter()
+                .map(move |r| (cand_path, cand_seg, cand_seg.modified, r))
+        })
+        .filter(|(cand_path, _, _, r)| {
+            !visited.contains(&((*cand_path).clone(), r.start))
+                && r.external_parent
+                    .as_deref()
+                    .is_some_and(|parent| cur_run.uuids.contains(parent))
+        })
+        .max_by_key(|(cand_path, _, mtime, r)| (mtime.is_some(), *mtime, *cand_path, r.start))
+    {
+        return Some((cand_path.clone(), Arc::clone(cand_seg), r.clone()));
     }
 
-    fn next_run(
-        &self,
-        set: &CandidateSet,
-        cur_path: &Path,
-        cur_seg: &Segment,
-        cur_run: &Run,
-        visited: &HashSet<(PathBuf, u64)>,
-    ) -> Option<(PathBuf, Arc<Segment>, Run)> {
-        // Rule 2(i): unjoined `/resume` split whose external_parent names a record in `cur_run`.
-        if let Some((cand_path, cand_seg, _, r)) = set
-            .files
-            .iter()
-            .filter(|(cand_path, _, _)| cand_path != cur_path)
-            .flat_map(|(cand_path, cand_seg, cand_runs)| {
-                cand_runs
-                    .iter()
-                    .map(move |r| (cand_path, cand_seg, cand_seg.modified, r))
-            })
-            .filter(|(cand_path, _, _, r)| {
-                !visited.contains(&((*cand_path).clone(), r.start))
-                    && r.external_parent
-                        .as_deref()
-                        .is_some_and(|parent| cur_run.uuids.contains(parent))
-            })
-            .max_by_key(|(cand_path, _, mtime, r)| (mtime.is_some(), *mtime, *cand_path, r.start))
-        {
-            return Some((cand_path.clone(), Arc::clone(cand_seg), r.clone()));
-        }
-
-        // Rule 2(ii): `--carry-agents` / `adopt --join` prepended `cur_run` into a resumed segment
-        // that also holds newer child records chaining from `cur_run`'s leaf. Only an unstopped
-        // head advances; uncontinued `cv adopt` copies (`r.uuids == cur_run.uuids`) stay distinct.
-        if cur_seg.stopped {
-            return None;
-        }
-        let (Some(first_uuid), Some(last_uuid)) = (cur_run.first_uuid.as_deref(), cur_run.last_uuid.as_deref()) else {
-            return None;
-        };
-        set.files
-            .iter()
-            .filter(|(cand_path, _, _)| cand_path != cur_path)
-            .flat_map(|(cand_path, cand_seg, cand_runs)| {
-                cand_runs
-                    .iter()
-                    .map(move |r| (cand_path, cand_seg, cand_seg.modified, r))
-            })
-            .filter(|(cand_path, _, _, r)| {
-                !visited.contains(&((*cand_path).clone(), r.start))
-                    && r.uuids.contains(first_uuid)
-                    && r.uuids.contains(last_uuid)
-                    && [Some(last_uuid), cur_run.last_turn_uuid.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|leaf| {
-                            r.children
-                                .get(leaf)
-                                .is_some_and(|kids| kids.iter().any(|u| !cur_run.uuids.contains(u)))
-                        })
-            })
-            .max_by_key(|(cand_path, _, mtime, r)| (mtime.is_some(), *mtime, *cand_path, r.start))
-            .map(|(cand_path, cand_seg, _, r)| (cand_path.clone(), Arc::clone(cand_seg), r.clone()))
+    // Rule 2(ii): `--carry-agents` / `adopt --join` prepended `cur_run` into a resumed segment
+    // that also holds newer child records chaining from `cur_run`'s leaf. Only an unstopped
+    // head advances; uncontinued `cv adopt` copies (`r.uuids == cur_run.uuids`) stay distinct.
+    if cur_seg.stopped {
+        return None;
     }
+    let (Some(first_uuid), Some(last_uuid)) = (cur_run.first_uuid.as_deref(), cur_run.last_uuid.as_deref()) else {
+        return None;
+    };
+    set.files
+        .iter()
+        .filter(|(cand_path, _, _)| cand_path != cur_path)
+        .flat_map(|(cand_path, cand_seg, cand_runs)| {
+            cand_runs
+                .iter()
+                .map(move |r| (cand_path, cand_seg, cand_seg.modified, r))
+        })
+        .filter(|(cand_path, _, _, r)| {
+            !visited.contains(&((*cand_path).clone(), r.start))
+                && r.uuids.contains(first_uuid)
+                && r.uuids.contains(last_uuid)
+                && [Some(last_uuid), cur_run.last_turn_uuid.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|leaf| {
+                        r.children
+                            .get(leaf)
+                            .is_some_and(|kids| kids.iter().any(|u| !cur_run.uuids.contains(u)))
+                    })
+        })
+        .max_by_key(|(cand_path, _, mtime, r)| (mtime.is_some(), *mtime, *cand_path, r.start))
+        .map(|(cand_path, cand_seg, _, r)| (cand_path.clone(), Arc::clone(cand_seg), r.clone()))
 }
 
 #[cfg(test)]
@@ -1000,6 +1164,108 @@ mod tests {
         }
         assert_eq!(SEGMENT_SCANS.with(std::cell::Cell::get), 0);
         assert!(jsonl::OPENED.with(|o| o.borrow().is_empty()));
+    }
+
+    /// Forget what this process knows of `project`'s segments, as a new process starts.
+    #[cfg(feature = "sqlite")]
+    fn forget(project: &Path) {
+        JOINED.lock().unwrap().retain(|key, _| !key.starts_with(project));
+        SEGMENTS.lock().unwrap().retain(|path, _| !path.starts_with(project));
+        SEGMENT_SCANS.with(|n| n.set(0));
+    }
+
+    /// Every segment's slices and tip, as asked for and as decided from the files themselves.
+    #[cfg(feature = "sqlite")]
+    fn answers(project: &Path, below: &Path) -> (Vec<(Vec<RunSlice>, PathBuf)>, Vec<(Vec<RunSlice>, PathBuf)>, usize) {
+        forget(project);
+        let agents = project_agents(project, None).unwrap();
+        let files: Vec<PathBuf> = agents.holders(below).iter().map(|dir| dir.join(below)).collect();
+        let beside = Beside::of(&project.join("any.jsonl"));
+        let asked = files.iter().map(|f| (runs(f), beside.tip(f))).collect();
+        let scans = SEGMENT_SCANS.with(std::cell::Cell::get);
+        let set = CandidateSet::load(&agents, below);
+        let decided = files.iter().map(|f| (slices(&set, f), tip(&set, f))).collect();
+        (asked, decided, scans)
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn what_segments_say_of_each_other_is_kept_until_one_of_them_changes() {
+        let w = cv_testkit::World::in_process("claude-agent-kept", crate::env::Env::enter_isolated);
+        let project = w.base.join("projects").join("-p");
+        let below = Path::new("subagents/workflows/wf_1/agent-a1.jsonl");
+        let agent = |s: &str| project.join(s).join(below);
+        // s1 begins, s2 continues it, s1 is entered again; s3 is an adopted copy of s1's beginning.
+        let begun = [rec("x1", None, "one"), rec("x2", Some("x1"), "two")];
+        let again = [&begun[..], &[rec("z1", Some("y2"), "five")]].concat();
+        write(&agent("s1"), &again);
+        write(
+            &agent("s2"),
+            &[rec("y1", Some("x2"), "three"), rec("y2", Some("y1"), "four")],
+        );
+        write(&agent("s3"), &begun);
+        let check = |what: &str, segments: usize, read: bool| {
+            let (asked, decided, scans) = answers(&project, below);
+            assert_eq!(asked, decided, "{what}");
+            assert_eq!(asked.len(), segments, "{what}");
+            assert_eq!(scans > 0, read, "{what}: {scans} segments read");
+            let (kept, _, scans) = answers(&project, below);
+            assert_eq!((kept, scans), (asked, 0), "{what}, from the catalog");
+        };
+        check("first", 3, true);
+        assert_eq!(runs(&agent("s1")).len(), 3);
+        check("nothing changed", 3, false);
+
+        let mut more = fs::OpenOptions::new().append(true).open(agent("s2")).unwrap();
+        io::Write::write_all(&mut more, &jsonl_bytes(&[rec("y3", Some("y2"), "more")])).unwrap();
+        drop(more);
+        check("a segment grew", 3, true);
+
+        // The same length and modification time: only the change time tells.
+        let at = fs::metadata(agent("s1")).unwrap().modified().unwrap();
+        let text = fs::read_to_string(agent("s1")).unwrap().replace("\"y2\"", "\"q2\"");
+        fs::write(agent("s1"), text).unwrap();
+        let file = File::options().write(true).open(agent("s1")).unwrap();
+        file.set_modified(at).unwrap();
+        drop(file);
+        check("a segment was rewritten in place", 3, true);
+
+        write(&agent("s4"), &[rec("w1", Some("y3"), "six")]);
+        check("a segment came", 4, true);
+        assert_eq!(Beside::of(&project.join("s2.jsonl")).tip(&agent("s2")), agent("s4"));
+        fs::remove_file(agent("s4")).unwrap();
+        check("a segment went", 3, true);
+
+        let conn = crate::catalog::open_db().unwrap();
+        conn.execute(
+            "UPDATE source_dependencies SET record=X'7B7D' WHERE consumer='agent-segments'",
+            [],
+        )
+        .unwrap();
+        check("the kept answer is damaged", 3, true);
+    }
+
+    /// Checking a project's directories costs a `stat` of each: one operation does it once, not
+    /// once per agent, and the next operation sees what came since.
+    #[test]
+    fn an_operation_lists_a_project_once_and_the_next_one_lists_it_again() {
+        let w = crate::test_world("claude-agent-listed-once");
+        let project = w.base.join("projects").join("-p");
+        let agent = |s: &str| project.join(s).join("subagents").join("agent-a1.jsonl");
+        write(&agent("s1"), &[rec("x1", None, "one")]);
+        let first = project_agents(&project, None).unwrap();
+        let operation = crate::source::read_scope();
+        let listed = project_agents(&project, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &listed), "unchanged since the last operation");
+        write(&agent("s2"), &[rec("y1", Some("x1"), "two")]);
+        assert!(Arc::ptr_eq(&listed, &project_agents(&project, None).unwrap()));
+        assert_eq!(
+            before_paths(&agent("s2")),
+            vec![agent("s1")],
+            "a segment it did not list is read itself"
+        );
+        drop(operation);
+        assert_eq!(Beside::of(&project.join("s1.jsonl")).tip(&agent("s1")), agent("s2"));
     }
 
     #[test]

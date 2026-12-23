@@ -141,7 +141,10 @@ fn a_script_learns_from_the_exit_code_how_things_went() {
     // The day after: that one is over, and the next has not joined yet.
     m.ok("builder", &["done", "the next one too"]);
     let (code, text) = m.cv("lead", &["wait", "builder"]);
-    assert!(code == 4 && text.contains("cv bus wait builder@2 --as lead\n"), "{text}");
+    assert!(
+        code == 4 && text.contains("cv bus wait builder@2 --as lead\n"),
+        "{text}"
+    );
     m.ok("lead", &["wait", "builder@2"]);
     m.ok("builder", &["join", "builder", "a third", "--channel", "cv"]);
 

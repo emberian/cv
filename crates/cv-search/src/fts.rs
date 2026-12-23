@@ -1364,6 +1364,9 @@ impl PlanState {
             decoded: None,
             appended: None,
         };
+        eprintln!("DBG job {} agent={} size={} old={:?} grew={} deps={} events={} canres={} fts_fresh={}", r.id, prov.parent_id.is_some(), size, existing.get(&r.session_selector()), job.grew, dependencies_fresh, events, event_sync.can_resume(r, prov), fts_fresh);
+        if let (false, Some(old)) = (dependencies_fresh, dependencies.get(r)) { eprintln!("DBG deps {} {}", r.id, old.baseline.why(&job.source, probe)); } else if !dependencies_fresh { eprintln!("DBG norecord {}", r.id); }
+        if let Some(m) = metadata.get(&r.session_selector()) { let now = DiscoveryMetadata::new(r, prov); eprintln!("DBG meta {} {:?} prov={}", r.id, m.session.changed_fields(&now.session).collect::<Vec<_>>(), (&m.parent_id,&m.agent_id,&m.workflow)==(&now.parent_id,&now.agent_id,&now.workflow)); }
         (
             fts_fresh,
             (is_pack || cv_core::harness::for_harness(r.harness).is_some()).then_some(job),
@@ -1488,6 +1491,7 @@ fn job_out(
     } else {
         None
     };
+    eprintln!("DBG from {} mark={} resumes={}", job.r.id, job.mark.is_some(), from.is_some());
     // A resume the adapter declines touched nothing: read the session whole instead.
     let resumed = match &from {
         Some(cp) => contained(|| job_pass(&job, f, adapter, Some(cp))).transpose(),
@@ -1572,7 +1576,9 @@ fn resumable_from(job: &Job, version: &str, marks: &cv_core::resume::Reader) -> 
         return None;
     }
     let head = job.mark.as_ref()?;
+    eprintln!("DBG res {} offset={} of {} state={} version={}", job.r.id, head.offset(), job.size, marks.state(&job.r, head).is_some(), head.version == version);
     let cp = marks.state(&job.r, head)?;
+    eprintln!("DBG res2 {} admit={} msgs={:?} body={:?} ev={}", job.r.id, head.admit(&cv_core::source::primary_path(&job.r), version, &cp).is_some(), cp.messages(), cp.get::<FtsState>(FTS_LAYER).map(|s| s.discovery_metadata.same_body(&DiscoveryMetadata::new(&job.r, &job.prov))), cv_core::events::EventSink::resume(&cp).is_some());
     head.admit(&cv_core::source::primary_path(&job.r), version, &cp)?;
     cp.messages()?;
     if job.fts {

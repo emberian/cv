@@ -258,8 +258,16 @@ impl Bus {
                     remembered = false;
                 }
                 (_, Some(reply)) => {
+                    let at = At {
+                        tx: &tx,
+                        now,
+                        request,
+                        db: &self.db,
+                    };
+                    let told = at.settle()?;
                     tx.commit()?;
-                    return Ok(Outcome::Ok(reply).into());
+                    let outcome = Outcome::Ok(reply);
+                    return Ok(Applied { outcome, told });
                 }
             }
         }

@@ -1668,8 +1668,11 @@ impl Run {
             Outcome::Ok(Reply::Granted { turn, .. } | Reply::Queued { turn, .. }),
         ) = (&request.op, got)
         {
-            let things = self.model.things(&request.home, &actor.channel, resources).unwrap();
-            self.asked.entry(*turn).or_insert(things);
+            // Sent again, it may name a place that goes by another name now.
+            if !self.asked.contains_key(turn) {
+                let things = self.model.things(&request.home, &actor.channel, resources).unwrap();
+                self.asked.insert(*turn, things);
+            }
         }
         let Outcome::Ok(Reply::Granted { turn, leases }) = got else {
             return Ok(());

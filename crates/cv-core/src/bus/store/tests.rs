@@ -1383,6 +1383,11 @@ fn an_answer_that_was_lost_has_told_nobody() {
             }
         }
         w.now += ON_ITS_WAY_MS;
+        if resent {
+            // It is answered from memory, and the hub looks at what it owes all the same.
+            let asked = w.request("mac", "asked", ask(&main, "child"));
+            assert!(w.bus.apply(&asked, w.now).unwrap().told);
+        }
         assert!(!turns(&mut w, &[&main], &[&child, &other]));
         let told = notices(&mut w, &main);
         assert_eq!(told.len(), 2, "{told:?}");

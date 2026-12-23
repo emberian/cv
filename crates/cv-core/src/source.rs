@@ -418,7 +418,7 @@ fn entries_grown(old: &[Entry], now: &[Entry], allow_resumable: bool) -> bool {
 }
 
 mod scope;
-pub(crate) use scope::{inventory, inventory_scoped};
+pub(crate) use scope::{inventory, inventory_scoped, listed};
 
 /// Lifetime of a multi-session source operation. SQLite cold-store snapshots are reused while
 /// this guard or any reader is alive and removed when the last owner drops. Without an outer
@@ -736,6 +736,16 @@ impl Baseline {
             .as_ref()
             .zip(current.stamp.as_ref())
             .is_some_and(|(old, now)| old.matches_grown(now, probe))
+    }
+
+    pub fn why(&self, current: &Self, probe: &mut Probe) -> String {
+        let (Some(a), Some(b)) = (&self.stamp, &current.stamp) else { return format!("stamp {} {}", self.stamp.is_some(), current.stamp.is_some()) };
+        let (a_e, b_e) = (a.entries().unwrap_or_default(), b.entries().unwrap_or_default());
+        let mut out = format!("grown={} n={} {};", entries_grown(&a_e, &b_e, true), a_e.len(), b_e.len());
+        for e in &a_e { if !b_e.contains(e) { out += &format!(" -{}{}", e.path.display(), if e.gains {"(gains)"} else {""}); } }
+        for e in &b_e { if !a_e.contains(e) { out += &format!(" +{}", e.path.display()); } }
+        match a.reads() { Some(Some(r)) => for e in r { if !e.holds(probe) { out += &format!(" R{} grows={}", e.path.display(), e.grows.is_some()); } }, x => out += &format!(" reads {}", x.is_some()) }
+        out.truncate(900); out
     }
 
     /// Strict: the primary was captured and is unchanged, and every dependency is as recorded.
@@ -1619,6 +1629,17 @@ pub(crate) fn record_in<T: Payload>(conn: &rusqlite::Connection, consumer: &str,
         )
         .ok()?;
     Record::decode(&record)
+}
+
+/// Put `record` in the place of `r`'s record of `consumer`, for a payload that says itself what it
+/// was decided from. Best-effort: the catalog is a cache.
+#[cfg(feature = "sqlite")]
+pub(crate) fn replace_in<T: Payload>(conn: &rusqlite::Connection, consumer: &str, r: &SessionRef, record: &Record<T>) {
+    let (h, id, path) = key(r);
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO source_dependencies(consumer,harness,id,path,record) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![consumer, h, id, path, record.encode()],
+    );
 }
 
 /// Whether `r`'s record of `consumer` holds `payload` and still admits against `now`.
