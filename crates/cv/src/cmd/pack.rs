@@ -539,7 +539,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
 
 /// Find the `limit` most relevant sessions: full-text + live suffix (`cv_search::Searcher`) and
 /// semantic (embeddings) when their store exists, fused by reciprocal rank and deduped by session.
-/// Fusion weights: lexical hits on the task's own terms are higher-precision than static-embedding
+/// Fusion offsets: lexical hits on the task's own terms are higher-precision than static-embedding
 /// cosine, so the full-text list counts double; semantic stays the recall-broadening channel
 /// (a session ranked in BOTH lists still gets both contributions).
 const FTS_WEIGHT: f32 = 2.0;
@@ -644,7 +644,7 @@ fn fts_recall_in(
 
 /// Strip Tantivy query syntax (`:`, `[...]`, `(...)`, leading `-`, quotes, and uppercase boolean
 /// keywords like `AND`/`OR`/`NOT`/`TO`/`IN`) down to lowercase literal tokens.
-fn literal_query(task: &str) -> String {
+pub(crate) fn literal_query(task: &str) -> String {
     let mut cleaned = String::with_capacity(task.len());
     for c in task.chars() {
         if c.is_alphanumeric() || c == '_' {
@@ -2303,8 +2303,8 @@ mod tests {
     }
 
     #[test]
-    fn fuse_weights_lexical_over_semantic_and_collapses_dup_titles() {
-        // FTS top hit must beat a semantic-only top hit under the 2:1 weights.
+    fn fuse_offsets_lexical_over_semantic_and_collapses_dup_titles() {
+        // FTS top hit must beat a semantic-only top hit under the 2:1 offsets.
         let fts = vec![hit("relevant", "")];
         let sem = vec![hit("vibes", "")];
         let fused = fuse(vec![(FTS_WEIGHT, fts), (SEM_WEIGHT, sem)], 10);
