@@ -60,7 +60,7 @@ pub fn label_from_meta(s: &mut crate::ir::Session, transcript: &Path) {
     if s.harness != crate::ir::Harness::Claude {
         return;
     }
-    let meta = read_or_default(&transcript.with_extension("meta.json"));
+    let meta = read_or_default(&meta_path(transcript));
     for (k, key) in [("description", "agent_description"), ("agentType", "agent_type")] {
         if let Some(v) = meta.get(k).and_then(Value::as_str) {
             s.harness_extra_mut(crate::ir::Harness::Claude)
@@ -70,10 +70,54 @@ pub fn label_from_meta(s: &mut crate::ir::Session, transcript: &Path) {
     }
 }
 
-/// `<dir>/<stem>/` for a transcript at `<dir>/<stem>.jsonl`: the session's sidecar root.
+/// `<dir>/<stem>/` for a transcript at `<dir>/<stem>.jsonl` (or `.jsonl.zst`): the session's
+/// sidecar root.
 pub fn session_dir(transcript: &Path) -> Option<PathBuf> {
-    let stem = transcript.file_stem()?.to_str()?;
+    let stem = crate::harness::transcript_stem(transcript)?;
     Some(transcript.parent()?.join(stem))
+}
+
+/// `<dir>/<stem>.meta.json` beside a sub-agent transcript `<dir>/<stem>.jsonl[.zst]`: the spawn
+/// metadata Claude Code writes, never compressed with it.
+pub fn meta_path(transcript: &Path) -> PathBuf {
+    match (transcript.parent(), crate::harness::transcript_stem(transcript)) {
+        (Some(dir), Some(stem)) => dir.join(format!("{stem}.meta.json")),
+        _ => transcript.with_extension("meta.json"),
+    }
+}
+
+/// A transcript's file name: `<stem>.jsonl`, or `<stem>.jsonl.zst` once a cold-file compressor
+/// has replaced it (Claude Code never appends to that again). The `<stem>.flat.jsonl` payload
+/// sidecar `cv prune`/`cv distill` write is no transcript.
+pub fn is_transcript_name(name: &str) -> bool {
+    let plain = name.strip_suffix(".zst").unwrap_or(name);
+    plain.ends_with(".jsonl") && !plain.ends_with(".flat.jsonl") && plain.len() > ".jsonl".len()
+}
+
+/// The transcript `<dir>/<stem>.jsonl`, or its compressed `<stem>.jsonl.zst` when only that is on
+/// disk.
+pub fn transcript_in(dir: &Path, stem: &str) -> PathBuf {
+    let plain = dir.join(format!("{stem}.jsonl"));
+    let packed = dir.join(format!("{stem}.jsonl.zst"));
+    if !plain.exists() && packed.exists() {
+        return packed;
+    }
+    plain
+}
+
+/// `paths` without a `<stem>.jsonl.zst` whose plain `<stem>.jsonl` is also listed: a compressor
+/// writes the copy before it removes the original, and the original is the one a writer may still
+/// append to.
+pub fn prefer_plain(paths: &mut Vec<PathBuf>) {
+    let listed: std::collections::HashSet<PathBuf> = paths
+        .iter()
+        .filter(|p| !crate::harness::store::jsonl::is_compressed(p))
+        .cloned()
+        .collect();
+    if listed.is_empty() {
+        return;
+    }
+    paths.retain(|p| !crate::harness::store::jsonl::is_compressed(p) || !listed.contains(&p.with_extension("")));
 }
 
 /// `subagents/`: directly spawned sub-agent transcripts and their `.meta.json` sidecars.
