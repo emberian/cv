@@ -231,6 +231,10 @@ struct Entry {
     /// its growth keeps the entry fresh while this sample still holds ([`FileId::admits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grows: Option<Prefix>,
+    /// This sibling was live at the copied record's time. Older `sibling` records included
+    /// skipped files, so they must not authorize same-length retimes.
+    #[serde(default, rename = "live_sibling", skip_serializing_if = "std::ops::Not::not")]
+    sibling: bool,
     /// A declared [`Dependencies::resumable`] file: its growth (this sample still holding)
     /// leaves a mark resumable ([`Baseline::dependencies_fresh`]) but never admits a record as it
     /// stands ([`Baseline::fresh`]).
@@ -245,7 +249,9 @@ struct Entry {
 }
 
 impl Entry {
-    /// Still as recorded, or (an append-only entry) strictly grown, or a growing directory.
+    /// A live sibling can only stay live under a forward retime. As with growth, trusting its
+    /// immutable prefix misses in-place edits between the samples; a backward time can change
+    /// fork eligibility even without an edit.
     fn holds(&self, probe: &mut Probe) -> bool {
         let now = probe.entry(&self.path);
         now.as_ref() == Some(self)
@@ -253,7 +259,13 @@ impl Entry {
                 .grows
                 .zip(self.state)
                 .zip(now.as_ref().and_then(|now| now.state))
-                .is_some_and(|((sample, then), now)| then.grew_into(&sample, &now, &self.path))
+                .is_some_and(|((sample, then), now)| {
+                    if self.sibling {
+                        now.mtime_ns >= then.mtime_ns && then.admits(&sample, &now, &self.path)
+                    } else {
+                        then.grew_into(&sample, &now, &self.path)
+                    }
+                })
             || self.gains && now.is_some_and(|now| gains_holds(self.state, now.state))
     }
 }
@@ -565,10 +577,19 @@ impl ReadSet {
         }
     }
 
-    /// [`Self::record`] of an append-only file whose head (and length so far) the reader
-    /// consulted, not its growth: an append keeps it fresh, a rewrite of its sampled bytes
-    /// ([`Prefix`]) does not.
+    /// Record a live sibling whose head the reader consulted. Growth or a later time keeps
+    /// it fresh if the sample holds. Use [`Self::record`] if a later time can change the answer.
     pub fn record_append_only(&mut self, path: &Path) {
+        self.record_consulted(path, true);
+    }
+
+    /// [`Self::record_append_only`] of the reader's own primary, which a new time at the same
+    /// length does change (it may be an edit outside the samples).
+    pub(crate) fn record_own_append_only(&mut self, path: &Path) {
+        self.record_consulted(path, false);
+    }
+
+    fn record_consulted(&mut self, path: &Path, sibling: bool) {
         let Some(path) = absolute(path) else {
             self.known = false;
             return;
@@ -580,6 +601,7 @@ impl ReadSet {
                         entry.grows = std::fs::File::open(&entry.path)
                             .ok()
                             .and_then(|file| Prefix::of(&file, state.len));
+                        entry.sibling = sibling;
                     }
                     slot.insert(entry);
                 }
@@ -806,6 +828,7 @@ impl Baseline {
                     state: self.primary,
                     prefix: None,
                     grows: Some(sample),
+                    sibling: false,
                     resumes: None,
                     gains: false,
                 },
@@ -1027,6 +1050,7 @@ impl Probe {
             state,
             prefix: None,
             grows: None,
+            sibling: false,
             resumes: None,
             gains: false,
         })
@@ -1213,6 +1237,7 @@ impl Probe {
                     state,
                     prefix: None,
                     grows: None,
+                    sibling: false,
                 })
             })
             .collect()
@@ -2106,6 +2131,49 @@ mod tests {
             .with_reads(&super::ReadSet::default());
         std::fs::write(&state, "{}").unwrap();
         assert!(!super::unchanged_from(&r, &wire, &absent));
+    }
+
+    /// A consulted sibling given a new time at the same length stands; the reader's own file in
+    /// that state does not, and nor does a sibling rewritten at the same length.
+    #[test]
+    fn a_new_time_alone_leaves_a_sibling_unchanged_and_not_the_own_file() {
+        let w = crate::test_world("source-retimed-sibling");
+        let (own, sibling) = (w.base.join("own.jsonl"), w.base.join("sibling.jsonl"));
+        std::fs::write(&own, "own\n").unwrap();
+        std::fs::write(&sibling, "sibling\n").unwrap();
+        let r = crate::SessionRef::new("own", crate::Harness::Codex, &own);
+        let now = || super::Probe::default().snapshot(&r);
+        let retime = |path: &std::path::Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let then = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(then + std::time::Duration::from_secs(3600)).unwrap();
+        };
+        let mut reads = super::ReadSet::default();
+        reads.record_append_only(&sibling);
+        let sample = super::Prefix::of(&std::fs::File::open(&own).unwrap(), 4).unwrap();
+        let resumed = now().with_reads_appended(&reads, &own, sample);
+        let stored: super::Baseline = serde_json::from_slice(&serde_json::to_vec(&resumed).unwrap()).unwrap();
+        let mut whole = super::ReadSet::default();
+        whole.record_own_append_only(&own);
+        retime(&sibling);
+        assert!(
+            stored.fresh(&now(), &mut super::Probe::default()),
+            "the sibling was only retimed"
+        );
+        assert!(stored.dependencies_fresh(&now(), &mut super::Probe::default()));
+        retime(&own);
+        assert!(
+            !stored.dependencies_fresh(&now(), &mut super::Probe::default()),
+            "its own file was retimed"
+        );
+        assert!(!whole.fresh(&mut super::Probe::default()));
+        let again = now().with_reads(&reads);
+        std::fs::write(&sibling, "SIBLING\n").unwrap();
+        retime(&sibling);
+        assert!(
+            !again.fresh(&now(), &mut super::Probe::default()),
+            "the sibling was rewritten"
+        );
     }
 
     #[test]
