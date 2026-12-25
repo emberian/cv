@@ -734,7 +734,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
     if local && is_hub_write {
         hub_grant = Some(HubWriteGrant::AdminBootstrap);
     }
-    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write && !is_write_post))
+    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write))
     {
         request.respond(json_response(
             401,
