@@ -1008,8 +1008,20 @@ mod imp {
             .map(|d| d.as_nanos() as u64)
     }
 
+    /// The rule that read a parent's directories for its stored stems. Raise it when
+    /// [`collect_stems_in_dir`] takes other names: the directories do not change with the rule, so
+    /// their guard alone would keep rows an older build wrote. 2: `.jsonl.zst` names a sub-agent.
+    const STEM_RULE: u32 = 2;
+
+    /// A parent's stored guard. One of another [`STEM_RULE`], or the bare set written before there
+    /// was a rule number, does not decode, and its parent is scanned again.
+    fn encode_guard(guard: &crate::source::ReadSet) -> String {
+        serde_json::to_string(&(STEM_RULE, guard)).unwrap_or_default()
+    }
+
     fn decode_guard(raw: &str) -> Option<crate::source::ReadSet> {
-        serde_json::from_str(raw).ok()
+        let (rule, guard): (u32, _) = serde_json::from_str(raw).ok()?;
+        (rule == STEM_RULE).then_some(guard)
     }
 
     fn guard_is_fresh(guard: &str, probe: &mut crate::source::Probe) -> bool {
@@ -1031,8 +1043,8 @@ mod imp {
                 continue;
             };
             if let Some(name) = entry.file_name().to_str() {
-                if let Some(stem) = name.strip_suffix(".jsonl") {
-                    if stem.starts_with("agent-") && !stem.ends_with(".flat") {
+                if name.starts_with("agent-") && crate::harness::claude::sidecar::is_transcript_name(name) {
+                    if let Some(stem) = crate::harness::transcript_stem(Path::new(name)) {
                         stems.insert(stem.to_owned());
                     }
                 }
@@ -1173,7 +1185,7 @@ mod imp {
             "INSERT OR IGNORE INTO subagents(harness,stem,parent_id,parent_path) VALUES(?1,?2,?3,?4)",
         )?;
         for (pid, ppath, guard, stems) in &prep.scanned {
-            let guard_json = serde_json::to_string(guard).unwrap_or_default();
+            let guard_json = encode_guard(guard);
             upsert_parent.execute(params![h.as_str(), pid, ppath, guard_json])?;
             clear_stems.execute(params![h.as_str(), pid, ppath])?;
             for stem in stems {
@@ -1196,18 +1208,19 @@ mod imp {
         }
         if !matched_stem.ends_with(".flat") {
             if let Some(sub_dir) = store.session_sidecar_dir(&parent.path).map(|d| d.join("subagents")) {
-                if probe.exists(&sub_dir.join(format!("{matched_stem}.jsonl"))) == Some(true) {
+                let mut holds = |dir: &Path| {
+                    [".jsonl", ".jsonl.zst"]
+                        .iter()
+                        .any(|ext| probe.exists(&dir.join(format!("{matched_stem}{ext}"))) == Some(true))
+                };
+                if holds(&sub_dir) {
                     return true;
                 }
                 if let Some(guard) = guard {
                     let sub_dir = std::path::absolute(&sub_dir).unwrap_or(sub_dir);
                     let wf_root = sub_dir.join("workflows");
                     for dir in guard.paths() {
-                        if dir != sub_dir
-                            && dir != wf_root
-                            && dir.starts_with(&wf_root)
-                            && probe.exists(&dir.join(format!("{matched_stem}.jsonl"))) == Some(true)
-                        {
+                        if dir != sub_dir && dir != wf_root && dir.starts_with(&wf_root) && holds(dir) {
                             return true;
                         }
                     }

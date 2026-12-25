@@ -116,6 +116,35 @@ fn a_compressed_claude_session_reads_as_its_plain_twin() {
     assert!(hits.contains("alphases"), "{hits}\n{indexed}");
 }
 
+/// A sub-agent is found by its own id, with no parent named, from the catalog's list of each
+/// session's sub-agents: a compressed one, spawned directly or by a workflow run, as its plain twin.
+#[test]
+fn a_compressed_sub_agent_is_found_by_its_own_id() {
+    const RUN_AGENT: &str = "a0zst2";
+    let plant = |w: &World| {
+        plant(w);
+        let subs = w.proj.join("alphasess/subagents");
+        let run = subs.join("workflows/wf_zst");
+        fs::create_dir_all(&run).unwrap();
+        let line = fs::read_to_string(subs.join(format!("agent-{AGENT}.jsonl"))).unwrap();
+        fs::write(run.join(format!("agent-{RUN_AGENT}.jsonl")), line.replace(AGENT, RUN_AGENT)).unwrap();
+    };
+    let plain = World::new("zst-agent-plain");
+    plant(&plain);
+    let packed = World::new("zst-agent-packed");
+    plant(&packed);
+    compress_tree(&packed.proj);
+    for agent in [AGENT, RUN_AGENT] {
+        let id = format!("agent-{agent}");
+        for args in [&["show", id.as_str()][..], &["show", agent, "--json"], &["--frozen", "show", agent]] {
+            let (want, _) = plain.cv_ok(args);
+            assert!(want.contains("eleven axolotl tanks"), "{want}");
+            let (got, _) = packed.cv_ok(args);
+            assert_eq!(same(&packed, &got), same(&plain, &want), "cv {args:?}");
+        }
+    }
+}
+
 #[test]
 fn a_plain_transcript_beside_its_compressed_copy_is_the_one_listed() {
     let w = World::new("zst-both");
