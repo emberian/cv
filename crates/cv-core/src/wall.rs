@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 pub const PACK_WALL_SECS: u64 = 20;
 /// The variable that sets `cv pack`'s bound when no flag does: seconds, `0` for none.
 pub const PACK_WALL_VAR: &str = "CV_PACK_WALL_SECS";
+/// The bound a `cv search` reads unindexed sessions live under when no flag, variable or config
+/// names one, in seconds.
+pub const SEARCH_WALL_SECS: u64 = 20;
+/// The variable that sets `cv search`'s bound when no flag does: seconds, `0` for none.
+pub const SEARCH_WALL_VAR: &str = "CV_SEARCH_WALL_SECS";
 
 /// Where a wall was set, as the note names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +83,14 @@ impl Wall {
         Ok((secs > 0).then(|| Self::new(Duration::from_secs(secs), named)))
     }
 
-    fn passed(&self) -> bool {
+    /// Whether the wall has passed.
+    pub fn passed(&self) -> bool {
         self.started.elapsed() >= self.limit
+    }
+
+    /// The wall as a note names it: its seconds and the setting that set them.
+    pub fn describe(&self) -> String {
+        format!("{} s `{}`", self.limit.as_secs_f64().round(), self.named)
     }
 }
 
@@ -121,6 +132,11 @@ pub fn within<T>(wall: Option<Wall>, f: impl FnOnce() -> T) -> (T, Vec<Cut>) {
     let value = f();
     let mine = CURRENT.with(|c| c.replace(restore.0.take().unwrap_or_default()));
     (value, mine.map(|b| b.cuts).unwrap_or_default())
+}
+
+/// The wall in force on this thread, for a read that spreads over threads of its own.
+pub fn current() -> Option<Wall> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|b| b.wall.clone()))
 }
 
 /// Whether a wall is in force on this thread.

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- `cv search` reads unindexed sessions under a wall, 20 s by default (`--wall-secs`, `$CV_SEARCH_WALL_SECS`, `[search] wall_secs`; 0 for none).
 - `cv pack` reads its sources under a wall, 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, `[pack] wall_secs`), and says how far it got.
 - Reading a changed session's events live takes seconds on a large transcript, not many minutes.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
