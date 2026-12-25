@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- `cv index` rereads a Claude sub-agent when its transcript or an output it names changes, not whenever its session spills any output.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
