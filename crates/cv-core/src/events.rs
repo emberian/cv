@@ -703,12 +703,18 @@ fn read_ref_rows(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventR
     #[cfg(not(feature = "sqlite"))]
     let backing: Option<Box<dyn crate::Adapter>> = None;
     if needs_ingest(r) {
-        if crate::env::frozen() {
+        // A frozen command may not write the catalog, and a read under a wall may be cut short,
+        // so it must not be recorded as the whole source: both read live and keep nothing.
+        if crate::env::frozen() || crate::wall::bounded() {
             let adapter = backing
                 .or_else(|| crate::harness::for_harness(r.harness))
                 .ok_or_else(|| anyhow::anyhow!("no adapter for {}", r.harness))?;
             let mut sink = EventSink::new(r.cwd.clone()).with_source(r.path.clone());
-            stream_whole(adapter.as_ref(), r, &mut sink)?;
+            stream_whole(
+                adapter.as_ref(),
+                r,
+                &mut crate::wall::Guard::new(&r.id, &r.path, &mut sink),
+            )?;
             let mut events = sink.into_events()?;
             // Match catalog order.
             events.sort_by_key(|e| (e.msg_idx, e.kind));
@@ -2102,6 +2108,30 @@ mod tests {
         let path = dir.join("00c0ffee.jsonl");
         std::fs::write(&path, records).unwrap();
         SessionRef::new("00c0ffee", crate::Harness::Claude, path)
+    }
+
+    #[test]
+    fn an_event_read_under_a_passed_wall_stops_and_records_nothing() {
+        let world = crate::test_world("events-wall");
+        let r = reads_a_hundred_files(&world.base);
+        let open = Some(crate::wall::Wall::new(
+            std::time::Duration::from_secs(600),
+            "--wall-secs",
+        ));
+        let (whole, cuts) = crate::wall::within(open, || read_ref(&r, None));
+        let whole = whole.unwrap();
+        assert!(!whole.is_empty() && cuts.is_empty());
+        assert!(needs_ingest(&r), "a bounded read recorded the source");
+        let passed = Some(crate::wall::Wall::new(std::time::Duration::ZERO, "--wall-secs"));
+        let (rows, cuts) = crate::wall::within(passed, || read_ref(&r, None));
+        assert!(rows.unwrap().len() < whole.len());
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].session, "00c0ffee");
+        // A read the wall may cut keeps nothing, so the next unbounded read still ingests it whole.
+        assert!(needs_ingest(&r), "a cut read recorded the source");
+        let again = crate::wall::within(None, || read_ref(&r, None)).0.unwrap();
+        assert_eq!(again.len(), whole.len());
+        assert!(!needs_ingest(&r));
     }
 
     #[test]
