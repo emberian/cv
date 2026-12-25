@@ -421,11 +421,13 @@ mod scope;
 pub(crate) use scope::{inventory, inventory_scoped, listed};
 
 /// Lifetime of a multi-session source operation. SQLite cold-store snapshots are reused while
-/// this guard or any reader is alive and removed when the last owner drops. Without an outer
-/// guard, standalone session reads remain safe but may repeat copying on non-cloning filesystems.
+/// this guard or any reader is alive and removed when the last owner drops, and the compressed
+/// source decoded last is read again from its decoded copy. Without an outer guard, standalone
+/// session reads remain safe but may repeat copying on non-cloning filesystems, and decoding.
 #[must_use]
 pub struct ReadScope {
     _inventory: scope::Context,
+    _decoded: crate::harness::store::jsonl::ReadScope,
     #[cfg(feature = "sqlite")]
     _sqlite: crate::harness::store::sqlite::ReadScope,
 }
@@ -441,6 +443,7 @@ impl ReadScope {
 pub fn read_scope() -> ReadScope {
     ReadScope {
         _inventory: scope::Context::operation(),
+        _decoded: crate::harness::store::jsonl::read_scope(),
         #[cfg(feature = "sqlite")]
         _sqlite: crate::harness::store::sqlite::read_scope(),
     }

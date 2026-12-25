@@ -68,6 +68,9 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
         no_redact,
     } = args;
     let redact = !no_redact;
+    // One operation: the passes over each source (the excerpt window, its events) share what
+    // opening it costs (a compressed transcript is decoded once, not once per pass).
+    let _reads = cv_core::source::read_scope();
     if let (Some(path), "md" | "prompt") = (&out, format) {
         crate::util::user_file_claim(path, force)?;
     }
