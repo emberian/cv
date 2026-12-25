@@ -16,7 +16,7 @@ pub mod adopt;
 pub mod artifacts;
 /// `--carry-agents` / `adopt --join`: carry or join sub-agents under a derived session id.
 pub mod carry;
-pub(super) mod chain;
+pub(crate) mod chain;
 pub(crate) mod emit;
 mod fork;
 mod hook;

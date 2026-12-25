@@ -239,8 +239,8 @@ fn collect_agent_ids(dir: &Path, depth: usize, out: &mut BTreeSet<String>) -> Re
         }
         let id = name
             .strip_suffix(".meta.json")
-            .or_else(|| name.strip_suffix(".jsonl"))
-            .and_then(|stem| stem.strip_prefix("agent-"));
+            .and_then(|stem| stem.strip_prefix("agent-"))
+            .or_else(|| sidecar::agent_id(name));
         if let Some(id) = id.filter(|id| valid_agent_id(id)) {
             out.insert(id.to_string());
         }
@@ -353,10 +353,15 @@ fn collect(dir: &Path, relative: &Path, mode: CarryAgents, only: &[String], out:
         if name_str.ends_with(".flat.jsonl") {
             continue;
         }
-        let parsed = match (name_str.strip_suffix(".meta.json"), name_str.strip_suffix(".jsonl")) {
-            (Some(stem), _) => stem.strip_prefix("agent-").map(|id| (id, false)),
-            (None, Some(stem)) => stem.strip_prefix("agent-").map(|id| (id, true)),
-            _ => None,
+        // A compressed transcript goes by the name its plain one has, and only when that one is not there.
+        let plain = crate::harness::store::jsonl::is_compressed(&path).then(|| path.with_extension(""));
+        if plain.as_ref().is_some_and(|plain| plain.exists()) {
+            continue;
+        }
+        let to = if plain.is_some() { to.with_extension("") } else { to };
+        let parsed = match name_str.strip_suffix(".meta.json") {
+            Some(stem) => stem.strip_prefix("agent-").map(|id| (id, false)),
+            None => sidecar::agent_id(name_str).map(|id| (id, true)),
         };
         let Some((id, is_transcript)) = parsed else {
             continue;
@@ -386,7 +391,7 @@ fn collect(dir: &Path, relative: &Path, mode: CarryAgents, only: &[String], out:
         } else {
             // In `CarryAgents::Meta`, remember `.jsonl` files in case they are `/resume`-split
             // tails whose `.meta.json` stayed in an earlier session.
-            split_jsonls.push((id.to_string(), path, to));
+            split_jsonls.push((id.to_string(), plain.unwrap_or(path), to));
         }
     }
 
@@ -491,12 +496,7 @@ fn scan_slice(
     identity: &crate::harness::Identity,
 ) -> Result<ScannedSlice> {
     ensure_regular_source(path)?;
-    // Its records are copied by file position, which a compressed file has none of.
-    anyhow::ensure!(
-        !crate::harness::store::jsonl::is_compressed(path),
-        "{} is compressed: decompress it first",
-        path.display()
-    );
+    chain::refuse_packed(path).map_err(content_refusal)?;
     let source = JsonSource::capture(path).with_context(|| format!("reading {}", path.display()))?;
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     source.check_metadata(file.metadata()?)?;
@@ -925,7 +925,7 @@ pub fn carry_agents(
             Err(error) => match error.downcast::<Refused>() {
                 Ok(Refused(why)) => {
                     carried.refused.push(Refusal {
-                        agent: crate::derive::agent_of(&entry.from).unwrap_or_default().to_string(),
+                        agent: crate::derive::agent_of(&to).unwrap_or_default().to_string(),
                         why,
                     });
                     // If the transcript was a split tail with no local meta entry, carry its root

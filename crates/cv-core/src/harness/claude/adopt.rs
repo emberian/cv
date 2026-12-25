@@ -121,14 +121,11 @@ fn read_meta(p: &Path) -> Option<Value> {
 
 fn agent_file(session: &SessionFile, path: PathBuf) -> Option<AgentFile> {
     let name = path.file_name()?.to_str()?;
-    if name.ends_with(".flat.jsonl") {
-        return None;
-    }
+    let agent_id = super::sidecar::agent_id(name)?.to_string();
     let sym = std::fs::symlink_metadata(&path).ok()?;
     if !sym.file_type().is_file() {
         return None;
     }
-    let agent_id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?.to_string();
     let chain_runs = super::chain::runs(&path);
 
     let (bytes, meta, meta_path) = if chain_runs.len() > 1 {
@@ -184,15 +181,17 @@ fn agents_in(session: &SessionFile, want: &str) -> Vec<AgentFile> {
         return vec![];
     };
     let prefix = format!("agent-{want}");
-    rd.flatten()
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".jsonl") && !n.ends_with(".flat.jsonl"))
+                .is_some_and(|n| n.starts_with(&prefix))
         })
-        .filter_map(|p| agent_file(session, p))
-        .collect()
+        .collect();
+    super::sidecar::prefer_plain(&mut paths);
+    paths.into_iter().filter_map(|p| agent_file(session, p)).collect()
 }
 
 /// Every copy of an agent (full id or unique prefix; `agent-` optional) in any session's
@@ -316,6 +315,9 @@ fn execute_after_stage(
     };
     ensure_regular(&p.agent.path)?;
     let chain_runs = super::chain::runs(&p.agent.path);
+    for slice in &chain_runs {
+        super::chain::refuse_packed(&slice.path)?;
+    }
     if chain_runs.len() > 1 || chain_runs.first().is_some_and(|s| s.start != 0 || s.end != u64::MAX) {
         return execute_chained(p, &chain_runs, write, force, refuse_destinations, after_stage);
     }

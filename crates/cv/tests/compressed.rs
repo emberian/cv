@@ -4,6 +4,7 @@
 
 use cv_testkit::{corpus, World};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -259,6 +260,63 @@ fn a_transcript_split_into_a_compressed_half_and_a_plain_rest_is_one_session() {
         let (want, _) = whole.cv_ok(args);
         let (got, _) = cut.cv_ok(args);
         assert_eq!(unscored(&cut, &got), unscored(&whole, &want), "cv {args:?} after an append");
+    }
+}
+
+/// A command that copies a transcript's records by their place in the file has none for a compressed one: it refuses, naming
+/// the file, and writes nothing. It never makes a session of the plain rest alone.
+#[test]
+fn a_copy_of_a_session_with_compressed_records_is_refused_by_name() {
+    for whole in [false, true] {
+        let w = World::new("zst-copy");
+        plant(&w);
+        let files = [w.transcript("alphasess"), w.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl"))];
+        if whole {
+            compress_tree(&w.proj);
+        } else {
+            files.iter().for_each(|plain| split(plain, 1));
+        }
+        let listed = || fs::read_dir(&w.proj).unwrap().flatten().map(|e| e.file_name()).collect::<BTreeSet<_>>();
+        let before = listed();
+        let agent = format!("agent-{AGENT}");
+        for (of, args) in [
+            (&files[0], &["rewind", "alphasess", "--full"][..]),
+            (&files[0], &["rewind", "alphasess", "--at", "0", "--dry-run"]),
+            (&files[0], &["prune", "alphasess", "--keep-last", "1"]),
+            (&files[1], &["rewind", agent.as_str()]),
+            (&files[1], &["prune", agent.as_str()]),
+            (&files[1], &["adopt", AGENT, "--into", "betasess"]),
+        ] {
+            let (_, err) = w.cv_fails(args);
+            let zst = of.with_extension("jsonl.zst");
+            assert!(err.contains(&format!("{} is compressed", zst.display())), "cv {args:?}: {err}");
+            assert_eq!(listed(), before, "cv {args:?} wrote something");
+        }
+    }
+}
+
+/// A carry goes on past a sub-agent it cannot copy, and names it: a compressed one was left out without a word.
+#[test]
+fn a_carry_names_the_compressed_sub_agent_it_leaves() {
+    for whole in [false, true] {
+        let w = World::new("zst-carry");
+        plant(&w);
+        let subs = w.proj.join("alphasess/subagents");
+        let plain = subs.join(format!("agent-{AGENT}.jsonl"));
+        let line = fs::read_to_string(&plain).unwrap();
+        fs::write(subs.join("agent-a0zst2.jsonl"), line.replace(AGENT, "a0zst2")).unwrap();
+        split(&plain, 1);
+        if whole {
+            compressed(&plain.with_extension("jsonl.zst"), &line);
+            fs::remove_file(&plain).unwrap();
+        }
+        let (out, err) = w.cv_ok(&["prune", "alphasess", "--to", "carried", "--carry-agents"]);
+        let zst = plain.with_extension("jsonl.zst");
+        let said = format!("{out}{err}");
+        assert!(said.contains(&format!("{} is compressed", zst.display())), "{said}");
+        let to = w.proj.join("carried/subagents");
+        assert!(to.join("agent-a0zst2.jsonl").is_file(), "the others are carried: {said}");
+        assert!(!to.join(format!("agent-{AGENT}.jsonl")).exists(), "{said}");
     }
 }
 

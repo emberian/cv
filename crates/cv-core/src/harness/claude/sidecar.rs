@@ -94,6 +94,13 @@ pub fn is_transcript_name(name: &str) -> bool {
     plain.ends_with(".jsonl") && !plain.ends_with(".flat.jsonl") && plain.len() > ".jsonl".len()
 }
 
+/// The agent id of a transcript's file name, compressed or not.
+pub fn agent_id(name: &str) -> Option<&str> {
+    let plain = name.strip_suffix(".zst").unwrap_or(name);
+    let id = plain.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+    is_transcript_name(name).then_some(id)
+}
+
 /// The transcript `<dir>/<stem>.jsonl`, or its compressed `<stem>.jsonl.zst` when only that is on
 /// disk.
 pub fn transcript_in(dir: &Path, stem: &str) -> PathBuf {

@@ -511,6 +511,22 @@ pub(super) fn reads_packed(before: &[RunSlice]) -> bool {
     before.iter().any(|slice| jsonl::is_compressed(&slice.path))
 }
 
+/// Refuse to copy `path`'s records by their place in the file when some are compressed: a compressed file has no such
+/// places, and the plain rest beside one is not the session.
+pub(crate) fn refuse_packed(path: &Path) -> anyhow::Result<()> {
+    if jsonl::is_compressed(path) {
+        bail!("{} is compressed: decompress it first", path.display());
+    }
+    if let Some((packed, _)) = packed_half(path) {
+        bail!(
+            "{} is compressed and holds records {} lacks: put both into one plain file first, the compressed ones before",
+            packed.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// The files `path`'s own records are in, first to last: its compressed half, if any, and itself.
 pub(super) fn halves(path: &Path) -> Vec<PathBuf> {
     let packed = packed_half(path).map(|(packed, _)| packed);
