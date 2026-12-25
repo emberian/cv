@@ -337,3 +337,72 @@ fn summary_wal_updates_invalidate_only_the_affected_session_via_row_certificates
     assert_eq!(adapter.parse(&ref_a).unwrap().title.as_deref(), Some("Title A v2"));
     drop(writer);
 }
+
+#[test]
+fn a_reader_opening_and_closing_a_conversation_store_does_not_stale_its_session() {
+    let world = World::in_process("agy-idle-wal", cv_core::env::Env::enter_isolated);
+    let app = world.home.join(".gemini/antigravity-cli");
+    let p = app
+        .join("brain")
+        .join(ID)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let rec = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"a prompt"});
+    fs::write(p, format!("{rec}\n")).unwrap();
+    let r = Antigravity::with_home(&world.home).discover().unwrap().refs.remove(0);
+    let db = app.join("conversations").join(format!("{ID}.db"));
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+        .unwrap();
+    drop(writer);
+    let wal = app.join("conversations").join(format!("{ID}.db-wal"));
+    let len = || fs::metadata(&wal).ok().map(|m| m.len());
+    // A coordinator app opens every child's store now and then, and closes it again.
+    let open = || {
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        let rows: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((rows, len()), (1, Some(0)), "an open store holds an empty WAL");
+        reader
+    };
+    let capture = || {
+        let mut reads = cv_core::source::ReadSet::default();
+        reads.record(&r.path);
+        reads.record_sqlite(&db);
+        cv_core::source::Probe::default().snapshot(&r).with_reads(&reads)
+    };
+    let admitted = || {
+        let mut probe = cv_core::source::Probe::default();
+        let now = probe.snapshot(&r);
+        let counts = cv_core::catalog::AffordanceTable::load();
+        counts.counts_with_probe(&r, &now, &mut probe).is_some()
+    };
+    let publish = |base| {
+        cv_core::catalog::note_affordances_with_source(&r, &base, cv_core::affordance::Counts::new);
+    };
+    assert_eq!(len(), None);
+
+    // Opened under the pass.
+    let base = capture();
+    let reader = open();
+    publish(base);
+    assert!(admitted(), "a store only opened under the pass publishes");
+    // Closed after it, and closed under the next pass.
+    drop(reader);
+    assert_eq!(len(), None);
+    assert!(admitted(), "closing the store changed nothing a read takes");
+    let reader = open();
+    let base = capture();
+    drop(reader);
+    publish(base);
+    assert!(admitted(), "a store only closed under the pass publishes");
+
+    // A commit still in the WAL is a change.
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+    assert!(len() > Some(0));
+    assert!(!admitted(), "a write in the WAL must stale the session");
+}

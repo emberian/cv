@@ -51,6 +51,15 @@ pub(crate) fn sqlite_sidecars(path: &Path) -> [PathBuf; 2] {
     })
 }
 
+/// Whether `path` is named as a SQLite WAL ([`sqlite_sidecars`]). An empty one holds no transaction,
+/// so it reads as an absent one ([`Probe`]): SQLite creates a WAL on the first read of a store in
+/// WAL mode and removes it when the last connection closes, without a write to the store. Told
+/// apart, the two staled every session whose store an app only opened or closed: one Antigravity
+/// coordinator opens and closes its 650 children's stores every few minutes.
+fn is_wal(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"-wal")
+}
+
 pub(crate) fn sqlite_runtime_sidecars(path: &Path) -> [PathBuf; 3] {
     ["-wal", "-shm", "-journal"].map(|suffix| {
         let mut sidecar = path.as_os_str().to_os_string();
@@ -999,6 +1008,7 @@ impl Probe {
     fn observation(&mut self, path: &Path) -> &Observation {
         if !self.entries.contains_key(path) {
             let obs = match std::fs::metadata(path) {
+                Ok(md) if md.len() == 0 && is_wal(path) => Observation::Absent,
                 Ok(md) => FileId::of(&md).map_or(Observation::Unidentified(md.len()), Observation::File),
                 Err(e)
                     if matches!(
