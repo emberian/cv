@@ -389,7 +389,7 @@ impl Searcher {
                     suffix,
                     work: searched_work,
                 } = fts::search_suffixed_allowed(dir, query, limit, filter, shared_allowed.clone(), live, move || {
-                    let mut refs = cv_core::try_sessions_for(harness)?;
+                    let mut refs = cv_core::try_index_sessions_for(harness)?;
                     if let Some(ids) = shared_allowed {
                         refs.retain(|r| ids.contains(&r.id) || ids.contains(&r.session_selector()));
                     }
@@ -472,7 +472,11 @@ impl Searcher {
         }
         let _sources = cv_core::source::read_scope();
         let disc_started = std::time::Instant::now();
-        let refs = cv_core::sessions_for(harness);
+        let refs = if cv_core::env::frozen() {
+            cv_core::try_index_sessions_for(harness)?
+        } else {
+            cv_core::sessions_for(harness)
+        };
         let live = LiveRead::complete(live_bytes)?;
         let disc_micros = disc_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         trigram::search(
