@@ -140,6 +140,11 @@ naming `cv index`. An unusable index is always an error. The live read builds it
 in a temporary directory and removes it, so a read-only home is still searchable. Frozen disables
 live suffix ingestion and cache writes; discovery, freshness probes and selected-hit snippet
 enrichment can still read source files. Use `--batch` for an indexed snapshot without those reads.
+To count which sessions the index trails, a frozen search judges every recorded session against
+its source (a stat or more each, and the catalog's rows). `$CV_FROZEN_COVERAGE=index` (or
+`[search] frozen_coverage = "index"` in the config) skips that: no session is listed or judged,
+and the footer says what the last pass over the index covered, `--frozen: the index alone answered …
+the index is as of 23m ago`. `sessions`, the default, keeps the count. `cv pack`'s recall follows the same setting.
 A `-q text:`
 predicate resolves the same way (all of it); it exits 2 only when a session without an index
 could not be read.
