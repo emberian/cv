@@ -11,7 +11,7 @@
 
 mod review;
 use crate::util::{home_rel, short_id};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use cv_core::ir::{Block, Harness, Message, Role, Session};
 use cv_core::lazy::Resolver;
@@ -118,7 +118,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                 }
                 let (hits, collapsed) = recall_allowed(query, limit, all, Some(&allowed))?;
                 collapsed_copies = collapsed;
-                let matched = !hits.is_empty();
+                let mut skipped = Vec::new();
                 for hit in hits {
                     let source = resolve_hit(&hit).and_then(|(session, adapter)| {
                         let selector = Some(session.session_selector());
@@ -127,14 +127,14 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                     match source {
                         Ok(source) => sources.push(source),
                         Err(error) => {
-                            eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness)
+                            let why = format!("{} ({}): {error:#}", short_id(&hit.id), hit.harness);
+                            eprintln!("cv pack: skipping {why}");
+                            skipped.push(why);
                         }
                     }
                 }
-                if matched && sources.is_empty() {
-                    bail!(
-                        "recall matched sessions but none could be read back from disk (stale index? run `cv index`)"
-                    );
+                if !skipped.is_empty() && sources.is_empty() {
+                    return Err(read_back_refusal(&skipped));
                 }
             } else {
                 let mut terms = query_tokens(query);
@@ -319,7 +319,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
         // Search still selects candidates for the original task-only form.
         let (hits, collapsed) = recall(query, limit, all)?;
         collapsed_copies = collapsed;
-        let matched = !hits.is_empty();
+        let mut skipped = Vec::new();
         for hit in hits {
             let source = resolve_hit(&hit).and_then(|(session, adapter)| {
                 let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
@@ -327,11 +327,15 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             });
             match source {
                 Ok(source) => sources.push(source),
-                Err(error) => eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness),
+                Err(error) => {
+                    let why = format!("{} ({}): {error:#}", short_id(&hit.id), hit.harness);
+                    eprintln!("cv pack: skipping {why}");
+                    skipped.push(why);
+                }
             }
         }
-        if matched && sources.is_empty() {
-            bail!("recall matched sessions but none could be read back from disk (stale index? run `cv index`)");
+        if !skipped.is_empty() && sources.is_empty() {
+            return Err(read_back_refusal(&skipped));
         }
     }
     let mut task_display = task.to_string();
@@ -863,6 +867,17 @@ fn resolve_hit(hit: &cv_search::Hit) -> Result<(cv_core::SessionRef, Box<dyn cv_
         Harness::parse(&hit.harness),
     )?
     .with_context(|| format!("session {} no longer on disk", short_id(&hit.id)))
+}
+
+/// The refusal of a pack whose recall matched sessions none of which read back: each one named,
+/// with why, in the error itself (a caller that keeps only the last line of stderr saw the bare
+/// refusal, never the skip lines before it).
+fn read_back_refusal(skipped: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "recall matched {} session(s) but none could be read back from disk: {} (stale index? run `cv index`)",
+        skipped.len(),
+        skipped.join("; ")
+    )
 }
 
 fn build_source(
