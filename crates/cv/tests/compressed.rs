@@ -40,8 +40,17 @@ fn compress_tree(dir: &Path) {
             let bytes = fs::read(&path).unwrap();
             let mtime = fs::metadata(&path).unwrap().modified().unwrap();
             let zst = path.with_extension("jsonl.zst");
-            fs::write(&zst, ruzstd::encoding::compress_to_vec(bytes.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)).unwrap();
-            fs::File::options().write(true).open(&zst).unwrap().set_modified(mtime).unwrap();
+            fs::write(
+                &zst,
+                ruzstd::encoding::compress_to_vec(bytes.as_slice(), ruzstd::encoding::CompressionLevel::Fastest),
+            )
+            .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&zst)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
             fs::remove_file(&path).unwrap();
         }
     }
@@ -59,7 +68,8 @@ fn same(w: &World, out: &str) -> String {
 
 /// `out` with the world's base dir and the compressed suffix spelled the same in both twins.
 fn spelled(w: &World, out: &str) -> String {
-    out.replace(&w.base.display().to_string(), "<BASE>").replace(".jsonl.zst", ".jsonl")
+    out.replace(&w.base.display().to_string(), "<BASE>")
+        .replace(".jsonl.zst", ".jsonl")
 }
 
 /// `ls --json` rows without `size_bytes` (a compressed file is smaller, by design) or the
@@ -82,7 +92,10 @@ fn a_compressed_claude_session_reads_as_its_plain_twin() {
     plant(&packed);
     compress_tree(&packed.proj);
     assert!(packed.proj.join("alphasess.jsonl.zst").is_file());
-    assert!(packed.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl.zst")).is_file());
+    assert!(packed
+        .proj
+        .join(format!("alphasess/subagents/agent-{AGENT}.jsonl.zst"))
+        .is_file());
     assert!(!packed.transcript("alphasess").exists());
 
     let listed = rows(&packed, &["ls", "--json"]);
@@ -128,7 +141,11 @@ fn a_compressed_sub_agent_is_found_by_its_own_id() {
         let run = subs.join("workflows/wf_zst");
         fs::create_dir_all(&run).unwrap();
         let line = fs::read_to_string(subs.join(format!("agent-{AGENT}.jsonl"))).unwrap();
-        fs::write(run.join(format!("agent-{RUN_AGENT}.jsonl")), line.replace(AGENT, RUN_AGENT)).unwrap();
+        fs::write(
+            run.join(format!("agent-{RUN_AGENT}.jsonl")),
+            line.replace(AGENT, RUN_AGENT),
+        )
+        .unwrap();
     };
     let plain = World::new("zst-agent-plain");
     plant(&plain);
@@ -137,7 +154,11 @@ fn a_compressed_sub_agent_is_found_by_its_own_id() {
     compress_tree(&packed.proj);
     for agent in [AGENT, RUN_AGENT] {
         let id = format!("agent-{agent}");
-        for args in [&["show", id.as_str()][..], &["show", agent, "--json"], &["--frozen", "show", agent]] {
+        for args in [
+            &["show", id.as_str()][..],
+            &["show", agent, "--json"],
+            &["--frozen", "show", agent],
+        ] {
             let (want, _) = plain.cv_ok(args);
             assert!(want.contains("eleven axolotl tanks"), "{want}");
             let (got, _) = packed.cv_ok(args);
@@ -161,7 +182,10 @@ fn a_plain_transcript_beside_its_compressed_copy_is_the_one_listed() {
     let beta = raw.iter().find(|r| r["id"] == "betasess").expect("betasess listed");
     assert!(beta["path"].as_str().unwrap().ends_with("betasess.jsonl"), "{out}");
     let alpha = raw.iter().find(|r| r["id"] == "alphasess").expect("alphasess listed");
-    assert!(alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"), "{out}");
+    assert!(
+        alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"),
+        "{out}"
+    );
 }
 
 /// `<name>.jsonl` cut into a compressed first half and a plain rest of the last `rest` lines: what a
@@ -174,7 +198,12 @@ fn split(plain: &Path, rest: usize) {
     let (packed, appended) = lines.split_at(lines.len() - rest);
     compressed(&plain.with_extension("jsonl.zst"), &packed.concat());
     fs::write(plain, appended.concat()).unwrap();
-    fs::File::options().write(true).open(plain).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(plain)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
 }
 
 fn compressed(zst: &Path, text: &str) {
@@ -185,7 +214,10 @@ fn compressed(zst: &Path, text: &str) {
 /// [`same`] without the hit scores: an index that still holds the replaced documents weighs words differently.
 fn unscored(w: &World, out: &str) -> String {
     let out = same(w, out);
-    out.lines().filter(|l| !l.contains("\"score\": ")).collect::<Vec<_>>().join("\n")
+    out.lines()
+        .filter(|l| !l.contains("\"score\": "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Every reading of a session and its sub-agent that a split could cut short.
@@ -247,7 +279,12 @@ fn a_transcript_split_into_a_compressed_half_and_a_plain_rest_is_one_session() {
         line.push('\n');
         for plain in [agent(w), w.transcript("alphasess")] {
             use std::io::Write;
-            fs::File::options().append(true).open(plain).unwrap().write_all(line.as_bytes()).unwrap();
+            fs::File::options()
+                .append(true)
+                .open(plain)
+                .unwrap()
+                .write_all(line.as_bytes())
+                .unwrap();
         }
     }
     for args in [
@@ -259,7 +296,11 @@ fn a_transcript_split_into_a_compressed_half_and_a_plain_rest_is_one_session() {
     ] {
         let (want, _) = whole.cv_ok(args);
         let (got, _) = cut.cv_ok(args);
-        assert_eq!(unscored(&cut, &got), unscored(&whole, &want), "cv {args:?} after an append");
+        assert_eq!(
+            unscored(&cut, &got),
+            unscored(&whole, &want),
+            "cv {args:?} after an append"
+        );
     }
 }
 
@@ -270,13 +311,22 @@ fn a_copy_of_a_session_with_compressed_records_is_refused_by_name() {
     for whole in [false, true] {
         let w = World::new("zst-copy");
         plant(&w);
-        let files = [w.transcript("alphasess"), w.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl"))];
+        let files = [
+            w.transcript("alphasess"),
+            w.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl")),
+        ];
         if whole {
             compress_tree(&w.proj);
         } else {
             files.iter().for_each(|plain| split(plain, 1));
         }
-        let listed = || fs::read_dir(&w.proj).unwrap().flatten().map(|e| e.file_name()).collect::<BTreeSet<_>>();
+        let listed = || {
+            fs::read_dir(&w.proj)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect::<BTreeSet<_>>()
+        };
         let before = listed();
         let agent = format!("agent-{AGENT}");
         for (of, args) in [
@@ -289,7 +339,10 @@ fn a_copy_of_a_session_with_compressed_records_is_refused_by_name() {
         ] {
             let (_, err) = w.cv_fails(args);
             let zst = of.with_extension("jsonl.zst");
-            assert!(err.contains(&format!("{} is compressed", zst.display())), "cv {args:?}: {err}");
+            assert!(
+                err.contains(&format!("{} is compressed", zst.display())),
+                "cv {args:?}: {err}"
+            );
             assert_eq!(listed(), before, "cv {args:?} wrote something");
         }
     }
@@ -315,7 +368,10 @@ fn a_carry_names_the_compressed_sub_agent_it_leaves() {
         let said = format!("{out}{err}");
         assert!(said.contains(&format!("{} is compressed", zst.display())), "{said}");
         let to = w.proj.join("carried/subagents");
-        assert!(to.join("agent-a0zst2.jsonl").is_file(), "the others are carried: {said}");
+        assert!(
+            to.join("agent-a0zst2.jsonl").is_file(),
+            "the others are carried: {said}"
+        );
         assert!(!to.join(format!("agent-{AGENT}.jsonl")).exists(), "{said}");
     }
 }
@@ -333,13 +389,388 @@ fn a_plain_beginning_beside_its_whole_compressed_copy_hides_nothing() {
     let mtime = fs::metadata(&path).unwrap().modified().unwrap();
     compressed(&path.with_extension("jsonl.zst"), &text);
     fs::write(&path, &text[..text.len() / 2]).unwrap();
-    fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     assert_eq!(rows(&begun, &["ls", "--json"]), rows(&whole, &["ls", "--json"]));
     for args in READINGS {
         let (want, _) = whole.cv_ok(args);
         let (got, _) = begun.cv_ok(args);
         assert_eq!(same(&begun, &got), same(&whole, &want), "cv {args:?}");
     }
+}
+
+/// A session whose first half launched a workflow and spilled a tool output, with two lanes of that run, one unfinished.
+fn plant_run(w: &World) {
+    let sid = "runsess";
+    let spill = w.proj.join("runsess/tool-results/big.txt");
+    fs::create_dir_all(spill.parent().unwrap()).unwrap();
+    fs::write(&spill, "a long made-up output about newts\n").unwrap();
+    let receipt = format!(
+        "<persisted-output>\nOutput too large (66KB). Full output saved to: {}\n\nPreview (first 2KB):\nhead\n</persisted-output>",
+        spill.display()
+    );
+    let at = |minute: u32| format!("2026-02-01T10:{minute:02}:00Z");
+    let user = |uuid: &str, parent: Value, minute: u32, content: Value| {
+        json!({"type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": sid, "timestamp": at(minute),
+            "cwd": "/work/proj", "message": {"role": "user", "content": content}})
+    };
+    let said = |uuid: &str, parent: &str, minute: u32, content: Value| {
+        json!({"type": "assistant", "uuid": uuid, "parentUuid": parent, "sessionId": sid, "timestamp": at(minute),
+            "cwd": "/work/proj", "message": {"role": "assistant", "model": "claude-test-1", "content": content}})
+    };
+    w.write_session(
+        sid,
+        &[
+            user("r1", Value::Null, 0, json!("survey the newts with a workflow")),
+            said(
+                "r2",
+                "r1",
+                1,
+                json!([
+                {"type": "tool_use", "id": "w1", "name": "Workflow",
+                    "input": {"script": "export const meta = { name: 'newt-census' }"}},
+                {"type": "tool_use", "id": "w2", "name": "Bash", "input": {"command": "count newts"}}]),
+            ),
+            user(
+                "r3",
+                json!("r2"),
+                2,
+                json!([{"type": "tool_result", "tool_use_id": "w2", "content": receipt}]),
+            ),
+            said(
+                "r4",
+                "r3",
+                3,
+                json!([{"type": "text", "text": "the newts are counted"}]),
+            ),
+        ],
+    );
+    let state = w.proj.join("runsess/workflows");
+    fs::create_dir_all(&state).unwrap();
+    let state_file = json!({"runId": "wf_pond-0001", "workflowName": "pond", "status": "failed", "phases": [{"title": "Pond"}],
+        "workflowProgress": [{"type": "workflow_phase", "index": 1, "title": "Pond"},
+            {"type": "workflow_agent", "index": 1, "label": "counter", "phaseIndex": 1, "agentId": "aPOND",
+             "state": "error", "promptPreview": "short preview"}]});
+    fs::write(state.join("wf_pond-0001.json"), state_file.to_string()).unwrap();
+    let lane = w.proj.join("runsess/subagents/workflows/wf_pond-0001");
+    fs::create_dir_all(&lane).unwrap();
+    fs::write(
+        lane.join("agent-aPOND.meta.json"),
+        r#"{"agentType":"workflow-subagent"}"#,
+    )
+    .unwrap();
+    let lines = [
+        user(
+            "p1",
+            Value::Null,
+            4,
+            json!("count every newt in the north pond, and name each one"),
+        ),
+        said(
+            "p2",
+            "p1",
+            5,
+            json!([{"type": "tool_use", "id": "q1", "name": "Bash", "input": {"command": "wade north"}}]),
+        ),
+        said("p3", "p2", 6, json!([{"type": "text", "text": "done wading"}])),
+    ];
+    fs::write(lane.join("agent-aPOND.jsonl"), cv_testkit::jsonl(&lines)).unwrap();
+}
+
+/// A session split by a compressor, and one compressed whole, answer every other reading command as the plain
+/// one: a command that opened the plain rest itself left out what the first half holds, or found no file, and said nothing.
+#[test]
+fn every_other_reading_of_a_split_session_is_the_whole_one() {
+    let plant = |name: &str| {
+        let w = World::new(name);
+        plant(&w);
+        plant_run(&w);
+        w
+    };
+    let whole = plant("zst-verbs-whole");
+    let cut = plant("zst-verbs-cut");
+    for plain in [
+        cut.transcript("alphasess"),
+        cut.transcript("runsess"),
+        cut.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl")),
+        cut.proj
+            .join("runsess/subagents/workflows/wf_pond-0001/agent-aPOND.jsonl"),
+    ] {
+        split(&plain, 1);
+    }
+    let packed = plant("zst-verbs-packed");
+    compress_tree(&packed.proj);
+    let mut wrong = Vec::new();
+    for args in [
+        &["workflow", "runsess"][..],
+        &["workflow", "runsess", "--json"],
+        &["workflow", "runsess", "wf_pond-0001", "--revive"],
+        &["touched", "/work/proj/src/widget.rs", "--json"],
+        &["tools", "alphasess", "--json"],
+        &["tools", "runsess", "--timeline", "--json"],
+        &["lanes", "runsess", "--json"],
+        &["stats", "--tokens", "--json"],
+        &["export", "alphasess", "--format", "json"],
+        &["export", "runsess"],
+        &["cat", "runsess", "w2"],
+        &["dataset", "--subagents"],
+        &["splice", "alphasess:0..2", "betasess:1..", "--export", "json"],
+        &["pack", "--session", "alphasess"],
+    ] {
+        let (want, _) = whole.cv_ok(args);
+        for w in [&cut, &packed] {
+            let (_, code, got, err) = w.cv(args);
+            // A composed session has an id of its own.
+            let read = |w: &World, out: &str| {
+                unscored(w, out)
+                    .lines()
+                    .filter(|l| args[0] != "splice" || !l.contains("\"id\": \"01"))
+                    .collect::<String>()
+            };
+            if (code, read(w, &got)) != (0, read(&whole, &want)) {
+                wrong.push(format!(
+                    "cv {args:?} in {}: exit {code} {err}\n{got}\n-- want --\n{want}",
+                    w.base.display()
+                ));
+            }
+        }
+    }
+    // What a copy to another harness, a bundle and the archive hold.
+    let copied = |w: &World| {
+        let out = w.base.join("out");
+        let bundle = w.base.join("run.cvbundle");
+        w.cv_ok(&[
+            "port",
+            "runsess",
+            "--harness",
+            "codex",
+            "--no-context",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        w.cv_ok(&[
+            "export",
+            "runsess",
+            "--format",
+            "bundle",
+            "--file",
+            bundle.to_str().unwrap(),
+        ]);
+        let (bundled, _) = w.cv_ok(&["show", bundle.to_str().unwrap()]);
+        let texts: Vec<String> = walk(&out).iter().map(|p| fs::read_to_string(p).unwrap()).collect();
+        w.cv_ok(&["archive", "sync"]);
+        fs::rename(&w.proj, w.base.join("gone")).unwrap();
+        let (archived, _) = w.cv_ok(&["show", "runsess"]);
+        [
+            ("port", texts.iter().any(|t| t.contains("survey the newts"))),
+            (
+                "port's spilled output",
+                texts.iter().any(|t| t.contains("a long made-up output about newts")),
+            ),
+            (
+                "bundle",
+                bundled.contains("survey the newts") && bundled.contains("the newts are counted"),
+            ),
+            (
+                "archive",
+                archived.contains("survey the newts") && archived.contains("the newts are counted"),
+            ),
+        ]
+    };
+    for w in [&whole, &cut, &packed] {
+        for (what, held) in copied(w) {
+            if !held {
+                wrong.push(format!("{what} in {} lacks a half", w.base.display()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for path in fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Alphasess with 1200 more turns, past any first look at its bytes.
+fn plant_long(w: &World) {
+    plant(w);
+    let path = w.transcript("alphasess");
+    let mut text = fs::read_to_string(&path).unwrap();
+    for n in 0..1200 {
+        let parent = if n == 0 { "u2".to_owned() } else { format!("n{}", n - 1) };
+        text += &json!({"type": "user", "uuid": format!("n{n}"), "parentUuid": parent, "sessionId": "alphasess",
+            "timestamp": "2026-06-01T11:00:00Z", "cwd": "/work/proj",
+            "message": {"role": "user", "content": format!("newt number {n} is well")}})
+        .to_string();
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap();
+}
+
+/// A copy back of a long transcript that stopped anywhere, also within a record, and one its writer went on in:
+/// nothing the compressed one holds is lost, nothing is read twice.
+#[test]
+fn a_copy_back_that_stopped_anywhere_loses_and_repeats_nothing() {
+    let late = json!({"type": "user", "uuid": "late", "parentUuid": "n1199", "sessionId": "alphasess",
+        "timestamp": "2026-06-02T10:00:00Z", "cwd": "/work/proj",
+        "message": {"role": "user", "content": "and one narwhal"}})
+    .to_string()
+        + "\n";
+    let turns = |w: &World| {
+        let (out, _) = w.cv_ok(&["export", "alphasess", "--format", "json"]);
+        (
+            out.matches("newt number ").count(),
+            out.matches("and one narwhal").count(),
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, keep, more) in [
+        ("short", 3000, false),
+        ("long", 150_000, false),
+        ("on-short", 3000, true),
+        ("on-long", 150_000, true),
+    ] {
+        let w = World::new(&format!("zst-back-{name}"));
+        plant_long(&w);
+        let path = w.transcript("alphasess");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.len() > 200_000);
+        compressed(&path.with_extension("jsonl.zst"), &text);
+        // A writer that goes on starts at a line of its own.
+        let end = if more {
+            text[..keep].rfind('\n').unwrap() + 1
+        } else {
+            keep
+        };
+        fs::write(&path, text[..end].to_owned() + if more { &late } else { "" }).unwrap();
+        let got = turns(&w);
+        if got != (1200, usize::from(more)) {
+            wrong.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A compressed half that cannot be read is named, never passed over; a copy still being written beside its
+/// whole original changes nothing.
+#[test]
+fn a_damaged_compressed_half_is_named() {
+    let mut wrong = Vec::new();
+    for (name, damage) in [
+        (
+            "cut short",
+            (|b: &[u8]| b[..b.len() / 2].to_vec()) as fn(&[u8]) -> Vec<u8>,
+        ),
+        ("only a header", |b| b[..6].to_vec()),
+        ("empty", |_| Vec::new()),
+        ("other bytes", |b| vec![7; b.len()]),
+    ] {
+        let w = World::new("zst-damaged");
+        plant(&w);
+        let plain = w.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl"));
+        let text = fs::read(&plain).unwrap();
+        let (whole, _) = w.cv_ok(&["show", AGENT, "--json"]);
+        split(&plain, 1);
+        let zst = plain.with_extension("jsonl.zst");
+        let broken = damage(&fs::read(&zst).unwrap());
+        fs::write(&zst, broken).unwrap();
+        for args in [
+            &["show", AGENT, "--json"][..],
+            &["show", "alphasess", "--agent", AGENT],
+            &["prune", AGENT],
+        ] {
+            let (ok, _, out, err) = w.cv(args);
+            if ok || !err.contains("jsonl.zst") {
+                wrong.push(format!("{name}: cv {args:?} ok={ok}: {out}{err}"));
+            }
+        }
+        fs::write(&plain, text).unwrap();
+        let (_, _, out, err) = w.cv(&["show", AGENT, "--json"]);
+        if unscored(&w, &out) != unscored(&w, &whole) {
+            wrong.push(format!("{name}, beside the whole original: {out}{err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Claude Code opens the plain file alone: resuming a session with compressed records there would go on without them.
+#[test]
+fn a_resume_of_a_session_with_compressed_records_names_them() {
+    for whole in [false, true] {
+        let w = World::new("zst-resume");
+        plant(&w);
+        if whole {
+            compress_tree(&w.proj);
+        } else {
+            split(&w.transcript("alphasess"), 1);
+        }
+        let (_, _, out, err) = w.cv(&["resume", "alphasess"]);
+        assert!(
+            format!("{out}{err}").contains("alphasess.jsonl.zst is compressed"),
+            "{out}{err}"
+        );
+    }
+}
+
+/// An index that saw a session plain, split, whole again and compressed holds it once, as it is now.
+#[test]
+fn an_index_follows_a_session_through_every_form() {
+    let w = World::new("zst-forms");
+    plant(&w);
+    let path = w.transcript("alphasess");
+    let zst = path.with_extension("jsonl.zst");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut wrong = Vec::new();
+    for form in ["plain", "split", "joined", "compressed", "split again", "other half"] {
+        match form {
+            "split" | "split again" => {
+                fs::write(&path, &text).unwrap();
+                split(&path, 1);
+            }
+            "joined" => {
+                fs::write(&path, &text).unwrap();
+                fs::remove_file(&zst).unwrap();
+            }
+            "compressed" => {
+                compressed(&zst, &text);
+                fs::remove_file(&path).unwrap();
+            }
+            // The compressed half alone is replaced: the plain rest has not changed.
+            "other half" => {
+                let half = text
+                    .lines()
+                    .take(text.lines().count() - 1)
+                    .map(|l| l.replace("zebrafish", "zebrafinch") + "\n");
+                compressed(&zst, &half.collect::<String>());
+            }
+            _ => {}
+        }
+        w.cv_ok(&["index"]);
+        let (listed, _) = w.cv_ok(&["ls", "--json"]);
+        let row = listed.matches("\"id\": \"alphasess\"").count();
+        let changed = form == "other half";
+        let (hits, _) = w.cv_ok(&["search", "migration", "--json"]);
+        let held = (
+            hits.matches("zebrafish migration").count() > 0,
+            hits.matches("zebrafinch migration").count() > 0,
+        );
+        if row != 1 || held != (!changed, changed) {
+            wrong.push(format!("{form}: {row} rows, {held:?}\n{hits}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// A matched session that cannot be read back is named, with why, in the error itself, not only

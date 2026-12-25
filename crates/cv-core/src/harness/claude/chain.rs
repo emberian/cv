@@ -106,7 +106,11 @@ pub(super) fn owner(path: &Path) -> Option<SessionRef> {
     let (session_dir, _) = place(path)?;
     let sid = session_dir.file_name()?.to_str()?;
     let project = session_dir.parent()?;
-    Some(SessionRef::new(sid, Harness::Claude, super::sidecar::transcript_in(project, sid)))
+    Some(SessionRef::new(
+        sid,
+        Harness::Claude,
+        super::sidecar::transcript_in(project, sid),
+    ))
 }
 
 fn real_dir_id(path: &Path) -> Option<FileId> {
@@ -471,15 +475,13 @@ impl CandidateSet {
     }
 }
 
-/// Decoded bytes of a compressed copy compared with the plain file beside it.
-const HEAD: u64 = 64 << 10;
-
 /// The compressed `<stem>.jsonl.zst` beside the plain transcript `path` that `path` does not hold
-/// itself, and the offset `path`'s own records start at. By their first [`HEAD`] bytes: another
-/// beginning is the half written since the original was compressed (its records follow the
-/// compressed ones), a shorter one is a copy back that stopped (it adds nothing, so it starts at
-/// its end), and the same one is the whole original, read alone.
+/// itself, and the offset `path`'s own records start at ([`own_start`]). One that cannot be decoded
+/// at all is named when `path` starts in the middle of a conversation, so reading it says what is
+/// wrong; beside a `path` that starts at the beginning it is a copy being written.
 pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
+    type Memo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     if path.extension()? != "jsonl" {
         return None;
     }
@@ -487,22 +489,83 @@ pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
     if !packed.is_file() {
         return None;
     }
-    // A copy that ends or breaks early is compared as far as it decodes.
-    let head = |input: &mut dyn io::Read| {
-        let mut bytes = Vec::new();
-        let _ = io::Read::read_to_end(&mut io::Read::take(input, HEAD), &mut bytes);
-        bytes
+    // Two files that agree are compared to the end of the shorter one: once, while neither changes.
+    let ids = (FileId::at(path)?, FileId::at(&packed)?);
+    let memo = MEMO.get_or_init(Default::default);
+    let hit = memo
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .filter(|(own, first, _)| (*own, *first) == ids)
+        .map(|(_, _, start)| *start);
+    let start = match hit {
+        Some(start) => start,
+        None => {
+            let own = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+            let start = match crate::harness::store::zst::decoder(File::open(&packed).ok()?) {
+                Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)),
+                Err(_) => continues(path).then_some(0),
+            };
+            let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= MAX_SEGMENTS && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (ids.0, ids.1, start));
+            start
+        }
     };
-    let own = head(&mut File::open(path).ok()?);
-    let first = head(&mut crate::harness::store::zst::decoder(File::open(&packed).ok()?).ok()?);
-    let shared = own.len().min(first.len());
-    if own[..shared] != first[..shared] {
-        Some((packed, 0))
-    } else if own.len() < first.len() {
-        Some((packed, own.len() as u64))
-    } else {
-        None
+    start.map(|start| (packed, start))
+}
+
+/// Where the records of `own` that `first` lacks start, when `own` does not hold all of `first`:
+/// after the bytes both begin with, at the start of a line. A copy back that stopped starts at its
+/// end; one written on after that, where the two part. `first` counts as far as it decodes.
+pub(crate) fn own_start(mut own: impl io::BufRead, mut first: impl io::BufRead) -> Option<u64> {
+    let (mut at, mut line) = (0u64, 0u64);
+    loop {
+        let theirs = first.fill_buf().unwrap_or_default();
+        if theirs.is_empty() {
+            return None;
+        }
+        let ours = own.fill_buf().unwrap_or_default();
+        if ours.is_empty() {
+            return Some(at);
+        }
+        let n = ours.len().min(theirs.len());
+        let same = ours.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+        if let Some(end) = memchr::memrchr(b'\n', &ours[..same]) {
+            line = at + end as u64 + 1;
+        }
+        if same < n {
+            return Some(line);
+        }
+        at += n as u64;
+        own.consume(n);
+        first.consume(n);
     }
+}
+
+/// Whether `path`'s first `uuid` record answers one it does not hold.
+fn continues(path: &Path) -> bool {
+    let mut parent = None;
+    let read = jsonl::Read::open(path).and_then(|read| {
+        read.lines(0, |line| {
+            let Some(fields) = line
+                .view
+                .map(|v| Fields::parse(v, &["uuid", "parentUuid", "logicalParentUuid"]))
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(Flow::Continue);
+            };
+            if fields.string("uuid")?.is_none() {
+                return Ok(Flow::Continue);
+            }
+            parent = fields.string("parentUuid")?.or(fields.string("logicalParentUuid")?);
+            Ok(Flow::Stop)
+        })
+    });
+    read.is_ok() && parent.is_some()
 }
 
 /// Whether `before`, the slices read ahead of a transcript, include a compressed one: a mark in the
@@ -535,21 +598,41 @@ pub(super) fn halves(path: &Path) -> Vec<PathBuf> {
 
 /// [`linked_runs`], each file's [`packed_half`] read before its own first records.
 fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
-    let mut out = Vec::new();
-    for mut slice in linked_runs(path, project) {
-        if slice.start == 0 {
-            if let Some((packed, start)) = packed_half(&slice.path) {
-                out.push(RunSlice {
-                    path: packed,
-                    start: 0,
-                    end: u64::MAX,
-                });
-                slice.start = start.min(slice.end);
-            }
+    linked_runs(path, project).into_iter().flat_map(with_packed).collect()
+}
+
+fn with_packed(mut slice: RunSlice) -> impl Iterator<Item = RunSlice> {
+    let packed = (slice.start == 0).then(|| packed_half(&slice.path)).flatten();
+    let first = packed.map(|(path, start)| {
+        slice.start = start.min(slice.end);
+        RunSlice {
+            path,
+            start: 0,
+            end: u64::MAX,
         }
-        out.push(slice);
+    });
+    first.into_iter().chain([slice])
+}
+
+/// [`jsonl::for_each_record`] over `path`'s own records, those in its [`packed_half`] first.
+pub(crate) fn for_each_record(
+    path: &Path,
+    mut visit: impl FnMut(crate::json::JsonView<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let whole = RunSlice {
+        path: path.to_path_buf(),
+        start: 0,
+        end: u64::MAX,
+    };
+    for slice in with_packed(whole) {
+        jsonl::Read::open(&slice.path)?.snapshot(slice.start, slice.end, |line| {
+            if let Some(view) = line.view {
+                visit(view)?;
+            }
+            Ok(Flow::Continue)
+        })?;
     }
-    out
+    Ok(())
 }
 
 /// What the segments of one agent name in one project say of each other: which slices each file

@@ -144,7 +144,7 @@ impl Artifacts {
 
     pub fn collect(&mut self, transcript: &Path) -> Result<()> {
         let flat = self.collect_flat(transcript)?;
-        crate::harness::store::jsonl::for_each_record(transcript, |row| {
+        super::chain::for_each_record(transcript, |row| {
             let Some(message) = row.get("message")? else {
                 return Ok(());
             };

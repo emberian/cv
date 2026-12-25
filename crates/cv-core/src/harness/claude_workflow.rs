@@ -755,7 +755,7 @@ pub fn launches(session_path: &Path) -> anyhow::Result<Vec<WorkflowLaunch>> {
     // tool_use_id -> index into `out`, so the (later) tool_result line can set `errored`.
     let mut by_use_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut out: Vec<WorkflowLaunch> = Vec::new();
-    let read = super::store::jsonl::for_each_record(session_path, |view| {
+    let read = super::claude::chain::for_each_record(session_path, |view| {
         let Some(head) = Head::parse(view, Demand::Tools)? else {
             return Ok(());
         };
@@ -849,7 +849,7 @@ impl LaneWork {
     /// recovering the recorded `Agent`/`Task` prompt from the parent session transcript.
     pub fn mine(path: &Path) -> Self {
         let mut miner = Miner::default();
-        if let Err(error) = super::store::jsonl::for_each_record(path, |view| miner.record(view)) {
+        if let Err(error) = super::claude::chain::for_each_record(path, |view| miner.record(view)) {
             if !super::is_not_found(&error) {
                 miner.work.unread = Some(format!("{error:#}"));
             }
@@ -1423,7 +1423,7 @@ fn recover_prompt_from_parent_transcript(parent_path: &Path, target_agent_id: Op
     let mut by_agent_id: BTreeMap<String, String> = BTreeMap::new();
     let target_norm = target_agent_id.map(|id| id.strip_prefix("agent-").unwrap_or(id));
 
-    let _ = super::store::jsonl::for_each_record(parent_path, |view| {
+    let _ = super::claude::chain::for_each_record(parent_path, |view| {
         let Some(head) = Head::parse(view, Demand::Tools)? else {
             return Ok(());
         };

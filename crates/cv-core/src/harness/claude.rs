@@ -286,6 +286,10 @@ impl Adapter for Claude {
         let Ok(canonical) = r.path.canonicalize() else {
             return Some(Err(format!("{} cannot be read", r.path.display())));
         };
+        // Claude Code opens the plain file alone, without the records a compressed one holds.
+        if let Err(error) = chain::refuse_packed(&r.path) {
+            return Some(Err(format!("{error:#}")));
+        }
         if canonical.file_name().and_then(|n| n.to_str()) != Some(&format!("{}.jsonl", r.id)) {
             return Some(Err(format!("the native filename does not address session {}; restore its native filename or port the transcript into a supported store", r.id)));
         }
@@ -682,7 +686,11 @@ impl Adapter for Claude {
             .flat_map(|root| super::walk_dir_bulk(root, 2, 2, false, &mut walk_errors))
             // `cv prune` writes a `<id>.flat.jsonl` sidecar next to the session it creates; it has the
             // `.jsonl` extension but is NOT a session (it holds stashed tool payloads), so exclude it.
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(sidecar::is_transcript_name))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(sidecar::is_transcript_name)
+            })
             .collect();
         sidecar::prefer_plain(&mut paths);
         let mut found: crate::Discovered =
