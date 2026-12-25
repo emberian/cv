@@ -591,6 +591,140 @@ fn every_other_reading_of_a_split_session_is_the_whole_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// A tool output spilled to its own file and compressed there is read as the plain one, and one that cannot be
+/// decoded is named: it was passed over, and the 2 KB preview stood for the output.
+#[test]
+fn a_compressed_tool_output_is_read_as_its_plain_twin() {
+    let text = format!(
+        "{}the last newt is a narwhal\n",
+        "a newt, counted twice; \u{e9}\n".repeat(9000)
+    );
+    let plant = |name: &str| {
+        let w = World::new(name);
+        plant_run(&w);
+        let spill = w.proj.join("runsess/tool-results/big.txt");
+        fs::write(&spill, &text).unwrap();
+        (w, spill)
+    };
+    let (whole, _) = plant("zst-output-whole");
+    let (packed, spill) = plant("zst-output-packed");
+    let zst = spill.with_extension("txt.zst");
+    compressed(&zst, &text);
+    fs::remove_file(&spill).unwrap();
+    let mut wrong = Vec::new();
+    for w in [&whole, &packed] {
+        let out = w.base.join("out");
+        let bundle = w.base.join("run.cvbundle");
+        let (out, bundle) = (out.to_str().unwrap(), bundle.to_str().unwrap());
+        w.cv_ok(&["port", "runsess", "--harness", "codex", "--no-context", "--out", out]);
+        w.cv_ok(&["export", "runsess", "--format", "bundle", "--file", bundle]);
+        let ported = walk(Path::new(out));
+        let ported = ported.iter().any(|p| fs::read_to_string(p).is_ok_and(|t| t == text));
+        let hits = |args: &[&str]| w.cv_ok(args).0.contains("runsess");
+        w.cv_ok(&["index"]);
+        for (what, held) in [
+            ("cat", w.cv_ok(&["cat", "runsess", "w2"]).0 == text),
+            ("cat of the bundle", w.cv_ok(&["cat", bundle, "w2"]).0 == text),
+            ("port", ported),
+            ("index", hits(&["search", "narwhal", "--json"])),
+            ("exact", hits(&["search", "a narwhal", "--exact", "--json"])),
+        ] {
+            if !held {
+                wrong.push(format!("{what} in {}", w.base.display()));
+            }
+        }
+    }
+    let bytes = fs::read(&zst).unwrap();
+    fs::write(&zst, &bytes[..bytes.len() / 2]).unwrap();
+    let (ok, _, out, err) = packed.cv(&["cat", "runsess", "w2"]);
+    if ok || !err.contains("big.txt.zst") {
+        wrong.push(format!(
+            "a damaged one is not named: ok={ok} {} bytes, {err}",
+            out.len()
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The compressed output beside a copy back that stopped, or in two frames, is read whole; one with a damaged end is
+/// named and costs its session nothing else.
+#[test]
+fn a_compressed_tool_output_in_any_form_is_whole_or_named() {
+    let text = format!("{}the last newt is a narwhal\n", "a newt, counted twice\n".repeat(9000));
+    let framed =
+        |text: &str| ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+    let whole = framed(&text);
+    let mut two = framed(&text[..text.len() / 2]);
+    two.extend(framed(&text[text.len() / 2..]));
+    let mut tail = whole.clone();
+    tail.extend(b"garbage after the frame");
+    let mut wrong = Vec::new();
+    for (name, plain, zst, reads) in [
+        ("an empty plain one beside it", Some(0), &whole[..], true),
+        ("half a plain one beside it", Some(text.len() / 2), &whole[..], true),
+        ("two frames", None, &two[..], true),
+        ("half a frame", None, &whole[..whole.len() / 2], false),
+        ("bytes after the frame", None, &tail[..], false),
+    ] {
+        let w = World::new("zst-output-forms");
+        plant_run(&w);
+        let spill = w.proj.join("runsess/tool-results/big.txt");
+        fs::remove_file(&spill).unwrap();
+        fs::write(spill.with_extension("txt.zst"), zst).unwrap();
+        if let Some(end) = plain {
+            fs::write(&spill, &text[..end]).unwrap();
+        }
+        let named = |err: &str| err.contains("big.txt.zst");
+        let (ok, _, out, err) = w.cv(&["cat", "runsess", "w2"]);
+        if (ok && out == text) != reads || !(ok || named(&err)) {
+            wrong.push(format!("{name}: cat ok={ok}, {} bytes: {err}", out.len()));
+        }
+        let bundle = w.base.join("run.cvbundle");
+        let bundle = bundle.to_str().unwrap();
+        let (ok, _, listed, err) = w.cv(&["export", "runsess", "--format", "bundle", "--file", bundle]);
+        let missing = listed.contains("not captured (persisted_output)") && named(&listed);
+        // What a bundle lacks is read from its source, where the damage ends it in an error.
+        let (read, _, bundled, _) = w.cv(&["cat", bundle, "w2"]);
+        if !ok || (read && bundled == text) != reads || missing == reads {
+            wrong.push(format!(
+                "{name}: bundle ok={ok}, {} bytes: {listed}{err}",
+                bundled.len()
+            ));
+        }
+        let (ok, _, _, err) = w.cv(&["index"]);
+        let found = |word: &str| w.cv(&["search", word, "--json"]).2.contains("runsess");
+        let held = (found("workflow"), found("narwhal") || !reads);
+        if !ok || held != (true, true) || named(&err) == reads {
+            wrong.push(format!("{name}: index ok={ok}, finds {held:?}: {err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transcript in two frames is read whole, and one with other bytes after its last frame is named.
+#[test]
+fn a_transcript_in_two_frames_is_whole_and_bytes_after_the_last_are_named() {
+    let w = World::new("zst-frames");
+    plant(&w);
+    let path = w.transcript("alphasess");
+    let text = fs::read_to_string(&path).unwrap();
+    let (want, _) = w.cv_ok(&["export", "alphasess", "--format", "json"]);
+    let zst = path.with_extension("jsonl.zst");
+    fs::remove_file(&path).unwrap();
+    let cut = text.find('\n').unwrap() + 1;
+    compressed(&zst, &text[..cut]);
+    let mut bytes = fs::read(&zst).unwrap();
+    compressed(&zst, &text[cut..]);
+    bytes.extend(fs::read(&zst).unwrap());
+    fs::write(&zst, &bytes).unwrap();
+    let (got, _) = w.cv_ok(&["export", "alphasess", "--format", "json"]);
+    assert_eq!(same(&w, &got), same(&w, &want));
+    bytes.extend(b"garbage after the frame");
+    fs::write(&zst, &bytes).unwrap();
+    let (ok, _, out, err) = w.cv(&["export", "alphasess", "--format", "json"]);
+    assert!(!ok && err.contains("alphasess.jsonl.zst"), "ok={ok} {out}{err}");
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for path in fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
@@ -700,6 +834,48 @@ fn a_damaged_compressed_half_is_named() {
         let (_, _, out, err) = w.cv(&["show", AGENT, "--json"]);
         if unscored(&w, &out) != unscored(&w, &whole) {
             wrong.push(format!("{name}, beside the whole original: {out}{err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A copy back that stopped past the damage in its compressed original agrees with all of that which decodes: what
+/// followed is in neither, and nothing said so.
+#[test]
+fn a_copy_back_that_stopped_past_the_damage_says_so() {
+    let mut wrong = Vec::new();
+    for (name, damage) in [
+        (
+            "damaged further on",
+            (|b: &[u8]| b[..b.len() * 9 / 10].to_vec()) as fn(&[u8]) -> Vec<u8>,
+        ),
+        ("damaged from the start", |b| vec![7; b.len()]),
+    ] {
+        let w = World::new("zst-back-damaged");
+        plant_long(&w);
+        let path = w.transcript("alphasess");
+        let text = fs::read_to_string(&path).unwrap();
+        let zst = path.with_extension("jsonl.zst");
+        compressed(&zst, &text);
+        let broken = damage(&fs::read(&zst).unwrap());
+        fs::write(&zst, broken).unwrap();
+        // Past the first 128 KiB block, the last one that decodes.
+        let end = text[..150_000].rfind('\n').unwrap() + 1;
+        fs::write(&path, &text[..end]).unwrap();
+        for args in [
+            &["show", "alphasess"][..],
+            &["export", "alphasess", "--format", "json"],
+            &["index"],
+            &["prune", "alphasess"],
+        ] {
+            let (_, _, out, err) = w.cv(args);
+            let said = err.matches("alphasess.jsonl.zst is damaged").count();
+            if said != 1 {
+                wrong.push(format!(
+                    "{name}: cv {args:?} said so {said} times: {} bytes, {err}",
+                    out.len()
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

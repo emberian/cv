@@ -478,10 +478,8 @@ impl CandidateSet {
 /// The compressed `<stem>.jsonl.zst` beside the plain transcript `path` that `path` does not hold
 /// itself, and the offset `path`'s own records start at ([`own_start`]). One that cannot be decoded
 /// at all is named when `path` starts in the middle of a conversation, so reading it says what is
-/// wrong; beside a `path` that starts at the beginning it is a copy being written.
+/// wrong; beside any other `path` it is a damaged one ([`rest`]).
 pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
-    type Memo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
-    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     if path.extension()? != "jsonl" {
         return None;
     }
@@ -489,8 +487,23 @@ pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
     if !packed.is_file() {
         return None;
     }
-    // Two files that agree are compared to the end of the shorter one: once, while neither changes.
-    let ids = (FileId::at(path)?, FileId::at(&packed)?);
+    rest(path, &packed, continues).map(|start| (packed, start))
+}
+
+/// Whether the plain file at `path` is only a beginning of its compressed copy `packed`.
+pub(super) fn is_beginning(path: &Path, packed: &Path) -> bool {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    rest(path, packed, |_| false) == Some(len)
+}
+
+/// [`own_start`] of `path` beside its compressed copy, compared once while neither file changes. A
+/// damaged copy that `path` holds as far as it decodes gets a warning: whether `path` is whole, or a
+/// copy back that stopped past the damage, is not to be known. One that does not decode at all is
+/// read before `path` when `lacks` says that `path` needs it.
+fn rest(path: &Path, packed: &Path, lacks: fn(&Path) -> bool) -> Option<u64> {
+    type Memo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+    let ids = (FileId::at(path)?, FileId::at(packed)?);
     let memo = MEMO.get_or_init(Default::default);
     let hit = memo
         .lock()
@@ -498,38 +511,46 @@ pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
         .get(path)
         .filter(|(own, first, _)| (*own, *first) == ids)
         .map(|(_, _, start)| *start);
-    let start = match hit {
-        Some(start) => start,
-        None => {
-            let own = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
-            let start = match crate::harness::store::zst::decoder(File::open(&packed).ok()?) {
-                Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)),
-                Err(_) => continues(path).then_some(0),
-            };
-            let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() >= MAX_SEGMENTS && !guard.contains_key(path) {
-                guard.clear();
-            }
-            guard.insert(path.to_path_buf(), (ids.0, ids.1, start));
-            start
+    if let Some(start) = hit {
+        return start;
+    }
+    let own = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+    let start = match crate::harness::store::zst::whole_decoder(File::open(packed).ok()?) {
+        Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)),
+        Err(_) if lacks(path) => Ok(Some(0)),
+        Err(error) => Err(error),
+    }
+    .unwrap_or_else(|error| {
+        let (packed, path) = (packed.display(), path.display());
+        if ids.1.len == 0 {
+            eprintln!("cv: {packed} is empty: {path} is read alone");
+        } else {
+            eprintln!("cv: {packed} is damaged ({error}): what it held past there and {path} lacks is missing");
         }
-    };
-    start.map(|start| (packed, start))
+        None
+    });
+    let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= MAX_SEGMENTS && !guard.contains_key(path) {
+        guard.clear();
+    }
+    guard.insert(path.to_path_buf(), (ids.0, ids.1, start));
+    start
 }
 
 /// Where the records of `own` that `first` lacks start, when `own` does not hold all of `first`:
 /// after the bytes both begin with, at the start of a line. A copy back that stopped starts at its
-/// end; one written on after that, where the two part. `first` counts as far as it decodes.
-pub(crate) fn own_start(mut own: impl io::BufRead, mut first: impl io::BufRead) -> Option<u64> {
+/// end; one written on after that, where the two part. An error is `first`'s, all of which that can
+/// be read `own` holds.
+pub(crate) fn own_start(mut own: impl io::BufRead, mut first: impl io::BufRead) -> io::Result<Option<u64>> {
     let (mut at, mut line) = (0u64, 0u64);
     loop {
-        let theirs = first.fill_buf().unwrap_or_default();
+        let theirs = first.fill_buf()?;
         if theirs.is_empty() {
-            return None;
+            return Ok(None);
         }
         let ours = own.fill_buf().unwrap_or_default();
         if ours.is_empty() {
-            return Some(at);
+            return Ok(Some(at));
         }
         let n = ours.len().min(theirs.len());
         let same = ours.iter().zip(theirs).take_while(|(a, b)| a == b).count();
@@ -537,7 +558,7 @@ pub(crate) fn own_start(mut own: impl io::BufRead, mut first: impl io::BufRead) 
             line = at + end as u64 + 1;
         }
         if same < n {
-            return Some(line);
+            return Ok(Some(line));
         }
         at += n as u64;
         own.consume(n);

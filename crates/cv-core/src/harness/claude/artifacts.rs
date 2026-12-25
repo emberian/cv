@@ -2,6 +2,7 @@
 //! transcript-local name, independent of the absolute path in the original receipt.
 use super::{carry::check_regular_dest_file, record, sidecar::session_dir};
 use crate::json::JsonView;
+use crate::lazy::{copy_output, output_now};
 use crate::publish::{Claim, Set, Staged};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -58,7 +59,7 @@ fn directories(root: &Path, dir: &Path, create: bool) -> Result<bool> {
 }
 
 pub fn captured_output(transcript: &Path, id: &str) -> Result<Option<PathBuf>> {
-    let path = spill_path(transcript, id)?;
+    let path = super::sidecar::output_in_place(spill_path(transcript, id)?);
     Ok((directories(
         transcript.parent().context("missing transcript directory")?,
         path.parent().unwrap(),
@@ -236,6 +237,7 @@ impl Artifacts {
 
     pub fn stage(&self, dest: &Path, set: &mut Set, claim: Claim) -> Result<()> {
         for (id, source) in &self.spills {
+            let source = &*output_now(source);
             let path = spill_path(dest, id)?;
             directories(
                 dest.parent().context("missing destination directory")?,
@@ -246,7 +248,7 @@ impl Artifacts {
                 continue;
             }
             let mut staged = Staged::beside(&path, "tool-output", 0o600)?;
-            read_regular(source, |file| Ok(io::copy(file, &mut staged)?))?;
+            read_regular(source, |file| copy_output(source, file, &mut staged))?;
             set.add(staged, path, claim);
         }
         let path = dest.with_extension("flat.jsonl");
@@ -324,9 +326,10 @@ fn read_regular<T>(path: &Path, read: impl FnOnce(&mut File) -> Result<T>) -> Re
 }
 
 fn digest(path: &Path) -> Result<blake3::Hash> {
+    let path = &*output_now(path);
     read_regular(path, |file| {
         let mut hasher = blake3::Hasher::new();
-        io::copy(file, &mut hasher)?;
+        copy_output(path, file, &mut hasher)?;
         Ok(hasher.finalize())
     })
 }

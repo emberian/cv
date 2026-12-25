@@ -36,6 +36,9 @@ pub enum PersistedHead {
     /// fails the session and retries it, so a partial index is never published as whole; a live
     /// snippet notes the reason and shows the transcript.
     Unreadable(String),
+    /// A compressed one that does not decode to its end, as it will not at a retry either: what
+    /// decodes was handed over, and a reader goes on without the rest and names it.
+    Damaged(String),
 }
 
 impl PersistedHead {
@@ -45,9 +48,64 @@ impl PersistedHead {
         match self {
             Self::Absent => None,
             Self::Text(text) => Some(text.clone()),
-            Self::Unreadable(reason) => Some(format!("[persisted output {path} unreadable: {reason}]")),
+            Self::Unreadable(reason) | Self::Damaged(reason) => {
+                Some(format!("[persisted output {path} unreadable: {reason}]"))
+            }
         }
     }
+}
+
+/// The `<path>.zst` a compressor wrote for the persisted output at `path`, if it is there.
+pub(crate) fn packed_output(path: &Path) -> Option<PathBuf> {
+    let mut packed = path.as_os_str().to_owned();
+    packed.push(".zst");
+    regular(packed.into())
+}
+
+/// The other name the persisted output at `path` goes by, plain or compressed, if it is there.
+fn other_output(path: &Path) -> Option<PathBuf> {
+    if crate::harness::store::jsonl::is_compressed(path) {
+        regular(path.with_extension(""))
+    } else {
+        packed_output(path)
+    }
+}
+
+fn regular(path: PathBuf) -> Option<PathBuf> {
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_file())
+        .then_some(path)
+}
+
+/// `path`, or its other name when a compressor or a restore took it since it was looked up.
+pub fn output_now(path: &Path) -> Cow<'_, Path> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            other_output(path).map_or(Cow::Borrowed(path), Cow::Owned)
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+/// The text of the compressed persisted output at `path` from its open `file`; `None` for a plain one.
+pub(crate) fn unpacked<'a>(
+    path: &Path,
+    file: &'a std::fs::File,
+) -> std::io::Result<Option<Box<dyn std::io::Read + 'a>>> {
+    if !crate::harness::store::jsonl::is_compressed(path) {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(crate::harness::store::zst::whole_decoder(file)?)))
+}
+
+/// Copy a persisted output's text from its open `file`, a plain one's in the kernel where it can.
+pub fn copy_output(path: &Path, mut file: &std::fs::File, out: &mut impl std::io::Write) -> anyhow::Result<u64> {
+    use anyhow::Context;
+    match unpacked(path, file).with_context(|| format!("decoding {}", path.display()))? {
+        Some(mut text) => std::io::copy(&mut text, out),
+        None => std::io::copy(&mut file, out),
+    }
+    .with_context(|| format!("reading {}", path.display()))
 }
 
 /// Read at most `max_bytes` from the head of a sidecar text file (a persisted tool output, say) as
@@ -80,7 +138,23 @@ pub fn read_pieces_checked(
     read_checked(path, u64::MAX, piece.max(4), &mut each)
 }
 
+/// [`read_named`], once more under its other name when `path` is gone.
 fn read_checked(
+    path: &Path,
+    max: u64,
+    piece: usize,
+    each: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<PersistedHead> {
+    match read_named(path, max, piece, each)? {
+        PersistedHead::Absent => match other_output(path) {
+            Some(other) => read_named(&other, max, piece, each),
+            None => Ok(PersistedHead::Absent),
+        },
+        read => Ok(read),
+    }
+}
+
+fn read_named(
     path: &Path,
     max: u64,
     piece: usize,
@@ -108,15 +182,34 @@ fn read_checked(
         Err(error) => return Err(error.into()),
     };
     captured.check_metadata(file.metadata()?)?;
-    let mut left = captured.len().min(max);
+    let mut input = match unpacked(&path, &file) {
+        Ok(input) => input,
+        Err(error) if error.raw_os_error().is_some() => return Ok(unreadable(&error)),
+        Err(error) => return Ok(PersistedHead::Damaged(error.to_string())),
+    };
+    let mut damage = None;
+    // A compressed one is as long as it decodes.
+    let mut left = if input.is_some() { max } else { captured.len().min(max) };
     let mut buf: Vec<u8> = Vec::with_capacity(usize::try_from(left.min(piece as u64))?.saturating_add(3));
     let result = (|| -> anyhow::Result<()> {
         while left > 0 {
             let carried = buf.len();
             let take = usize::try_from(left.min(piece as u64))?;
-            buf.resize(carried + take, 0);
-            (&file).read_exact(&mut buf[carried..])?;
             left -= take as u64;
+            if let Some(input) = &mut input {
+                if let Err(error) = input.take(take as u64).read_to_end(&mut buf) {
+                    if error.raw_os_error().is_some() {
+                        return Err(error.into());
+                    }
+                    damage = Some(error.to_string());
+                }
+                if damage.is_some() || buf.len() < carried + take {
+                    left = 0;
+                }
+            } else {
+                buf.resize(carried + take, 0);
+                (&file).read_exact(&mut buf[carried..])?;
+            }
             // A character cut by the piece's end waits for the next piece (the last is lossy).
             let cut = if left == 0 { buf.len() } else { complete_prefix(&buf) };
             each(&String::from_utf8_lossy(&buf[..cut]))?;
@@ -127,7 +220,7 @@ fn read_checked(
     captured.check_metadata(file.metadata()?)?;
     captured.check()?;
     result?;
-    Ok(PersistedHead::Text(String::new()))
+    Ok(damage.map_or_else(|| PersistedHead::Text(String::new()), PersistedHead::Damaged))
 }
 
 /// The length of `bytes` without a trailing UTF-8 sequence its lead byte says is incomplete.
@@ -632,6 +725,37 @@ mod tests {
             assert_eq!(calls, 1);
             assert!(!error.to_string().contains("callback sentinel"), "{error:#}");
         }
+    }
+
+    /// A compressor that takes the plain output between its lookup and its read leaves the same text beside it.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn an_output_compressed_since_its_lookup_is_read() {
+        let dir = CheckedTestDir::new();
+        let path = dir.path().join("big.txt");
+        std::fs::write(
+            dir.path().join("big.txt.zst"),
+            zstd::encode_all(&b"newts"[..], 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_head_checked(&path, 8).unwrap(),
+            PersistedHead::Text("newts".into())
+        );
+    }
+
+    /// A restore that finished between the lookup of the compressed copy and its read leaves the plain one.
+    #[test]
+    fn an_output_restored_since_its_lookup_is_read() {
+        let dir = CheckedTestDir::new();
+        let plain = dir.path().join("big.txt");
+        std::fs::write(&plain, "newts").unwrap();
+        let packed = dir.path().join("big.txt.zst");
+        assert_eq!(
+            read_head_checked(&packed, 8).unwrap(),
+            PersistedHead::Text("newts".into())
+        );
+        assert_eq!(output_now(&packed), plain);
     }
 
     #[test]

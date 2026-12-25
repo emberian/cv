@@ -94,6 +94,15 @@ pub fn is_transcript_name(name: &str) -> bool {
     plain.ends_with(".jsonl") && !plain.ends_with(".flat.jsonl") && plain.len() > ".jsonl".len()
 }
 
+/// The tool output `path` a session spilled, or the `<path>.zst` a compressor left in its place: also
+/// beside a `path` that is only its beginning, a copy back that stopped.
+pub(super) fn output_in_place(path: PathBuf) -> PathBuf {
+    match crate::lazy::packed_output(&path) {
+        Some(packed) if !path.exists() || super::chain::is_beginning(&path, &packed) => packed,
+        _ => path,
+    }
+}
+
 /// The agent id of a transcript's file name, compressed or not.
 pub fn agent_id(name: &str) -> Option<&str> {
     let plain = name.strip_suffix(".zst").unwrap_or(name);

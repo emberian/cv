@@ -166,7 +166,7 @@ fn holds(path: &Path, needle: &str) -> bool {
         return true;
     }
     let file: Box<dyn std::io::Read> = if jsonl::is_compressed(path) {
-        match crate::harness::store::zst::decoder(file) {
+        match crate::harness::store::zst::whole_decoder(file) {
             Ok(decoded) => Box::new(decoded),
             Err(_) => return false,
         }

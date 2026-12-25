@@ -46,6 +46,56 @@ pub(crate) fn decoder<R: Read>(input: R) -> io::Result<impl Read> {
     ruzstd::decoding::StreamingDecoder::new(input).map_err(io::Error::other)
 }
 
+/// A reader over every zstd frame of `input`: a file compressed in parts holds one for each. Bytes
+/// after the last that are no frame are an error.
+#[cfg(all(feature = "zstd", not(target_family = "wasm")))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    use std::io::BufRead;
+    let mut decoded = io::BufReader::with_capacity(super::IO_CHUNK, zstd::stream::read::Decoder::new(input)?);
+    decoded.fill_buf()?;
+    Ok(decoded)
+}
+
+#[cfg(all(feature = "zstd", target_family = "wasm"))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    Frames::new(input)
+}
+
+#[cfg(not(feature = "zstd"))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    decoder(input)
+}
+
+/// [`whole_decoder`] where ruzstd decodes, one frame at a time.
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+struct Frames<R: Read>(Option<ruzstd::decoding::StreamingDecoder<io::BufReader<R>, ruzstd::decoding::FrameDecoder>>);
+
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+impl<R: Read> Frames<R> {
+    fn new(input: R) -> io::Result<Self> {
+        let first = ruzstd::decoding::StreamingDecoder::new(io::BufReader::new(input)).map_err(io::Error::other)?;
+        Ok(Self(Some(first)))
+    }
+}
+
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+impl<R: Read> Read for Frames<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use std::io::BufRead;
+        while let Some(frame) = &mut self.0 {
+            let n = frame.read(out)?;
+            if n > 0 || out.is_empty() {
+                return Ok(n);
+            }
+            let mut input = self.0.take().expect("a frame was just read").into_inner();
+            if !input.fill_buf()?.is_empty() {
+                self.0 = Some(ruzstd::decoding::StreamingDecoder::new(input).map_err(io::Error::other)?);
+            }
+        }
+        Ok(0)
+    }
+}
+
 /// A disabled decoder is an explicit failed demand, never compressed bytes presented as JSONL.
 #[cfg(not(feature = "zstd"))]
 pub(crate) fn decoder<R: Read>(_: R) -> io::Result<std::io::Empty> {
@@ -155,9 +205,9 @@ impl std::fmt::Debug for Inflated {
 
 impl Inflated {
     /// The first `compressed_len` bytes of `file` (a captured source's descriptor, `path` naming
-    /// it in errors) as the frame they hold. Its decoded length is the one its header declares
-    /// (libzstd fails a frame that decodes to another), else counted by one decode that keeps
-    /// nothing. A malformed header fails here, as a decode into a copy did.
+    /// it in errors) as the frames they hold. Their decoded length is the one the header of a
+    /// single frame declares (libzstd fails a frame that decodes to another), else counted by one
+    /// decode that keeps nothing. A malformed header fails here, as a decode into a copy did.
     pub(crate) fn open(file: &std::fs::File, compressed_len: u64, path: &std::path::Path) -> anyhow::Result<Self> {
         let compressed = std::sync::Arc::new(file.try_clone()?);
         let dev = super::bytes::file_dev(&compressed)?;
@@ -181,7 +231,9 @@ impl Inflated {
                 got => n += got,
             }
         }
-        match frame_content_size(&head[..n]) {
+        // Past the end of a frame cut short: a read of it fails.
+        let alone = source.first_frame_end(&head[..n])? >= compressed_len;
+        match frame_content_size(&head[..n]).filter(|_| alone) {
             Some(len) => {
                 source.len = len;
                 source.at = std::sync::Mutex::new(Position {
@@ -197,6 +249,29 @@ impl Inflated {
         Ok(source)
     }
 
+    /// Where the frame that begins with `head` ends, by its block headers (RFC 8878 §3.1.1.2).
+    fn first_frame_end(&self, head: &[u8]) -> io::Result<u64> {
+        let Some(descriptor) = head.get(4) else {
+            return Ok(u64::MAX);
+        };
+        let single_segment = descriptor & 0x20 != 0;
+        let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
+        let size = [u64::from(single_segment), 2, 4, 8][usize::from(descriptor >> 6)];
+        let mut read = self.compressed();
+        read.at = 5 + u64::from(!single_segment) + dictionary + size;
+        loop {
+            let mut block = [0u8; 4];
+            if read.at >= read.end || read.read_exact(&mut block[..3]).is_err() {
+                return Ok(u64::MAX);
+            }
+            let block = u32::from_le_bytes(block);
+            read.at += if block >> 1 & 3 == 1 { 1 } else { u64::from(block >> 3) };
+            if block & 1 != 0 {
+                return Ok(read.at + if descriptor & 4 != 0 { 4 } else { 0 });
+            }
+        }
+    }
+
     fn compressed(&self) -> Compressed {
         Compressed {
             file: self.compressed.clone(),
@@ -208,7 +283,7 @@ impl Inflated {
 
     /// The decoded bytes from the start, for one forward pass.
     pub(crate) fn decoder(&self) -> io::Result<Box<dyn Read + Send>> {
-        Ok(Box::new(decoder(self.compressed())?))
+        Ok(Box::new(whole_decoder(self.compressed())?))
     }
 
     /// The private copy reads by position fall back to, decoded on first use.
@@ -1017,6 +1092,62 @@ mod tests {
         read(5);
         read(2_390_000);
         assert_eq!(source.read_at(&mut [0u8; 4], plain.len() as u64).unwrap(), 0);
+    }
+
+    /// Every frame is read, by position too, where the first one's header says how long it alone is.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn every_frame_is_read_and_bytes_after_the_last_are_an_error() {
+        use crate::harness::store::bytes::Positioned;
+        let world = cv_testkit::World::new("zst-frames");
+        let path = world.base.join("x.jsonl.zst");
+        let plain: Vec<u8> = (0..100_000u32).flat_map(|n| (n % 1000).to_le_bytes()).collect();
+        let mut streamed = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        streamed.include_checksum(true).unwrap();
+        streamed.write_all(&plain[..150_000]).unwrap();
+        for first in [
+            zstd::bulk::compress(&plain[..150_000], 1).unwrap(),
+            streamed.finish().unwrap(),
+        ] {
+            let mut bytes = first.clone();
+            bytes.extend(zstd::bulk::compress(&plain[150_000..], 1).unwrap());
+            std::fs::write(&path, &bytes).unwrap();
+            let open = || {
+                let file = std::fs::File::open(&path).unwrap();
+                Inflated::open(&file, file.metadata().unwrap().len(), &path)
+            };
+            let source = open().unwrap();
+            assert_eq!(Positioned::len(&source), plain.len() as u64);
+            let mut out = [0u8; 8];
+            source.read_at(&mut out, 300_000).unwrap();
+            assert_eq!(out, plain[300_000..300_008]);
+            let mut read = Vec::new();
+            Frames::new(&bytes[..]).unwrap().read_to_end(&mut read).unwrap();
+            assert_eq!(read, plain);
+            // The one frame alone, whole and cut short, is as long as it says.
+            for (len, end) in [(first.len(), first.len() as u64), (first.len() - 9, u64::MAX)] {
+                std::fs::write(&path, &first[..len]).unwrap();
+                let file = std::fs::File::open(&path).unwrap();
+                let alone = Inflated {
+                    compressed: std::sync::Arc::new(file.try_clone().unwrap()),
+                    dev: super::super::bytes::file_dev(&file).unwrap(),
+                    compressed_len: len as u64,
+                    len: 0,
+                    at: Default::default(),
+                    copy: Default::default(),
+                };
+                let ended = alone.first_frame_end(&first[..18]).unwrap();
+                assert!(
+                    ended == end || (end == u64::MAX && ended > len as u64),
+                    "{ended} of {len}"
+                );
+            }
+            bytes.extend(b"garbage after the frame");
+            std::fs::write(&path, &bytes).unwrap();
+            let error = open().unwrap_err().to_string();
+            assert!(error.contains("x.jsonl.zst"), "{error}");
+            assert!(Frames::new(&bytes[..]).unwrap().read_to_end(&mut Vec::new()).is_err());
+        }
     }
 
     #[test]

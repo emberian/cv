@@ -538,7 +538,8 @@ fn strip_zst_suffix(name: &str) -> String {
 
 fn decode_zst_entry(name: &str, bytes: &[u8], max_bytes: u64, total_cap: u64) -> Result<(String, Vec<u8>), String> {
     use std::io::Read as _;
-    let reader = crate::harness::store::zst::decoder(std::io::Cursor::new(bytes)).map_err(|e| format!("zstd: {e}"))?;
+    let reader =
+        crate::harness::store::zst::whole_decoder(std::io::Cursor::new(bytes)).map_err(|e| format!("zstd: {e}"))?;
     let mut out = Vec::new();
     reader
         .take(max_bytes.saturating_add(1))
@@ -558,7 +559,7 @@ fn decode_zst_entry(name: &str, bytes: &[u8], max_bytes: u64, total_cap: u64) ->
 /// A transcript's compressed half and the plain rest written since, as one: what the plain one
 /// already holds of the other is not repeated ([`claude::chain::own_start`]).
 fn join_halves(mut first: Vec<u8>, own: Vec<u8>) -> Vec<u8> {
-    let Some(start) = claude::chain::own_start(own.as_slice(), first.as_slice()) else {
+    let Ok(Some(start)) = claude::chain::own_start(own.as_slice(), first.as_slice()) else {
         return own;
     };
     if first.last().is_some_and(|b| *b != b'\n') {

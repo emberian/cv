@@ -232,7 +232,7 @@ impl Read {
             CompressedReads::Copy => {
                 let copy = super::bytes::ByteSource::arena()?;
                 copy.append(|writer| {
-                    let mut bytes = super::zst::decoder(self.reader()?)
+                    let mut bytes = super::zst::whole_decoder(self.reader()?)
                         .map_err(|e| anyhow::anyhow!("zstd header of {}: {e}", self.source.path().display()))?;
                     std::io::copy(&mut bytes, &mut { writer })?;
                     Ok(())
