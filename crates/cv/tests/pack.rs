@@ -130,6 +130,32 @@ fn pack_md_no_index_fallback_and_content() {
     );
 }
 
+/// A recalled sub-agent is read through the door `cv show` uses: the index names it
+/// `agent-…@<profile>`, which that door must open.
+#[test]
+fn pack_quotes_a_recalled_sub_agent() {
+    let w = World::new("subagent");
+    pack_corpus(&w);
+    w.write_agent(
+        "quokkasess",
+        "a0pack1",
+        &serde_json::json!({"agentType": "general-purpose", "description": "survey the tanks"}),
+        &[
+            serde_json::json!({"type": "user", "uuid": "s1", "parentUuid": null, "isSidechain": true,
+                "agentId": "a0pack1", "sessionId": "quokkasess", "timestamp": "2026-03-01T09:01:00Z",
+                "cwd": "/work/proj", "message": {"role": "user", "content": "count the axolotl tanks"}}),
+        ],
+    );
+    w.cv_ok(&["index"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tanks"]);
+    assert!(out.contains("count the axolotl tanks"), "{out}\n{err}");
+    let pointer = out.split("`cv show ").nth(1).and_then(|r| r.split(['`', ' ']).next());
+    let selector = pointer.unwrap_or_else(|| panic!("no transcript pointer:\n{out}"));
+    w.cv_ok(&["--frozen", "show", selector.trim_matches('\'')]);
+    // The same store reached by another path has another hash; the agent is still the one there.
+    w.cv_ok(&["--frozen", "show", &format!("agent-a0pack1@{}", "0".repeat(64))]);
+}
+
 #[test]
 fn pack_header_states_its_bounds_and_what_they_cut() {
     let w = World::new("bounds");

@@ -33,6 +33,8 @@ const MAX_COMMANDS_PER_SOURCE: usize = 12;
 const MAX_COMMAND_BYTES: usize = 200;
 /// Rows of the cross-source file rollup.
 const MAX_ROLLUP: usize = 12;
+/// What heads the index's stored text of a source that was not read whole.
+const STORED_TEXT: &str = "The index's stored text (this transcript was not read whole):";
 
 pub(crate) struct PackArgs<'a> {
     pub review: bool,
@@ -132,10 +134,13 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                 let (hits, collapsed) = recall_allowed(query, limit, all, Some(&allowed))?;
                 collapsed_copies = collapsed;
                 let matched = !hits.is_empty();
-                for hit in hits {
+                let count = hits.len();
+                for (i, hit) in hits.into_iter().enumerate() {
                     let source = resolve_hit(&hit).and_then(|(session, adapter)| {
-                        let selector = Some(session.session_selector());
-                        build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                        read_hit(count - i, &hit, || {
+                            let selector = Some(session.session_selector());
+                            build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                        })
                     });
                     match source {
                         Ok(source) => sources.push(source),
@@ -226,17 +231,13 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                     }
                     picked
                 };
-                for (src, _) in candidates {
+                let count = candidates.len();
+                for (i, (src, _)) in candidates.into_iter().enumerate() {
                     let selector = Some(src.r.session_selector());
                     let adapter = v.adapter(&src)?;
-                    sources.push(build_source(
-                        src.r,
-                        adapter.as_ref(),
-                        query,
-                        excerpt_bytes,
-                        selector,
-                        redact,
-                    )?);
+                    sources.push(cv_core::wall::share(count - i, || {
+                        build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                    })?);
                 }
             }
         } else {
@@ -248,7 +249,8 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                     selected.push(src);
                 }
             }
-            for src in selected {
+            let count = selected.len();
+            for (i, src) in selected.into_iter().enumerate() {
                 if review && src.entry.is_some() {
                     return crate::util::usage("checkout review requires a local checkout");
                 }
@@ -260,7 +262,9 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                 let source = if use_overview {
                     build_overview_source(src.r, excerpt_bytes, selector, redact)
                 } else {
-                    build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                    cv_core::wall::share(count - i, || {
+                        build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                    })
                 };
                 sources.push(source?);
             }
@@ -290,7 +294,8 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut seen = HashSet::new();
-        for (session, adapter, selector) in selected {
+        let count = selected.len();
+        for (i, (session, adapter, selector)) in selected.into_iter().enumerate() {
             if !seen.insert((session.harness, session.id.clone(), session.path.clone())) {
                 continue;
             }
@@ -324,7 +329,9 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
             let source = if use_overview {
                 build_overview_source(session, excerpt_bytes, selector, redact)
             } else {
-                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                cv_core::wall::share(count - i, || {
+                    build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                })
             };
             sources.push(source.with_context(|| format!("reading selected session {}", path.display()))?);
         }
@@ -333,10 +340,13 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
         let (hits, collapsed) = recall(query, limit, all)?;
         collapsed_copies = collapsed;
         let matched = !hits.is_empty();
-        for hit in hits {
+        let count = hits.len();
+        for (i, hit) in hits.into_iter().enumerate() {
             let source = resolve_hit(&hit).and_then(|(session, adapter)| {
-                let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
-                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                read_hit(count - i, &hit, || {
+                    let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
+                    build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                })
             });
             match source {
                 Ok(source) => sources.push(source),
@@ -379,6 +389,7 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
             if !all && s.edits.keys().chain(&s.verified).any(|p| review::runner(p)) {
                 s.overview = None;
                 s.excerpt.clear();
+                s.stored = None;
                 s.commands.clear();
                 s.commands_cut = 0;
                 s.commands_dropped = 0;
@@ -865,6 +876,8 @@ struct PackSource {
     commands_dropped: usize,
     /// Credential spans redacted from this source's emitted title, excerpt, overview, and commands.
     redactions: usize,
+    /// The index's stored text for a source whose read the wall stopped.
+    stored: Option<String>,
 }
 
 fn resolve_hit(hit: &cv_search::Hit) -> Result<(cv_core::SessionRef, Box<dyn cv_core::Adapter>)> {
@@ -876,11 +889,27 @@ fn resolve_hit(hit: &cv_search::Hit) -> Result<(cv_core::SessionRef, Box<dyn cv_
             .with_context(|| format!("no adapter for {}", session.harness))?;
         return Ok((session.clone(), adapter));
     }
-    cv_core::find(
-        hit.session_key.as_deref().unwrap_or(&hit.id),
-        Harness::parse(&hit.harness),
-    )?
-    .with_context(|| format!("session {} no longer on disk", short_id(&hit.id)))
+    // The door `cv show` reads through: what it opens, a pack reads.
+    let key = hit.session_key.as_deref().unwrap_or(&hit.id);
+    crate::cmd::distill::resolve_source_quiet(key, Harness::parse(&hit.harness)).map_err(|error| {
+        match error.downcast_ref::<cv_core::resolve::ResolveError>() {
+            Some(cv_core::resolve::ResolveError::NotFound(_)) => {
+                error.context(format!("session {} no longer on disk", short_id(&hit.id)))
+            }
+            _ => error,
+        }
+    })
+}
+
+/// Read one recalled hit within its share of the time left, `among` the hits still to read. A
+/// hit whose read was stopped also carries the index's stored text for it.
+fn read_hit(among: usize, hit: &cv_search::Hit, read: impl FnOnce() -> Result<PackSource>) -> Result<PackSource> {
+    let before = cv_core::wall::cuts();
+    let mut source = cv_core::wall::share(among, read)?;
+    if cv_core::wall::cuts() > before && !hit.snippet.trim().is_empty() {
+        source.stored = Some(hit.snippet.clone());
+    }
+    Ok(source)
 }
 
 fn build_source(
@@ -925,8 +954,12 @@ fn build_source(
             .collect();
         (excerpt, range, rows)
     } else {
-        let (excerpt, range) =
-            best_window_and_ingest_meta(adapter, &session, task, excerpt_bytes, Some(&mut resolved))?;
+        // A session changed since `cv index` is read once for the excerpt and again for its
+        // events: the first read takes half of the time, so the second has some.
+        let passes = if cv_core::events::needs_ingest(&session) { 2 } else { 1 };
+        let (excerpt, range) = cv_core::wall::share(passes, || {
+            best_window_and_ingest_meta(adapter, &session, task, excerpt_bytes, Some(&mut resolved))
+        })?;
         (excerpt, range, cv_core::events::read_ref(&session, None)?)
     };
     let EventFacts {
@@ -952,6 +985,7 @@ fn build_source(
         commands_cut,
         commands_dropped,
         redactions,
+        stored: None,
     })
 }
 
@@ -1020,6 +1054,7 @@ fn build_overview_source(
         commands_cut: 0,
         commands_dropped: 0,
         redactions: 0,
+        stored: None,
     })
 }
 
@@ -1034,6 +1069,13 @@ fn redact_source(s: &mut PackSource) {
         scrubbed_title = Some(title.clone());
     }
     for (_, _, text, _) in &mut s.excerpt {
+        let (clean, n) = cv_core::redact::redact_credentials(text);
+        if n > 0 {
+            *text = clean;
+            s.redactions += n;
+        }
+    }
+    if let Some(text) = s.stored.as_mut() {
         let (clean, n) = cv_core::redact::redact_credentials(text);
         if n > 0 {
             *text = clean;
@@ -1713,6 +1755,10 @@ fn md_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i64, 
                 let _ = writeln!(out, "{}\n", fenced_block(&safe, ""));
             }
         }
+        if let Some(stored) = &s.stored {
+            let _ = writeln!(out, "{STORED_TEXT}");
+            let _ = writeln!(out, "{}\n", cv_core::sanitize::fenced_block(stored, ""));
+        }
         if let Some(files) = files_line(s) {
             let _ = writeln!(out, "Files touched: {files}\n");
         }
@@ -1800,6 +1846,10 @@ fn prompt_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i
             let safe = neutralize_non_human(*origin, text);
             let _ = writeln!(out, "   {speaker} said:");
             let _ = writeln!(out, "{}", fenced_block_indented(&safe, "", "   "));
+        }
+        if let Some(stored) = &s.stored {
+            let _ = writeln!(out, "   {STORED_TEXT}");
+            let _ = writeln!(out, "{}", fenced_block_indented(stored, "", "   "));
         }
         if let Some(files) = files_line(s) {
             let _ = writeln!(out, "   You touched: {files}");
@@ -2519,6 +2569,7 @@ mod tests {
             commands_cut: 0,
             commands_dropped: 0,
             redactions: 0,
+            stored: Some("what the index kept".into()),
         };
         let bounds = Bounds {
             excerpt_bytes: EXCERPT_BYTES,
@@ -2531,6 +2582,7 @@ mod tests {
         assert!(bundle.contains("Bounds: each excerpt message to 1600 bytes (`--excerpt-bytes`; 0 cut"));
         assert!(bundle.contains("cv show claude:abcdef0123456789 --range 4..9"));
         assert!(!bundle.contains("--range 4-9"));
+        assert!(bundle.contains(STORED_TEXT) && bundle.contains("what the index kept"));
     }
 
     #[test]

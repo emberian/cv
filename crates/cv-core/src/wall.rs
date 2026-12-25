@@ -98,7 +98,17 @@ pub struct Cut {
 
 struct Bound {
     wall: Wall,
+    /// Where the [`share`] being run ends, inside the wall.
+    share: Option<Instant>,
     cuts: Vec<Cut>,
+}
+
+impl Bound {
+    /// When reads stop: the share's end while one is running, else the wall's.
+    fn end(&self) -> Instant {
+        let wall = self.wall.started + self.wall.limit;
+        self.share.map_or(wall, |share| share.min(wall))
+    }
 }
 
 thread_local! {
@@ -108,7 +118,13 @@ thread_local! {
 /// Run `f` with every bounded read on this thread under `wall` (none when `None`), and return
 /// what it gave back with the reads the wall stopped, in order.
 pub fn within<T>(wall: Option<Wall>, f: impl FnOnce() -> T) -> (T, Vec<Cut>) {
-    let outer = CURRENT.with(|c| c.replace(wall.map(|wall| Bound { wall, cuts: Vec::new() })));
+    let outer = CURRENT.with(|c| {
+        c.replace(wall.map(|wall| Bound {
+            wall,
+            share: None,
+            cuts: Vec::new(),
+        }))
+    });
     struct Restore(Option<Option<Bound>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -129,7 +145,34 @@ pub fn bounded() -> bool {
 }
 
 fn passed() -> bool {
-    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|b| b.wall.passed()))
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|b| Instant::now() >= b.end()))
+}
+
+/// Run `f` with its bounded reads on this thread held to one of `among` equal parts of the time
+/// left, so that one slow source does not take the time of those after it. Time a read leaves
+/// unused is there for the next. With no wall in force `f` runs unchanged.
+pub fn share<T>(among: usize, f: impl FnOnce() -> T) -> T {
+    let outer = CURRENT.with(|c| {
+        c.borrow_mut().as_mut().map(|b| {
+            let now = Instant::now();
+            let part = b.end().saturating_duration_since(now) / u32::try_from(among.max(1)).unwrap_or(u32::MAX);
+            b.share.replace(now + part)
+        })
+    });
+    let value = f();
+    if let Some(outer) = outer {
+        CURRENT.with(|c| {
+            if let Some(b) = c.borrow_mut().as_mut() {
+                b.share = outer;
+            }
+        });
+    }
+    value
+}
+
+/// How many reads the wall in force has stopped so far.
+pub fn cuts() -> usize {
+    CURRENT.with(|c| c.borrow().as_ref().map_or(0, |b| b.cuts.len()))
 }
 
 /// The note a command prints when the wall in force stopped reads: the bound, where it was set,
@@ -300,6 +343,25 @@ mod tests {
             ))
         );
         assert!(!bounded(), "the wall outlived its scope");
+    }
+
+    #[test]
+    fn a_slow_source_takes_its_share_and_leaves_time_for_the_next() {
+        let mut all = crate::stream::CollectSink::default();
+        let (delivered, cuts) = within(Some(Wall::new(Duration::from_millis(600), "--wall-secs")), || {
+            [200, 3].map(|n| {
+                share(if n == 200 { 2 } else { 1 }, || {
+                    slow_read(
+                        n,
+                        Duration::from_millis(10),
+                        &mut Guard::new("s", Path::new("/nonexistent"), &mut all),
+                    )
+                })
+            })
+        });
+        assert!(delivered[0] > 0 && delivered[0] < 200, "{delivered:?}");
+        assert_eq!(delivered[1], 3, "the source after a slow one got no time");
+        assert_eq!(cuts.len(), 1);
     }
 
     #[test]

@@ -381,7 +381,9 @@ enum Cmd {
     /// The path is matched absolutely and by suffix, so `cv touched src/ir.rs` finds sessions
     /// that edited `/any/repo/src/ir.rs`. Run `cv index` first to (re)ingest events.
     Touched {
-        path: String,
+        /// One or more files; each is answered in turn.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
         /// Only sessions that EDITED the file (drop read-only appearances).
         #[arg(long)]
         edits_only: bool,
@@ -1735,11 +1737,11 @@ fn run() -> Result<()> {
             authority,
         } => events::cmd_events(&id, harness, kind, subagents, json, wide, authority),
         Cmd::Touched {
-            path,
+            paths,
             edits_only,
             json,
             authority,
-        } => events::cmd_touched(&path, edits_only, json, authority),
+        } => events::cmd_touched(&paths, edits_only, json, authority),
         Cmd::Blame {
             file,
             lines,
