@@ -13,6 +13,10 @@
 //! that exists under only one session (99.99% of agents) short-circuits in one `HashMap` lookup
 //! with zero `stat`s or file opens. Only multi-session places scan candidate sibling files into
 //! contiguous byte-range [`Run`]s and join them by exact parsed `uuid` membership.
+//!
+//! A transcript is also split inside its own session when a compressor replaced it while its
+//! writer was only idle: the writer opens the name again and appends to a new plain file beside
+//! the compressed one ([`packed_half`]). The compressed half is then the first slice of that file.
 
 use crate::harness::store::document::Fields;
 use crate::harness::store::jsonl;
@@ -467,6 +471,71 @@ impl CandidateSet {
     }
 }
 
+/// Decoded bytes of a compressed copy compared with the plain file beside it.
+const HEAD: u64 = 64 << 10;
+
+/// The compressed `<stem>.jsonl.zst` beside the plain transcript `path` that `path` does not hold
+/// itself, and the offset `path`'s own records start at. By their first [`HEAD`] bytes: another
+/// beginning is the half written since the original was compressed (its records follow the
+/// compressed ones), a shorter one is a copy back that stopped (it adds nothing, so it starts at
+/// its end), and the same one is the whole original, read alone.
+pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
+    if path.extension()? != "jsonl" {
+        return None;
+    }
+    let packed = path.with_extension("jsonl.zst");
+    if !packed.is_file() {
+        return None;
+    }
+    // A copy that ends or breaks early is compared as far as it decodes.
+    let head = |input: &mut dyn io::Read| {
+        let mut bytes = Vec::new();
+        let _ = io::Read::read_to_end(&mut io::Read::take(input, HEAD), &mut bytes);
+        bytes
+    };
+    let own = head(&mut File::open(path).ok()?);
+    let first = head(&mut crate::harness::store::zst::decoder(File::open(&packed).ok()?).ok()?);
+    let shared = own.len().min(first.len());
+    if own[..shared] != first[..shared] {
+        Some((packed, 0))
+    } else if own.len() < first.len() {
+        Some((packed, own.len() as u64))
+    } else {
+        None
+    }
+}
+
+/// Whether `before`, the slices read ahead of a transcript, include a compressed one: a mark in the
+/// plain file cannot say whether it was taken with that one read.
+pub(super) fn reads_packed(before: &[RunSlice]) -> bool {
+    before.iter().any(|slice| jsonl::is_compressed(&slice.path))
+}
+
+/// The files `path`'s own records are in, first to last: its compressed half, if any, and itself.
+pub(super) fn halves(path: &Path) -> Vec<PathBuf> {
+    let packed = packed_half(path).map(|(packed, _)| packed);
+    packed.into_iter().chain([path.to_path_buf()]).collect()
+}
+
+/// [`linked_runs`], each file's [`packed_half`] read before its own first records.
+fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
+    let mut out = Vec::new();
+    for mut slice in linked_runs(path, project) {
+        if slice.start == 0 {
+            if let Some((packed, start)) = packed_half(&slice.path) {
+                out.push(RunSlice {
+                    path: packed,
+                    start: 0,
+                    end: u64::MAX,
+                });
+                slice.start = start.min(slice.end);
+            }
+        }
+        out.push(slice);
+    }
+    out
+}
+
 /// What the segments of one agent name in one project say of each other: which slices each file
 /// continues, and which file continues it last. Deciding it reads every segment whole; an agent
 /// adopted or resumed into several sessions has many, of megabytes each, and a pass over the
@@ -630,7 +699,7 @@ fn unsplit(path: &Path) -> Vec<RunSlice> {
     }]
 }
 
-fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
+fn linked_runs(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
     let Some(((session, below), project)) = place(path).zip(project) else {
         return unsplit(path);
     };
@@ -719,13 +788,14 @@ fn slices(set: &CandidateSet, path: &Path) -> Vec<RunSlice> {
 }
 
 /// Ordered byte-range slices `(path, start..end)` for reading `path` root-to-tip.
-/// Unsplit agents return one full-file slice `(path, 0..u64::MAX)` in 1 `HashMap` lookup.
+/// Unsplit agents return one full-file slice `(path, 0..u64::MAX)` in 1 `HashMap` lookup and one
+/// `stat` of the compressed name.
 pub(super) fn runs(path: &Path) -> Vec<RunSlice> {
-    let Some((session, _)) = place(path) else {
-        return unsplit(path);
-    };
-    let project = session.parent().and_then(|p| project_agents(p, None));
-    runs_in_project(path, project.as_deref())
+    runs_in_project(path, project_of(path, None).as_deref())
+}
+
+fn project_of(path: &Path, probe: Option<&mut Probe>) -> Option<Arc<ProjectAgents>> {
+    project_agents(place(path)?.0.parent()?, probe)
 }
 
 /// `(prefix_runs, tail_start)` for `path`: `prefix_runs` are the slices strictly before `path`'s
@@ -740,14 +810,7 @@ pub(super) fn prefix_and_tail(path: &Path) -> (Vec<RunSlice>, u64) {
 
 /// Distinct predecessor segment files consulted before `path` (`p != path`), oldest first.
 pub(super) fn predecessors_with_probe(path: &Path, probe: Option<&mut Probe>) -> Vec<PathBuf> {
-    let Some((session, _)) = place(path) else {
-        return Vec::new();
-    };
-    let Some(project_dir) = session.parent() else {
-        return Vec::new();
-    };
-    let project = project_agents(project_dir, probe);
-    let all = runs_in_project(path, project.as_deref());
+    let all = runs_in_project(path, project_of(path, probe).as_deref());
     if all.len() <= 1 {
         return Vec::new();
     }

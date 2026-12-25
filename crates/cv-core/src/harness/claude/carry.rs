@@ -491,6 +491,12 @@ fn scan_slice(
     identity: &crate::harness::Identity,
 ) -> Result<ScannedSlice> {
     ensure_regular_source(path)?;
+    // Its records are copied by file position, which a compressed file has none of.
+    anyhow::ensure!(
+        !crate::harness::store::jsonl::is_compressed(path),
+        "{} is compressed: decompress it first",
+        path.display()
+    );
     let source = JsonSource::capture(path).with_context(|| format!("reading {}", path.display()))?;
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     source.check_metadata(file.metadata()?)?;

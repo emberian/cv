@@ -467,9 +467,10 @@ impl Adapter for Claude {
         Some(IDENTITY)
     }
 
-    /// A `.jsonl` transcript only ever grows by appended lines.
+    /// A `.jsonl` transcript only ever grows by appended lines; one with a compressed half beside
+    /// it ([`chain::packed_half`]) is not its own bytes alone.
     fn append_only(&self, r: &SessionRef) -> bool {
-        r.path.extension().is_some_and(|e| e == "jsonl")
+        r.path.extension().is_some_and(|e| e == "jsonl") && chain::packed_half(&r.path).is_none()
     }
 
     fn has_subagent_forest(&self) -> bool {
@@ -617,19 +618,20 @@ impl Adapter for Claude {
     }
 
     fn dependencies(&self, r: &SessionRef, probe: &mut Probe, deps: &mut Dependencies) -> Option<()> {
+        // A transcript split by a compressor, and an agent's segment split off by an in-place
+        // resume, are read with the files they continue ([`chain`]).
+        let before = chain::predecessors_with_probe(&r.path, Some(probe));
         if r.path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("agent-"))
         {
             deps.files.push(sidecar::meta_path(&r.path));
-            // A segment split off by an in-place resume is read with the ones it continues ([`chain`]).
-            let before = chain::predecessors_with_probe(&r.path, Some(probe));
             if let Some(root) = before.first() {
                 deps.files.push(sidecar::meta_path(root));
             }
-            deps.files.extend(before);
         }
+        deps.files.extend(before);
         // Claude Code writes each spilled output once, before the record naming it: a new file
         // there is a later record's, never a change to what a read of the transcript so far saw.
         if let Some(session) = sidecar::session_dir(&r.path) {
@@ -715,9 +717,15 @@ impl Adapter for Claude {
                 chain::prefix_and_tail(&r.path)
             };
             let mut state = match from {
-                // A mark taken before the segments were joined resumes no joined read.
+                // A mark taken before the segments were joined resumes no joined read, and nothing
+                // in a mark tells whether it counted a compressed half.
                 Start::Checkpoint(cp) => match jsonl::restore::<TranscriptState>(cp) {
-                    Some(state) if prefix_runs.is_empty() || state.session.lineage.continues.is_some() => state,
+                    Some(state)
+                        if prefix_runs.is_empty()
+                            || (state.session.lineage.continues.is_some() && !chain::reads_packed(&prefix_runs)) =>
+                    {
+                        state
+                    }
                     _ => return Ok(None),
                 },
                 _ => TranscriptState {
@@ -729,7 +737,7 @@ impl Adapter for Claude {
             let mut spawns = crate::affordance::AffordanceSink::new(Harness::Claude, sink);
             let mut before_skipped = 0u64;
             if !matches!(from, Start::Checkpoint(_)) {
-                let (flow, skipped) = join(&mut state, &prefix_runs, opts, &mut spawns)?;
+                let (flow, skipped) = join(&mut state, &r.path, &prefix_runs, opts, &mut spawns)?;
                 before_skipped = skipped;
                 if flow == Flow::Stop {
                     super::note_skipped_lines(&mut state.session, before_skipped);
@@ -770,12 +778,13 @@ impl Adapter for Claude {
 }
 
 /// The slices an agent transcript continues ([`chain::prefix_and_tail`]), read into `state`
-/// oldest first: the turns before the resume that split it, the skipped-record `uuid -> parentUuid`
+/// oldest first: the turns before the split, the skipped-record `uuid -> parentUuid`
 /// bridges across them, and the meta its spawn wrote. Their records carry no offsets, which name
 /// places in the file read, not in these; malformed lines are counted and combined with the primary
 /// driver's `skipped_lines`.
 fn join(
     state: &mut TranscriptState,
+    path: &Path,
     before: &[chain::RunSlice],
     opts: &Demand,
     sink: &mut dyn MessageSink,
@@ -783,8 +792,11 @@ fn join(
     let Some(root) = before.first() else {
         return Ok((Flow::Continue, 0));
     };
-    state.session.lineage.continues = before.last().and_then(|s| chain::session_of(&s.path));
-    if opts.tier != Tier::Usage && state.session.lineage.spawned_by_tool_use.is_none() {
+    // A compressed half is this session's own: only a segment under another session is continued.
+    let own = chain::session_of(path);
+    let others = before.iter().rev().filter_map(|s| chain::session_of(&s.path));
+    state.session.lineage.continues = others.into_iter().find(|session| Some(session) != own.as_ref());
+    if own.is_some() && opts.tier != Tier::Usage && state.session.lineage.spawned_by_tool_use.is_none() {
         apply_meta(&mut state.session, &sidecar::meta_path(&root.path));
     }
     let mut skipped = 0u64;
@@ -1878,8 +1890,7 @@ fn returned_agent(head: &record::Head) -> Result<Option<String>> {
 /// for records that start with the tag.
 pub fn task_notices(parent_path: &std::path::Path) -> Result<std::collections::HashMap<String, TaskNotice>> {
     let mut map = std::collections::HashMap::new();
-    let read = jsonl::Read::open(parent_path)?;
-    let result = read.lines(0, |line| {
+    let mut notice = |line: jsonl::Line<'_>| {
         let Some(head) = line
             .view
             .map(|view| record::Head::parse(view, record::Demand::Message))
@@ -1928,8 +1939,10 @@ pub fn task_notices(parent_path: &std::path::Path) -> Result<std::collections::H
             );
         }
         Ok(Flow::Continue)
-    });
-    result?;
+    };
+    for slice in chain::runs(parent_path) {
+        jsonl::Read::open(&slice.path)?.snapshot(slice.start, slice.end, &mut notice)?;
+    }
     Ok(map)
 }
 
@@ -1971,6 +1984,7 @@ fn scan_at(path: &Path, from: Option<&Checkpoint>) -> Result<(SessionRef, Option
     assert!(!path.to_string_lossy().contains("zqpanics"), "a scan that fails");
     let read = jsonl::Read::open(path)?;
     let (prefix_runs, tail_start) = chain::prefix_and_tail(path);
+    let from = from.filter(|_| !chain::reads_packed(&prefix_runs));
     let (mut scan, offset) = metadata::Scan::restore(path, from, tail_start);
     anyhow::ensure!(offset <= read.len(), "discovery checkpoint outside source");
     #[cfg(test)]

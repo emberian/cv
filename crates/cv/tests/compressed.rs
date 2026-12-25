@@ -163,6 +163,127 @@ fn a_plain_transcript_beside_its_compressed_copy_is_the_one_listed() {
     assert!(alpha["path"].as_str().unwrap().ends_with("alphasess.jsonl.zst"), "{out}");
 }
 
+/// `<name>.jsonl` cut into a compressed first half and a plain rest of the last `rest` lines: what a
+/// compressor leaves when the session was only idle, and its writer opens the name again and
+/// appends to a new file.
+fn split(plain: &Path, rest: usize) {
+    let text = fs::read_to_string(plain).unwrap();
+    let mtime = fs::metadata(plain).unwrap().modified().unwrap();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (packed, appended) = lines.split_at(lines.len() - rest);
+    compressed(&plain.with_extension("jsonl.zst"), &packed.concat());
+    fs::write(plain, appended.concat()).unwrap();
+    fs::File::options().write(true).open(plain).unwrap().set_modified(mtime).unwrap();
+}
+
+fn compressed(zst: &Path, text: &str) {
+    let level = ruzstd::encoding::CompressionLevel::Fastest;
+    fs::write(zst, ruzstd::encoding::compress_to_vec(text.as_bytes(), level)).unwrap();
+}
+
+/// [`same`] without the hit scores: an index that still holds the replaced documents weighs words differently.
+fn unscored(w: &World, out: &str) -> String {
+    let out = same(w, out);
+    out.lines().filter(|l| !l.contains("\"score\": ")).collect::<Vec<_>>().join("\n")
+}
+
+/// Every reading of a session and its sub-agent that a split could cut short.
+const READINGS: &[&[&str]] = &[
+    &["show", "alphasess"],
+    &["show", "alphasess", "--json"],
+    &["cat", "alphasess", "t1"],
+    &["events", "alphasess", "--json"],
+    &["events", "alphasess", "--subagents", "--json"],
+    &["show", "alphasess", "--subagents"],
+    &["show", "alphasess", "--agent", AGENT, "--json"],
+    &["show", AGENT, "--json"],
+    &["search", "zebrafish", "--json"],
+    &["index"],
+    &["search", "zebrafish", "--json"],
+    &["search", "axolotl", "--json"],
+    &["--frozen", "search", "quokkas", "--json"],
+];
+
+#[test]
+fn a_transcript_split_into_a_compressed_half_and_a_plain_rest_is_one_session() {
+    let whole = World::new("zst-split-whole");
+    plant(&whole);
+    let cut = World::new("zst-split-cut");
+    plant(&cut);
+    let agent = |w: &World| w.proj.join(format!("alphasess/subagents/agent-{AGENT}.jsonl"));
+    // Read and indexed whole before the split: nothing kept from then may stand for the rest.
+    cut.cv_ok(&["index"]);
+    let files = [cut.transcript("alphasess"), agent(&cut)];
+    for plain in &files {
+        split(plain, 1);
+    }
+    // Read by a build that saw the plain rest only: what it kept is short, and is not used again.
+    let packed = |plain: &Path| plain.with_extension("jsonl.zst");
+    let away = |plain: &Path| plain.with_extension("away");
+    for plain in &files {
+        fs::rename(packed(plain), away(plain)).unwrap();
+    }
+    cut.cv_ok(&["ls", "--json"]);
+    cut.cv_ok(&["index"]);
+    for plain in &files {
+        fs::rename(away(plain), packed(plain)).unwrap();
+    }
+
+    assert_eq!(rows(&cut, &["ls", "--json"]), rows(&whole, &["ls", "--json"]));
+    for args in READINGS {
+        let (want, _) = whole.cv_ok(args);
+        let (got, _) = cut.cv_ok(args);
+        assert_eq!(unscored(&cut, &got), unscored(&whole, &want), "cv {args:?}");
+    }
+
+    // The writer goes on in the plain rest: what it adds is read after both halves.
+    for w in [&whole, &cut] {
+        let mut line = json!({"type": "assistant", "uuid": "late1", "parentUuid": "s2", "isSidechain": true,
+            "agentId": AGENT, "sessionId": "alphasess", "timestamp": "2026-01-01T10:03:00Z", "cwd": "/work/proj",
+            "message": {"role": "assistant", "model": "claude-test-1",
+                "content": [{"type": "text", "text": "and one narwhal pool"}]}})
+        .to_string();
+        line.push('\n');
+        for plain in [agent(w), w.transcript("alphasess")] {
+            use std::io::Write;
+            fs::File::options().append(true).open(plain).unwrap().write_all(line.as_bytes()).unwrap();
+        }
+    }
+    for args in [
+        &["index"][..],
+        &["search", "narwhal", "--json"],
+        &["search", "axolotl", "--json"],
+        &["show", AGENT, "--json"],
+        &["show", "alphasess", "--json"],
+    ] {
+        let (want, _) = whole.cv_ok(args);
+        let (got, _) = cut.cv_ok(args);
+        assert_eq!(unscored(&cut, &got), unscored(&whole, &want), "cv {args:?} after an append");
+    }
+}
+
+/// A plain file that is only the beginning of its compressed copy holds nothing of its own (a copy
+/// back that stopped midway): the compressed one is the session, and nothing is read twice.
+#[test]
+fn a_plain_beginning_beside_its_whole_compressed_copy_hides_nothing() {
+    let whole = World::new("zst-begun-whole");
+    plant(&whole);
+    let begun = World::new("zst-begun-cut");
+    plant(&begun);
+    let path = begun.transcript("alphasess");
+    let text = fs::read_to_string(&path).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    compressed(&path.with_extension("jsonl.zst"), &text);
+    fs::write(&path, &text[..text.len() / 2]).unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+    assert_eq!(rows(&begun, &["ls", "--json"]), rows(&whole, &["ls", "--json"]));
+    for args in READINGS {
+        let (want, _) = whole.cv_ok(args);
+        let (got, _) = begun.cv_ok(args);
+        assert_eq!(same(&begun, &got), same(&whole, &want), "cv {args:?}");
+    }
+}
+
 /// A matched session that cannot be read back is named, with why, in the error itself, not only
 /// in a skip line before it (a hook that keeps the last line of stderr showed the bare refusal).
 #[test]

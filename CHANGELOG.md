@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- A Claude transcript half compressed, or a compressed tool output, is read whole or named; a compressed sub-agent is found by its id.
 - A `pack` that reads back nothing its recall matched names each session and why in its refusal.
 - A compressed transcript is read in place, without a temp copy; `$CV_COMPRESSED_READS=copy` decodes into one instead.
 - A Claude transcript compressed in place (`.jsonl.zst`) is listed, indexed, searched and shown as its plain twin.

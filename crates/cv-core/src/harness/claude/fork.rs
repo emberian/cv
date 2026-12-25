@@ -68,6 +68,8 @@ fn head(path: &Path) -> Option<Head> {
     type Memo = HashMap<PathBuf, (FileId, Option<Head>)>;
     static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
+    // A transcript split by a compressor begins in its compressed half.
+    let path = &super::chain::halves(path)[0];
     let before = FileId::at(path)?;
     if let Some((_, hit)) = memo
         .lock()
@@ -269,7 +271,7 @@ pub(super) fn source_tracked(
             && if h.uuid == me.uuid {
                 !h.copied
             } else {
-                me.boundary && holds(p, &me.uuid)
+                me.boundary && super::chain::halves(p).iter().any(|half| holds(half, &me.uuid))
             };
         if matched {
             source = crate::harness::transcript_stem(p).map(str::to_string);

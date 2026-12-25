@@ -1050,12 +1050,11 @@ pub fn ghost_launches(session_path: &Path) -> Vec<WorkflowLaunch> {
                     .into_iter()
                     .flatten()
                     .flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.starts_with("agent-") && sidecar::is_transcript_name(n))
-                    })
-                    .count(),
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with("agent-") && sidecar::is_transcript_name(n))
+                    .map(|n| n.trim_end_matches(".zst").to_owned())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
             );
             g.journal_result_count = Some(sidecar::journal_results(&debris).len());
         }
