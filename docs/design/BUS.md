@@ -156,7 +156,7 @@ resumed, so it is neither gone nor working. How an agent stands:
 
 **What stays unseen:**
 
-- Codex and Antigravity conversations, and Claude Code sub-agents that joined without
+- Codex conversations, and Claude Code sub-agents that joined without
   `cv hooks install claude --bus`: they are `unseen` for as long as their process runs.
 - A main conversation that never joined, or joined under `--as` without the hook, is no waker: its
   sub-agents' askers are told that nobody on the bus can resume them.
@@ -328,6 +328,10 @@ Each verb is a new process, so `caller.rs` looks for what outlives it. Seen on m
   lets the agent verbs run outside it. Checked with 0.179.0: only when the whole command is made of
   such verbs. With a redirection, a here-document, a substitution, a variable set in front or any other
   command beside it, all of it stays inside. `hub`, `place` and `bridge` are not in the rule.
+- **Antigravity (`agy`)** gives each conversation and `invoke_subagent` child its own
+  `ANTIGRAVITY_CONVERSATION_ID`, watches its `transcript.jsonl` (linking `invoke_subagent` children in
+  the same process to their parent as `Waker`), and `cv hooks install antigravity --bus` writes `cv-bus`
+  (`PreInvocation` + `Stop`) into `hooks.json` so unread mail and open asks are injected automatically.
 
 ## Exit codes
 

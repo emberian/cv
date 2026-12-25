@@ -114,7 +114,7 @@ impl Client {
         Self::connect_in(&bus_dir()?)
     }
 
-    pub(super) fn connect_in(dir: &Path) -> Result<Self> {
+    pub fn connect_in(dir: &Path) -> Result<Self> {
         Ok(Self {
             dir: dir.to_owned(),
             link: Link::open(dir)?,

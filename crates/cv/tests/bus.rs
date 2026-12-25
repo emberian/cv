@@ -252,3 +252,171 @@ fn a_person_sees_what_another_hub_never_got() {
         "{shown}"
     );
 }
+
+#[test]
+fn antigravity_hook_delivers_mail_continues_on_direct_stop_and_backfills_turn_watch() {
+    let m = &Machine::new();
+    m.ok("sender", &["join", "sender", "coordinate", "--channel", "cv"]);
+
+    // Create a fake Antigravity brain transcript and a joined record for `antigravity:aaaa1111`
+    // under the live `m.harness` process (initially with `watch: None`, testing live backfill!).
+    let conv_id = "aaaa1111-2222-3333-4444-555555555555";
+    let app_dir = m.home.join(".gemini/antigravity-cli");
+    let logs_dir = app_dir
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated/logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let tr_path = logs_dir.join("transcript.jsonl");
+    std::fs::write(
+        &tr_path,
+        concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T22:00:00Z","content":"go"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T22:00:01Z","tool_calls":[{"name":"run_command"}]}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    // Join `agy-worker` onto the hub under `m.harness`'s process identity & `antigravity:<conv_id>` session.
+    let proc_info = cv_core::bus::place::process_of(m.harness as i64).unwrap();
+    let mut client = cv_core::bus::client::Client::connect_in(&m.home.join("bus")).unwrap();
+    let cv_core::bus::client::Answer::Hub(Outcome::Ok(Reply::Joined { actor, .. })) = client
+        .call(Op::Join {
+            channel: "cv".into(),
+            name: "agy-worker".into(),
+            session: Some(format!("antigravity:{conv_id}")),
+            process: Some(proc_info.clone()),
+            goal: Some("work".into()),
+            conversation: Conversation::Main,
+        })
+        .unwrap()
+    else {
+        panic!("expected Reply::Joined");
+    };
+    let joined_file = cv_core::bus::joined::file(&m.home.join("bus"), proc_info.pid, proc_info.started);
+    cv_core::bus::joined::change(&m.home.join("bus"), &joined_file, |all| {
+        all.push(cv_core::bus::joined::Joined {
+            actor: actor.clone(),
+            session: Some(format!("antigravity:{conv_id}")),
+            agent: None,
+            joined_at: 1,
+            queued: None,
+            watch: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    let run_hook = |payload: serde_json::Value| -> serde_json::Value {
+        let mut child = m
+            .command(&["hook", "bus", "--harness", "antigravity"])
+            .env("ANTIGRAVITY_APP_DATA_DIR", &app_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Broadcast + direct ask arrive -> PreInvocation drains and injects both, then idempotently returns `{}`.
+    m.ok("sender", &["say", "all", "DWW TREE CLEAN"]);
+    m.ok("sender", &["ask", "agy-worker", "ready for Ring 1?"]);
+
+    let pre = run_hook(serde_json::json!({
+        "conversationId": conv_id,
+        "hookEventName": "PreInvocation",
+        "transcriptPath": tr_path,
+    }));
+    let injected = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("must inject systemMessage");
+    assert!(injected.contains("DWW TREE CLEAN"), "{injected}");
+    assert!(
+        injected.contains("ready for Ring 1?") && injected.contains("cv bus reply"),
+        "{injected}"
+    );
+    assert_eq!(
+        run_hook(serde_json::json!({
+            "conversationId": conv_id,
+            "hookEventName": "PreInvocation",
+            "transcriptPath": tr_path,
+        })),
+        serde_json::json!({}),
+        "already-delivered mail must not re-inject"
+    );
+
+    // 2. Channel broadcast alone must NOT block Stop; direct mail MUST continue Stop once.
+    m.ok("sender", &["say", "all", "ambient channel broadcast"]);
+    assert_eq!(
+        run_hook(serde_json::json!({
+            "conversationId": conv_id,
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 0,
+            "transcriptPath": tr_path,
+        })),
+        serde_json::json!({}),
+        "ambient broadcast must not block Stop"
+    );
+
+    m.ok("sender", &["say", "agy-worker", "urgent direct handoff"]);
+    let stop_out = run_hook(serde_json::json!({
+        "conversationId": conv_id,
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "executionNum": 0,
+        "transcriptPath": tr_path,
+    }));
+    assert_eq!(stop_out["decision"], "continue");
+    assert!(
+        stop_out["reason"].as_str().unwrap().contains("urgent direct handoff"),
+        "{stop_out}"
+    );
+    assert_eq!(
+        run_hook(serde_json::json!({
+            "conversationId": conv_id,
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "executionNum": 1,
+            "transcriptPath": tr_path,
+        })),
+        serde_json::json!({}),
+    );
+
+    // 3. Verify live TurnWatch backfill: currently working (`live`), then transitions to `stopped`
+    //    as soon as a zero-tool PLANNER_RESPONSE appends to transcript.jsonl!
+    let agent_state = || -> Option<String> {
+        let out = m.command(&["bus", "overview", "--json"]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["agents"]
+            .as_array()?
+            .iter()
+            .find(|a| a["name"] == "agy-worker")?["state"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    until(|| agent_state().as_deref() == Some("live"));
+
+    let mut f = std::fs::OpenOptions::new().append(true).open(&tr_path).unwrap();
+    writeln!(
+        f,
+        r#"{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T22:00:10Z","content":"finished"}}"#
+    )
+    .unwrap();
+    until(|| agent_state().as_deref() == Some("stopped"));
+}

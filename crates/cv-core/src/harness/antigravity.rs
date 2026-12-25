@@ -563,6 +563,10 @@ impl Adapter for Antigravity {
         }]
     }
 
+    fn agent_session_id(&self, agent: &str) -> Option<String> {
+        (!agent.is_empty()).then(|| agent.to_owned())
+    }
+
     fn agent_transcript(&self, parent: &SessionRef, agent_session: &str, _workflow: Option<&str>) -> Option<PathBuf> {
         if agent_session.is_empty() || agent_session.contains(['/', '\\']) {
             return None;
@@ -858,6 +862,14 @@ impl Adapter for Antigravity {
                 api_error: None,
             }
         }))
+    }
+
+    fn turn(&self, transcript: &Path, from: u64) -> Result<Option<crate::lanes::Turn>> {
+        antigravity_turn(transcript, from).map(Some)
+    }
+
+    fn returned_agents(&self, parent: &Path, from: u64) -> Result<Option<crate::lanes::Returned>> {
+        antigravity_returned_agents(parent, from).map(Some)
     }
 
     fn task_notices(&self, parent: &SessionRef) -> Result<std::collections::HashMap<String, crate::lanes::TaskNotice>> {
@@ -1931,6 +1943,158 @@ impl BrainLoc {
             id,
         })
     }
+}
+
+/// Resolve the live append-only JSONL transcript for an Antigravity `conversation_id`, along
+/// with `(parent_id, parent_transcript)` when `id` is a child subagent of `parent_id`.
+pub fn locate_live_transcript(
+    id: &str,
+    app_data_override: Option<&Path>,
+) -> Option<(PathBuf, Option<(String, PathBuf)>)> {
+    if id.is_empty() || id.contains(['/', '\\']) {
+        return None;
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = app_data_override.filter(|p| p.is_dir()) {
+        roots.push(dir.to_path_buf());
+    }
+    for root in Antigravity::detect().roots {
+        if !roots.iter().any(|r| r == &root) {
+            roots.push(root);
+        }
+    }
+    for root in roots {
+        let brain = root.join("brain").join(id);
+        let Some(own) = live_jsonl_log(&brain) else {
+            continue;
+        };
+        let parent = detect_parent_from_first_line(&root, id, &own);
+        return Some((own, parent));
+    }
+    None
+}
+
+/// Prefer `transcript.jsonl` (compact, append-only) for live turn watching; fall back to
+/// `transcript_full.jsonl` if only the full log exists so far.
+fn live_jsonl_log(brain_dir: &Path) -> Option<PathBuf> {
+    let logs = brain_dir.join(".system_generated").join("logs");
+    for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+        let path = logs.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn detect_parent_from_first_line(root: &Path, child_id: &str, own_transcript: &Path) -> Option<(String, PathBuf)> {
+    use std::io::Read as _;
+    let file = fs::File::open(own_transcript).ok()?;
+    let mut head = String::new();
+    std::io::Read::take(file, 8192).read_to_string(&mut head).ok()?;
+    let first_line = head.lines().next()?;
+    if !first_line.contains("\"SYSTEM_MESSAGE\"") {
+        return None;
+    }
+    let (_, after_sender) = first_line.split_once("sender=")?;
+    let parent_id: String = after_sender
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\\')
+        .collect();
+    if parent_id.is_empty() || parent_id == child_id || parent_id.contains(['/', '\\']) {
+        return None;
+    }
+    let parent_brain = root.join("brain").join(&parent_id);
+    let descriptor = parent_brain
+        .join(".system_generated")
+        .join("subagents")
+        .join(format!("{child_id}.json"));
+    if !descriptor.is_file() {
+        return None;
+    }
+    let parent_transcript = live_jsonl_log(&parent_brain)?;
+    Some((parent_id, parent_transcript))
+}
+
+fn antigravity_turn(path: &Path, from: u64) -> Result<crate::lanes::Turn> {
+    let (mut last, mut unread) = (None, None);
+    let mut read_to = from;
+    jsonl::Read::open(path)?.lines(from, |line| {
+        if !line.complete {
+            return Ok(Flow::Stop);
+        }
+        read_to = line.end;
+        let Some(view) = line.view else {
+            if !line.blank {
+                unread = Some(line.end);
+            }
+            return Ok(Flow::Continue);
+        };
+        let Some(fields) =
+            super::store::document::Fields::parse(view, &["type", "status", "created_at", "tool_calls"])?
+        else {
+            unread = Some(line.end);
+            return Ok(Flow::Continue);
+        };
+        let Some(at) = fields.string("created_at")?.as_deref().and_then(super::parse_ts) else {
+            return Ok(Flow::Continue);
+        };
+        let ty = fields.string("type")?.unwrap_or_default();
+        let status = fields.string("status")?;
+        let over = if status.as_deref() == Some("CANCELED") {
+            Some(true)
+        } else {
+            match ty.as_str() {
+                "ERROR_MESSAGE" => Some(true),
+                "PLANNER_RESPONSE" => match status.as_deref() {
+                    Some("ERROR" | "FAILED" | "INVALID") => Some(true),
+                    Some("RUNNING" | "PENDING" | "WAITING" | "QUEUED" | "GENERATING") => Some(false),
+                    _ => {
+                        let has_tools = fields
+                            .get("tool_calls")
+                            .map(JsonView::array)
+                            .transpose()?
+                            .flatten()
+                            .is_some_and(|mut arr| arr.next().is_some());
+                        Some(!has_tools)
+                    }
+                },
+                "USER_INPUT" | "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "CHECKPOINT" => Some(false),
+                other if other == "GENERIC" || is_tool_step_type(other) => Some(false),
+                _ => None,
+            }
+        };
+        if let Some(over) = over {
+            (last, unread) = (Some((at, over)), None);
+        }
+        Ok(Flow::Continue)
+    })?;
+    Ok(crate::lanes::Turn { read_to, last, unread })
+}
+
+fn antigravity_returned_agents(parent: &Path, from: u64) -> Result<crate::lanes::Returned> {
+    let mut read_to = from;
+    jsonl::Read::open(parent)?.lines(from, |line| {
+        if !line.complete {
+            return Ok(Flow::Stop);
+        }
+        read_to = line.end;
+        Ok(Flow::Continue)
+    })?;
+    let mut agents = Vec::new();
+    if read_to > from {
+        if let Some(loc) = BrainLoc::from_transcript(parent) {
+            if let Ok(descs) = read_subagent_descriptors(&loc.brain_dir) {
+                let now = Utc::now();
+                for desc in descs {
+                    if desc.state.as_deref() == Some("SUBAGENT_STATE_KILLED") {
+                        agents.push((desc.conversation_id, read_to, now));
+                    }
+                }
+            }
+        }
+    }
+    Ok(crate::lanes::Returned { read_to, agents })
 }
 
 /// Resolve the native conversation identity of an explicitly named store or brain export.
@@ -6300,5 +6464,94 @@ mod human_turn_tests {
         assert!(ROOTLESS
             .human_turn(&child, "<USER_REQUEST>\nx\n</USER_REQUEST>")
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod turn_watch_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_turn_tracks_working_stopped_canceled_and_resumed_steps() {
+        let dir = std::env::temp_dir().join(format!("cv-agy-turn-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T22:00:00Z","content":"hi"}"#, "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T22:00:01Z","tool_calls":[{"name":"run_command"}]}"#, "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T22:00:02Z"}"#, "\n",
+            ),
+        ).unwrap();
+
+        let mut watch = crate::lanes::TurnWatch::from_tail(Harness::Antigravity, path.clone(), None);
+        let parents = crate::lanes::Parents::default();
+        assert!(!watch.has_stopped(&parents).unwrap(), "tool loop in flight is working");
+
+        // Final text response without tool_calls marks turn stopped.
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T22:00:05Z","content":"done"}}"#
+        ).unwrap();
+        assert!(watch.has_stopped(&parents).unwrap(), "zero-tool PLANNER_RESPONSE stops turn");
+
+        // Reactive wakeup (SYSTEM_MESSAGE) resumes turn.
+        writeln!(
+            f,
+            r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-25T22:00:10Z","content":"wakeup"}}"#
+        ).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap(), "SYSTEM_MESSAGE wakeup marks working");
+
+        // Canceled tool step stops turn immediately.
+        writeln!(
+            f,
+            r#"{{"step_index":5,"source":"MODEL","type":"GENERIC","status":"CANCELED","created_at":"2026-12-25T22:00:12Z"}}"#
+        ).unwrap();
+        assert!(watch.has_stopped(&parents).unwrap(), "CANCELED tool step stops turn");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn locate_live_transcript_distinguishes_main_and_subagent() {
+        let root = std::env::temp_dir().join(format!("cv-agy-loc-{}", uuid::Uuid::now_v7()));
+        let parent_id = "11111111-1111-1111-1111-111111111111";
+        let child_id = "22222222-2222-2222-2222-222222222222";
+        let p_logs = root.join("brain").join(parent_id).join(".system_generated/logs");
+        let p_subs = root.join("brain").join(parent_id).join(".system_generated/subagents");
+        let c_logs = root.join("brain").join(child_id).join(".system_generated/logs");
+        fs::create_dir_all(&p_logs).unwrap();
+        fs::create_dir_all(&p_subs).unwrap();
+        fs::create_dir_all(&c_logs).unwrap();
+
+        let p_tr = p_logs.join("transcript.jsonl");
+        let c_tr = c_logs.join("transcript.jsonl");
+        fs::write(
+            &p_tr,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T22:00:00Z","content":"hi"}"#,
+        ).unwrap();
+        fs::write(
+            p_subs.join(format!("{child_id}.json")),
+            format!(r#"{{"conversationId":"{child_id}","state":"SUBAGENT_STATE_ALIVE"}}"#),
+        ).unwrap();
+        fs::write(
+            &c_tr,
+            format!(
+                r#"{{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-25T22:00:01Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T22:00:01Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=task\n</SYSTEM_MESSAGE>"}}"#
+            ),
+        ).unwrap();
+
+        let (found_p, p_parent) = locate_live_transcript(parent_id, Some(&root)).unwrap();
+        assert_eq!(found_p, p_tr);
+        assert!(p_parent.is_none());
+
+        let (found_c, c_parent) = locate_live_transcript(child_id, Some(&root)).unwrap();
+        assert_eq!(found_c, c_tr);
+        assert_eq!(c_parent, Some((parent_id.to_string(), p_tr)));
+
+        fs::remove_dir_all(&root).ok();
     }
 }

@@ -1285,6 +1285,33 @@ impl ParentRead {
     }
 }
 
+/// Byte offset of a whole JSONL record boundary within the last `window` bytes of `path`.
+fn tail_record_start(path: &std::path::Path, window: u64) -> u64 {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    let len = meta.len();
+    if len <= window {
+        return 0;
+    }
+    let start = len - window;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return len;
+    }
+    let mut buf = vec![0u8; window as usize];
+    let Ok(read) = file.read(&mut buf) else {
+        return len;
+    };
+    match buf[..read].iter().position(|&b| b == b'\n') {
+        Some(nl) if start + nl as u64 + 1 <= len => start + nl as u64 + 1,
+        _ => len,
+    }
+}
+
 /// Whether there is anything after byte `from`. A transcript that got shorter was written anew, and
 /// what was read of it says nothing any more.
 fn grown(path: &std::path::Path, from: u64) -> Result<bool> {
@@ -1316,6 +1343,21 @@ impl TurnWatch {
         let len = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
         Self {
             from: len(&transcript),
+            parent_from: parent.as_ref().map_or(0, |(_, path)| len(path)),
+            harness,
+            transcript,
+            parent,
+            own: None,
+            unread: None,
+        }
+    }
+
+    /// Watch seeded from a record boundary near the tail of `transcript` (last 64 KiB), so the
+    /// first check observes whether the conversation is already between turns or mid-turn.
+    pub fn from_tail(harness: crate::ir::Harness, transcript: PathBuf, parent: Option<(String, PathBuf)>) -> Self {
+        let len = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+        Self {
+            from: tail_record_start(&transcript, 64 * 1024),
             parent_from: parent.as_ref().map_or(0, |(_, path)| len(path)),
             harness,
             transcript,

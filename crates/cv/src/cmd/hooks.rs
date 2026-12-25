@@ -49,10 +49,10 @@ pub(crate) enum HooksCmd {
     /// Merge cv's six standard hooks (including `hint` unless `--no-hint`) into the harness's
     /// settings file and copy the `cv` skill beside them. Idempotent: a second run writes nothing.
     Install {
-        /// The harness (`claude` or `codex`).
+        /// The harness (`claude`, `codex`, or `antigravity`).
         #[arg(default_value = "claude")]
         harness: String,
-        /// `user` writes the harness home; `project` writes `.claude/settings.json` or `.codex/hooks.json`.
+        /// `user` writes the harness home; `project` writes `.claude/settings.json`, `.codex/hooks.json`, or `.agents/hooks.json`.
         #[arg(long, value_enum, default_value_t = Scope::User)]
         scope: Scope,
         /// Install only the retired-agent guard (`cv hook retired`, PreToolUse on every tool):
@@ -188,6 +188,7 @@ impl HookName {
 }
 
 /// One settings entry: the event it hangs under, its matcher, the body, and whether it runs async.
+#[derive(Clone, Copy)]
 struct Spec {
     event: &'static str,
     matcher: Option<&'static str>,
@@ -305,6 +306,33 @@ const BUS: Spec = Spec {
     asynchronous: false,
 };
 
+/// Antigravity `hooks.json` specs (`PreInvocation` + `Stop` auto-delivery on `cv-bus`, `SessionStart` hint on `cv-hint`).
+const AGY_BUS_SPECS: [Spec; 2] = [
+    Spec {
+        event: "PreInvocation",
+        matcher: None,
+        name: HookName::Bus,
+        asynchronous: false,
+    },
+    Spec {
+        event: "Stop",
+        matcher: None,
+        name: HookName::Bus,
+        asynchronous: false,
+    },
+];
+
+const AGY_SPECS: &[Spec] = &[
+    Spec {
+        event: "SessionStart",
+        matcher: None,
+        name: HookName::Hint,
+        asynchronous: false,
+    },
+    AGY_BUS_SPECS[0],
+    AGY_BUS_SPECS[1],
+];
+
 /// Codex's counterpart is a file of its own under `rules/`, all of whose `*.rules` Codex reads.
 const BUS_RULE_FILE: &str = "cv-bus.rules";
 
@@ -334,6 +362,16 @@ fn bus_rule_path(harness: Harness, scope: Scope) -> Result<Option<PathBuf>> {
 }
 
 fn install_bus(harness: Harness, scope: Scope) -> Result<()> {
+    if harness == Harness::Antigravity {
+        return install_settings_only(
+            harness,
+            scope,
+            |s, exe| with_specs(harness, s, exe, |n| n == HookName::Bus, &AGY_BUS_SPECS),
+            "the bus hook is already",
+            "the bus hook (PreInvocation + Stop)",
+            Some("(auto-delivers unread `cv bus` messages and open asks; `cv hooks remove antigravity --bus` deletes it)"),
+        );
+    }
     let Some(path) = bus_rule_path(harness, scope)? else {
         return install_settings_only(
             harness,
@@ -377,12 +415,15 @@ fn nudge_spec(harness: Harness) -> &'static Spec {
     host(harness).and_then(|h| h.nudge).unwrap_or(&NUDGE)
 }
 
-fn specs(harness: Harness) -> impl Iterator<Item = &'static Spec> {
+fn specs(harness: Harness) -> Box<dyn Iterator<Item = &'static Spec>> {
+    if harness == Harness::Antigravity {
+        return Box::new(AGY_SPECS.iter());
+    }
     let edit = host(harness).and_then(|h| h.edit);
-    SPECS.iter().map(move |spec| match edit {
+    Box::new(SPECS.iter().map(move |spec| match edit {
         Some(edit) if spec.name == HookName::Edit => edit,
         _ => spec,
-    })
+    }))
 }
 
 // ───────────────────────────── settings file ─────────────────────────────
@@ -394,6 +435,7 @@ struct Host {
     /// under a project).
     config_var: &'static str,
     dir: &'static str,
+    project_dir: &'static str,
     /// The file the hook entries live in.
     settings: &'static str,
     /// The Edit hook's entry where it differs from [`SPECS`]'.
@@ -418,6 +460,8 @@ enum BusNeeds {
     Hook,
     /// The sandbox denies the socket: a rule lets the agent verbs out ([`bus_rule`]).
     Rule,
+    /// Antigravity `PreInvocation` + `Stop` mail delivery (`cv-bus` in `hooks.json`).
+    Inbox,
 }
 
 /// The one per-harness table of `cv hooks`: `None` for a harness with no verified hook contract.
@@ -427,6 +471,7 @@ fn host(h: Harness) -> Option<Host> {
             harness: h,
             config_var: "CLAUDE_CONFIG_DIR",
             dir: ".claude",
+            project_dir: ".claude",
             settings: "settings.json",
             edit: None,
             nudge: None,
@@ -440,6 +485,7 @@ fn host(h: Harness) -> Option<Host> {
             harness: h,
             config_var: "CODEX_HOME",
             dir: ".codex",
+            project_dir: ".codex",
             settings: "hooks.json",
             edit: Some(&CODEX_EDIT),
             nudge: Some(&CODEX_NUDGE),
@@ -449,10 +495,23 @@ fn host(h: Harness) -> Option<Host> {
             retired_guard: true,
             bus: BusNeeds::Rule,
         }),
+        Harness::Antigravity => Some(Host {
+            harness: h,
+            config_var: "GEMINI_CONFIG_DIR",
+            dir: ".gemini/config",
+            project_dir: ".agents",
+            settings: "hooks.json",
+            edit: None,
+            nudge: None,
+            trust: false,
+            policy: false,
+            receipts: false,
+            retired_guard: false,
+            bus: BusNeeds::Inbox,
+        }),
         Harness::Grok
         | Harness::OpenCode
         | Harness::Gemini
-        | Harness::Antigravity
         | Harness::Hermes
         | Harness::OpenClaw
         | Harness::Cursor
@@ -503,7 +562,7 @@ fn paths(harness: Harness, scope: Scope) -> Result<(PathBuf, PathBuf)> {
             .with_context(|| format!("no home directory: cannot locate ~/{}", host.dir))?,
         Scope::Project => std::env::current_dir()
             .context("reading the current directory")?
-            .join(host.dir),
+            .join(host.project_dir),
     };
     Ok((dir.join(host.settings), dir.join("skills").join("cv").join("SKILL.md")))
 }
@@ -743,45 +802,113 @@ fn handler_for(harness: Harness, exe: &str, spec: &Spec) -> Value {
     Value::Object(h)
 }
 
-/// Strip every handler of ours from `settings.hooks`, dropping groups and events left empty.
+const AGY_LIFECYCLE_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PostInvocation",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+];
+
+fn agy_event_is_grouped(event: &str) -> bool {
+    matches!(event, "PreToolUse" | "PostToolUse")
+}
+
+fn hint_spec(harness: Harness) -> &'static Spec {
+    if harness == Harness::Antigravity {
+        &AGY_SPECS[0]
+    } else {
+        &HINT
+    }
+}
+
+/// Strip every handler of ours from `settings`, dropping groups and events left empty.
 fn strip_ours(settings: &mut Value) {
     strip_where(settings, |_| true);
 }
 
-/// Strip our handlers whose hook `selected` picks, dropping groups and events left empty.
+/// Strip our handlers whose hook `selected` picks, in either Claude/Codex (`settings.hooks`)
+/// or Antigravity (top-level named hook objects) layout.
 fn strip_where(settings: &mut Value, selected: impl Fn(HookName) -> bool) {
-    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return;
-    };
-    for ev in SPECS
-        .iter()
-        .chain(RECEIPTS.iter())
-        .chain([&RETIRED, &HINT, &NUDGE, &BUS])
-        .map(|s| s.event)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        if let Some(groups) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
-            for g in groups.iter_mut() {
-                if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
-                    hs.retain(|h| !ours(h).is_some_and(&selected));
+    if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
+        for ev in SPECS
+            .iter()
+            .chain(RECEIPTS.iter())
+            .chain([&RETIRED, &HINT, &NUDGE, &BUS])
+            .map(|s| s.event)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if let Some(groups) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
+                for g in groups.iter_mut() {
+                    if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                        hs.retain(|h| !ours(h).is_some_and(&selected));
+                    }
+                }
+                groups.retain(|g| {
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hs| !hs.is_empty())
+                });
+                if groups.is_empty() {
+                    hooks.remove(ev);
                 }
             }
-            groups.retain(|g| {
-                g.get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|hs| !hs.is_empty())
-            });
-            if groups.is_empty() {
-                hooks.remove(ev);
-            }
+        }
+        if hooks.is_empty() {
+            settings.as_object_mut().map(|o| o.remove("hooks"));
         }
     }
-    if hooks.is_empty() {
-        settings.as_object_mut().map(|o| o.remove("hooks"));
+
+    // Antigravity `hooks.json` layout: top-level named hook objects (`"cv-bus"`, `"cv-hint"`, ...).
+    let Some(top) = settings.as_object_mut() else {
+        return;
+    };
+    let mut empty_top_keys = Vec::new();
+    for (top_key, entry) in top.iter_mut() {
+        if top_key == "hooks" {
+            continue;
+        }
+        let Some(entry_obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let mut stripped_any = false;
+        for &ev in AGY_LIFECYCLE_EVENTS {
+            let Some(arr) = entry_obj.get_mut(ev).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before_len = arr.len();
+            if agy_event_is_grouped(ev) {
+                for g in arr.iter_mut() {
+                    if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                        let h_before = hs.len();
+                        hs.retain(|h| !ours(h).is_some_and(&selected));
+                        stripped_any |= hs.len() < h_before;
+                    }
+                }
+                arr.retain(|g| {
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hs| !hs.is_empty())
+                });
+            } else {
+                arr.retain(|h| !ours(h).is_some_and(&selected));
+                stripped_any |= arr.len() < before_len;
+            }
+            if arr.is_empty() {
+                entry_obj.remove(ev);
+            }
+        }
+        if stripped_any && !AGY_LIFECYCLE_EVENTS.iter().any(|ev| entry_obj.contains_key(*ev)) {
+            empty_top_keys.push(top_key.clone());
+        }
+    }
+    for k in empty_top_keys {
+        top.remove(&k);
     }
 }
 
-/// Replace our handlers matching `strip` with one group per spec in `add` under its event.
+/// Replace our handlers matching `strip` with the entries in `add` under each spec's event.
 fn with_specs<'a>(
     harness: Harness,
     mut settings: Value,
@@ -791,6 +918,34 @@ fn with_specs<'a>(
 ) -> Value {
     strip_where(&mut settings, strip);
     let obj = settings.as_object_mut().expect("settings is an object");
+    if harness == Harness::Antigravity {
+        for spec in add {
+            let key = format!("cv-{}", spec.name.as_str());
+            let named = obj.entry(key).or_insert_with(|| json!({"enabled": true}));
+            if !named.is_object() {
+                *named = json!({"enabled": true});
+            }
+            let named_obj = named.as_object_mut().expect("object");
+            named_obj.entry("enabled").or_insert_with(|| json!(true));
+            let arr = named_obj.entry(spec.event).or_insert_with(|| json!([]));
+            if !arr.is_array() {
+                *arr = json!([]);
+            }
+            let list = arr.as_array_mut().expect("array");
+            let handler = handler_for(harness, exe, spec);
+            if agy_event_is_grouped(spec.event) {
+                let mut group = Map::new();
+                if let Some(m) = spec.matcher {
+                    group.insert("matcher".into(), json!(m));
+                }
+                group.insert("hooks".into(), json!([handler]));
+                list.push(Value::Object(group));
+            } else {
+                list.push(handler);
+            }
+        }
+        return settings;
+    }
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     if !hooks.is_object() {
         *hooks = json!({});
@@ -818,15 +973,20 @@ fn with_ours(harness: Harness, settings: Value, exe: &str) -> Value {
 
 fn with_ours_opts(harness: Harness, settings: Value, exe: &str, include_hint: bool) -> Value {
     // Opt-in entries are not part of the standard set; a reinstall keeps them.
+    // On Antigravity, `HookName::Bus` is part of `AGY_SPECS`, so reinstall refreshes it in place.
     with_specs(
         harness,
         settings,
         exe,
-        |n| {
-            !matches!(
-                n,
-                HookName::Retired | HookName::Receipt | HookName::Nudge | HookName::Bus
-            )
+        move |n| {
+            if harness == Harness::Antigravity {
+                matches!(n, HookName::Hint | HookName::Bus)
+            } else {
+                !matches!(
+                    n,
+                    HookName::Retired | HookName::Receipt | HookName::Nudge | HookName::Bus
+                )
+            }
         },
         specs(harness).filter(|s| include_hint || s.name != HookName::Hint),
     )
@@ -847,6 +1007,9 @@ fn with_single_spec(harness: Harness, settings: Value, exe: &str, spec: &Spec) -
 }
 
 fn opt_in_specs(harness: Harness) -> Vec<(&'static Spec, &'static str)> {
+    if harness == Harness::Antigravity {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if host(harness).is_some_and(|h| h.retired_guard) {
         out.push((&RETIRED, "--retired"));
@@ -868,23 +1031,59 @@ fn present_specs<'a>(
     specs_iter: impl Iterator<Item = &'a Spec>,
     settings: &Value,
 ) -> HashMap<(&'static str, Option<&'static str>, HookName), String> {
+    let specs_vec: Vec<&'a Spec> = specs_iter.collect();
     let mut found = HashMap::new();
-    let Some(hooks) = settings.get("hooks").and_then(Value::as_object) else {
-        return found;
-    };
-    for spec in specs_iter {
-        let Some(groups) = hooks.get(spec.event).and_then(Value::as_array) else {
-            continue;
-        };
-        for g in groups {
-            let matcher = g.get("matcher").and_then(Value::as_str);
-            if matcher != spec.matcher {
+    if let Some(hooks) = settings.get("hooks").and_then(Value::as_object) {
+        for &spec in &specs_vec {
+            let Some(groups) = hooks.get(spec.event).and_then(Value::as_array) else {
+                continue;
+            };
+            for g in groups {
+                let matcher = g.get("matcher").and_then(Value::as_str);
+                if matcher != spec.matcher {
+                    continue;
+                }
+                for h in g.get("hooks").and_then(Value::as_array).into_iter().flatten() {
+                    if ours(h) == Some(spec.name) {
+                        let cmd = h.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                        found.insert((spec.event, spec.matcher, spec.name), cmd);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(top) = settings.as_object() {
+        for (top_key, entry) in top {
+            if top_key == "hooks" {
                 continue;
             }
-            for h in g.get("hooks").and_then(Value::as_array).into_iter().flatten() {
-                if ours(h) == Some(spec.name) {
-                    let cmd = h.get("command").and_then(Value::as_str).unwrap_or("").to_string();
-                    found.insert((spec.event, spec.matcher, spec.name), cmd);
+            let Some(entry_obj) = entry.as_object() else {
+                continue;
+            };
+            for &spec in &specs_vec {
+                let Some(arr) = entry_obj.get(spec.event).and_then(Value::as_array) else {
+                    continue;
+                };
+                if agy_event_is_grouped(spec.event) {
+                    for g in arr {
+                        let matcher = g.get("matcher").and_then(Value::as_str);
+                        if matcher != spec.matcher {
+                            continue;
+                        }
+                        for h in g.get("hooks").and_then(Value::as_array).into_iter().flatten() {
+                            if ours(h) == Some(spec.name) {
+                                let cmd = h.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                                found.insert((spec.event, spec.matcher, spec.name), cmd);
+                            }
+                        }
+                    }
+                } else if spec.matcher.is_none() {
+                    for h in arr {
+                        if ours(h) == Some(spec.name) {
+                            let cmd = h.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                            found.insert((spec.event, spec.matcher, spec.name), cmd);
+                        }
+                    }
                 }
             }
         }
@@ -892,31 +1091,53 @@ fn present_specs<'a>(
     found
 }
 
-/// Which of our standard six entries are present in `settings`, by `(event, matcher, name)`.
+/// Which of our standard entries are present in `settings`, by `(event, matcher, name)`.
 fn present(harness: Harness, settings: &Value) -> HashMap<(&'static str, Option<&'static str>, HookName), String> {
     present_specs(specs(harness), settings)
 }
 
-/// Count every handler of ours in `settings.hooks` (standard six, opt-in `retired`/`receipt`, and
-/// any `PostToolUse` `edit`/`receipt` entries).
+/// Count every handler of ours in `settings` (either `settings.hooks` or Antigravity top-level objects).
 fn total_ours_entries(settings: &Value) -> usize {
-    let Some(hooks) = settings.get("hooks").and_then(Value::as_object) else {
-        return 0;
-    };
-    hooks
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|g| g.get("hooks").and_then(Value::as_array))
-        .flatten()
-        .filter(|h| ours(h).is_some())
-        .count()
+    let in_hooks = settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .map_or(0, |hooks| {
+            hooks
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+                .flatten()
+                .filter(|h| ours(h).is_some())
+                .count()
+        });
+    let in_top = settings.as_object().map_or(0, |top| {
+        top.iter()
+            .filter(|(k, _)| k.as_str() != "hooks")
+            .filter_map(|(_, v)| v.as_object())
+            .flat_map(|obj| {
+                AGY_LIFECYCLE_EVENTS.iter().filter_map(move |&ev| {
+                    let arr = obj.get(ev)?.as_array()?;
+                    Some(if agy_event_is_grouped(ev) {
+                        arr.iter()
+                            .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+                            .flatten()
+                            .filter(|h| ours(h).is_some())
+                            .count()
+                    } else {
+                        arr.iter().filter(|h| ours(h).is_some()).count()
+                    })
+                })
+            })
+            .sum::<usize>()
+    });
+    in_hooks + in_top
 }
 
 fn hook_harness(harness: &str) -> Result<Harness> {
     match Harness::parse(harness).filter(|h| host(*h).is_some()) {
         Some(h) => Ok(h),
-        None => bail!("`cv hooks` supports verified Claude Code (`claude`) and Codex (`codex`) hooks; {harness:?} has no verified hook contract"),
+        None => bail!("`cv hooks` supports verified Claude Code (`claude`), Codex (`codex`), and Antigravity (`antigravity`/`agy`) hooks; {harness:?} has no verified hook contract"),
     }
 }
 
@@ -1079,6 +1300,9 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
         } => {
             let harness = hook_harness(&harness)?;
             if hint || nudge {
+                if nudge && harness == Harness::Antigravity {
+                    bail!("`--nudge` uses PreToolUse `additionalContext`, which Antigravity does not expose");
+                }
                 let mut labels = Vec::new();
                 if hint {
                     labels.push("the verb-map hint (SessionStart)");
@@ -1092,7 +1316,7 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                     scope,
                     |mut s, exe| {
                         if hint {
-                            s = with_single_spec(harness, s, exe, &HINT);
+                            s = with_single_spec(harness, s, exe, hint_spec(harness));
                         }
                         if nudge {
                             s = with_single_spec(harness, s, exe, nudge_spec(harness));
@@ -1107,7 +1331,7 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
             let (settings_path, skill_path) = paths(harness, scope)?;
             let exe = this_exe()?;
             let before = read_settings(&settings_path)?;
-            let entry_count = if no_hint { SPECS.len() - 1 } else { SPECS.len() };
+            let entry_count = specs(harness).filter(|s| !no_hint || s.name != HookName::Hint).count();
             let after = with_ours_opts(harness, before.clone(), &exe, !no_hint);
             let mut changed = Vec::new();
             if after != before {
@@ -1713,24 +1937,49 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
         Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if v.is_object() => v,
             Ok(_) => {
-                invalid_frame(name, None);
+                if harness == Harness::Antigravity {
+                    println!("{{}}");
+                } else {
+                    invalid_frame(name, None);
+                }
                 return Ok(());
             }
             Err(e) => {
-                invalid_frame(name, Some(&e));
+                if harness == Harness::Antigravity {
+                    println!("{{}}");
+                } else {
+                    invalid_frame(name, Some(&e));
+                }
                 return Ok(());
             }
         },
         None => {
-            invalid_frame(name, None);
+            if harness == Harness::Antigravity {
+                println!("{{}}");
+            } else {
+                invalid_frame(name, None);
+            }
             return Ok(());
         }
     };
     if name == HookName::Hint {
-        println!("{}", context("SessionStart", VERB_HINT.to_string()));
+        if harness == Harness::Antigravity {
+            println!(
+                "{}",
+                json!({"injectSteps": [{"systemMessage": {"systemMessage": VERB_HINT}}]})
+            );
+        } else {
+            println!("{}", context("SessionStart", VERB_HINT.to_string()));
+        }
         return Ok(());
     }
     if name == HookName::Bus {
+        if harness == Harness::Antigravity {
+            if super::bus::hook_antigravity(&payload).is_err() {
+                println!("{{}}");
+            }
+            return Ok(());
+        }
         // A note that cannot be written costs the agent a `--as`, never its command.
         if bus_needs(harness) == Some(BusNeeds::Hook) {
             let _ = super::bus::hook(&payload);
@@ -2694,6 +2943,57 @@ mod tests {
     fn skill_fits_in_agent_context() {
         // #tooth: front matter and blank lines count too.
         assert!(SKILL.lines().count() < 80);
+    }
+
+    #[test]
+    fn antigravity_hooks_json_installs_bus_and_hint_and_preserves_user_hooks() {
+        let theirs = json!({
+            "post-compact-reminder": {
+                "enabled": true,
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": "python3 /Users/ember/.gemini/config/post_compact_reminder.py",
+                        "timeout": 5
+                    }
+                ]
+            }
+        });
+        let exe = "/opt/cv/bin/cv";
+        let bus_only = with_specs(
+            Harness::Antigravity,
+            theirs.clone(),
+            exe,
+            |n| n == HookName::Bus,
+            &AGY_BUS_SPECS,
+        );
+        assert_eq!(
+            bus_only["cv-bus"]["PreInvocation"][0]["command"],
+            "/opt/cv/bin/cv hook bus --harness antigravity"
+        );
+        assert_eq!(
+            bus_only["cv-bus"]["Stop"][0]["command"],
+            "/opt/cv/bin/cv hook bus --harness antigravity"
+        );
+        assert_eq!(bus_only["post-compact-reminder"], theirs["post-compact-reminder"]);
+
+        let full = with_ours(Harness::Antigravity, bus_only.clone(), exe);
+        assert_eq!(full, with_ours(Harness::Antigravity, full.clone(), exe), "idempotent");
+        assert_eq!(present(Harness::Antigravity, &full).len(), AGY_SPECS.len());
+        assert_eq!(total_ours_entries(&full), AGY_SPECS.len());
+        assert_eq!(
+            full["cv-hint"]["SessionStart"][0]["command"],
+            "/opt/cv/bin/cv hook hint --harness antigravity"
+        );
+
+        let mut no_bus = full.clone();
+        strip_where(&mut no_bus, |n| n == HookName::Bus);
+        assert!(no_bus.get("cv-bus").is_none());
+        assert!(no_bus.get("cv-hint").is_some());
+
+        let mut stripped = full;
+        strip_ours(&mut stripped);
+        assert_eq!(stripped, theirs, "strip_ours leaves user hooks untouched");
     }
 
     #[test]

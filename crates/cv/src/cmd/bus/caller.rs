@@ -303,6 +303,8 @@ pub(super) struct Caller {
     known: Option<Known>,
     /// The session's transcript, where it is known.
     transcript: Option<PathBuf>,
+    /// When the caller is an Antigravity sub-agent, its parent conversation's transcript.
+    parent_transcript: Option<PathBuf>,
     bus: PathBuf,
 }
 
@@ -351,13 +353,15 @@ impl Caller {
             kind: found.kind,
             known: None,
             transcript: None,
+            parent_transcript: None,
             bus,
         };
         caller.known = match caller.kind {
-            Kind::Codex | Kind::Antigravity => caller.session.clone().map(|session| Known {
+            Kind::Codex => caller.session.clone().map(|session| Known {
                 session: Some(session),
                 agent: None,
             }),
+            Kind::Antigravity => caller.known_antigravity(),
             Kind::Claude => caller.known_claude(&chain)?,
             // A person's shell is that person. A harness that says nothing of its sessions is not
             // known to hold one agent.
@@ -367,6 +371,31 @@ impl Caller {
             }),
         };
         Ok(caller)
+    }
+
+    fn known_antigravity(&mut self) -> Option<Known> {
+        let session = self.session.clone()?;
+        let id = session.strip_prefix("antigravity:")?.to_owned();
+        let app_override = cv_core::env::var_os("ANTIGRAVITY_APP_DATA_DIR")
+            .or_else(|| cv_core::env::var_os("JETSKI_APP_DATA_DIR"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if let Some((own, parent)) =
+            cv_core::harness::antigravity::locate_live_transcript(&id, app_override.as_deref())
+        {
+            self.transcript = Some(own);
+            if let Some((_, parent_transcript)) = parent {
+                self.parent_transcript = Some(parent_transcript);
+                return Some(Known {
+                    session: Some(session),
+                    agent: Some(id),
+                });
+            }
+        }
+        Some(Known {
+            session: Some(session),
+            agent: None,
+        })
     }
 
     fn known_claude(&mut self, chain: &[Hop]) -> Result<Option<Known>> {
@@ -549,6 +578,14 @@ impl Caller {
     fn watch(&self) -> Option<TurnWatch> {
         let known = self.known.as_ref()?;
         let transcript = self.transcript.clone()?;
+        if self.kind == Kind::Antigravity {
+            let parent = known
+                .agent
+                .as_ref()
+                .zip(self.parent_transcript.clone())
+                .map(|(agent, parent_path)| (agent.clone(), parent_path));
+            return Some(TurnWatch::from_tail(Harness::Antigravity, transcript, parent));
+        }
         let (harness, id) = self.session.as_deref()?.split_once(':')?;
         let harness = Harness::parse(harness)?;
         let Some(agent) = &known.agent else {
@@ -629,6 +666,88 @@ pub(crate) fn hook(payload: &serde_json::Value) -> Result<()> {
         return Ok(());
     };
     calls::note(&bus, (claude.pid, started), payload, now_ms())
+}
+
+/// Active `Joined` records for an Antigravity `conversation_id`, backfilling a missing `TurnWatch`
+/// in place so sessions that joined before `TurnWatch` support gain live turn tracking immediately.
+pub(crate) fn antigravity_joined_for_hook(
+    conv_id: &str,
+    transcript_hint: Option<&std::path::Path>,
+) -> Result<Vec<Joined>> {
+    if conv_id.is_empty() || cv_core::env::frozen() {
+        return Ok(Vec::new());
+    }
+    let bus = bus_dir()?;
+    if !bus.join("place.sock").exists() {
+        return Ok(Vec::new());
+    }
+    let target_session = format!("antigravity:{conv_id}");
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    if let Some(agy) = ancestors().into_iter().find(|hop| hop.harness() == Some(Kind::Antigravity)) {
+        if let Some(started) = cv_core::state::tables::proc_start_time_of(agy.pid) {
+            let f = joined::file(&bus, agy.pid, started);
+            if f.exists() {
+                candidate_files.push(f);
+            }
+        }
+    }
+    if candidate_files.is_empty() {
+        for (file, pid, started) in joined::files(&bus) {
+            if runs(pid, started) {
+                candidate_files.push(file);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut resolved_watch: Option<Option<(TurnWatch, Option<String>)>> = None;
+    for file in candidate_files {
+        let entries = joined::read(&file)?;
+        let matching: Vec<&Joined> = entries
+            .iter()
+            .filter(|e| e.session.as_deref() == Some(target_session.as_str()))
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let needs_backfill = matching.iter().any(|e| e.watch.is_none());
+        if needs_backfill {
+            let watch_info = resolved_watch.get_or_insert_with(|| {
+                let app_override = cv_core::env::var_os("ANTIGRAVITY_APP_DATA_DIR")
+                    .or_else(|| cv_core::env::var_os("JETSKI_APP_DATA_DIR"))
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let located =
+                    cv_core::harness::antigravity::locate_live_transcript(conv_id, app_override.as_deref())
+                        .or_else(|| transcript_hint.filter(|p| p.is_file()).map(|p| (p.to_path_buf(), None)));
+                let (own, parent) = located?;
+                let sub_agent = parent.as_ref().map(|_| conv_id.to_owned());
+                let parent_pair = parent.map(|(_, p_path)| (conv_id.to_owned(), p_path));
+                Some((TurnWatch::from_tail(Harness::Antigravity, own, parent_pair), sub_agent))
+            });
+            if let Some((watch, sub_agent)) = watch_info.clone() {
+                let updated = joined::change(&bus, &file, |all| {
+                    let mut matched = Vec::new();
+                    for entry in all.iter_mut() {
+                        if entry.session.as_deref() == Some(target_session.as_str()) {
+                            if entry.watch.is_none() {
+                                entry.watch = Some(watch.clone());
+                            }
+                            if entry.agent.is_none() && sub_agent.is_some() {
+                                entry.agent = sub_agent.clone();
+                            }
+                            matched.push(entry.clone());
+                        }
+                    }
+                    Ok(matched)
+                })?;
+                out.extend(updated);
+                continue;
+            }
+        }
+        out.extend(matching.into_iter().cloned());
+    }
+    Ok(out)
 }
 
 pub(super) fn bus_dir() -> Result<PathBuf> {
@@ -1017,6 +1136,7 @@ mod tests {
             kind: Kind::Claude,
             known: Some(known(&format!("claude:{session}"), agent)),
             transcript: Some(dir.join(format!("{session}.jsonl"))),
+            parent_transcript: None,
             bus: dir.clone(),
         };
         let sub = Joined {
@@ -1085,6 +1205,7 @@ mod tests {
             kind: Kind::Claude,
             known: Some(known(s, None)),
             transcript: None,
+            parent_transcript: None,
             bus: bus.clone(),
         };
         let all = vec![

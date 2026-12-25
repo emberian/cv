@@ -1958,3 +1958,138 @@ fn caution(me: &str, to: &str, recipient: Option<AgentState>, waker: Option<&Wak
 
 #[cfg(test)]
 mod tests;
+
+/// `cv hook bus --harness antigravity` (`PreInvocation`, `SessionStart`, `Stop`):
+/// drains unread `cv bus` mail for an Antigravity conversation that joined the bus and emits
+/// Antigravity's protojson hook result (`injectSteps` on `PreInvocation`/`SessionStart`,
+/// `{"decision":"continue","reason":...}` on `Stop` when direct mail or an open ask arrived),
+/// marking messages read only after stdout flushes. Prints `{}` when nothing needs injection.
+pub(crate) fn hook_antigravity(payload: &Value) -> Result<()> {
+    let emit_empty = || -> Result<()> {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{{}}")?;
+        out.flush()?;
+        Ok(())
+    };
+
+    let conv_id = payload
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if conv_id.is_empty() {
+        return emit_empty();
+    }
+    let event_name = payload
+        .get("hookEventName")
+        .and_then(Value::as_str)
+        .unwrap_or("PreInvocation");
+    if !matches!(event_name, "PreInvocation" | "SessionStart" | "Stop") {
+        return emit_empty();
+    }
+    if event_name == "Stop" {
+        if let Some(reason) = payload.get("terminationReason").and_then(Value::as_str) {
+            if !reason.is_empty() && reason != "NO_TOOL_CALL" {
+                return emit_empty();
+            }
+        }
+        if payload.get("executionNum").and_then(Value::as_i64).unwrap_or(0) >= 4 {
+            return emit_empty();
+        }
+    }
+
+    let transcript_hint = payload
+        .get("transcriptPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let entries = match caller::antigravity_joined_for_hook(conv_id, transcript_hint) {
+        Ok(entries) if !entries.is_empty() => entries,
+        _ => return emit_empty(),
+    };
+
+    let Ok(mut link) = connect() else {
+        return emit_empty();
+    };
+    let db = link.db().map(str::to_owned);
+    let active_entries: Vec<Joined> = entries
+        .into_iter()
+        .filter(|e| db.as_deref().is_none_or(|d| e.actor.db == d))
+        .collect();
+    if active_entries.is_empty() {
+        return emit_empty();
+    }
+
+    let direct_only = event_name == "Stop";
+    let multi_channel = active_entries.len() > 1;
+    let mut sections: Vec<String> = Vec::new();
+    let mut pending_acks: Vec<(Actor, i64, bool)> = Vec::new();
+
+    for entry in &active_entries {
+        let Ok(mail) = unread(&mut link, &entry.actor, direct_only) else {
+            continue;
+        };
+        let Some(last) = mail.messages.last() else {
+            continue;
+        };
+        let suffix = if multi_channel {
+            format!(" --channel {}", entry.actor.channel)
+        } else {
+            String::new()
+        };
+        let mut section = format!(
+            "[cv bus — channel `{}` → `{}`]\n",
+            clean(&entry.actor.channel),
+            clean(&entry.actor.name)
+        );
+        for m in &mail.messages {
+            section += &message(m, &suffix);
+        }
+        if mail.more {
+            section += &format!("More is unread: cv bus inbox{suffix}\n");
+        }
+        sections.push(section.trim_end().to_owned());
+        pending_acks.push((entry.actor.clone(), last.seq, mail.direct));
+    }
+
+    if sections.is_empty() {
+        return emit_empty();
+    }
+
+    let text = sections.join("\n\n");
+    let response = if event_name == "Stop" {
+        json!({
+            "decision": "continue",
+            "reason": text,
+        })
+    } else {
+        json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": text,
+                    }
+                }
+            ]
+        })
+    };
+
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{response}")?;
+        out.flush()?;
+    }
+
+    for (actor, through, direct) in pending_acks {
+        let _ = ask_hub(
+            &mut link,
+            Op::Ack {
+                actor,
+                through,
+                direct_only: direct,
+                heard: None,
+            },
+        );
+    }
+    Ok(())
+}
