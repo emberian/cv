@@ -24,7 +24,8 @@ const IDLE_MAX: Duration = Duration::from_secs(60);
 /// A peer that does not take its answer for this long is closed.
 const WRITE_MAX: Duration = Duration::from_secs(10);
 
-pub(super) fn bus_dir() -> Result<PathBuf> {
+/// The private directory holding `bus.db`, `hub.sock`, `place.sock` and the spool.
+pub fn bus_dir() -> Result<PathBuf> {
     Ok(crate::env::Env::current()
         .cv_home()
         .context("neither CLUSTERVISION_HOME nor HOME is set")?

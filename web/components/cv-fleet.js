@@ -428,6 +428,8 @@ class CvFleet extends HTMLElement {
         <button type="button" class="mini-btn" data-fleet-connect>reconnect</button>
         <button type="button" class="mini-btn" data-fleet-pause aria-pressed="false">⏸ pause</button>
         <button type="button" class="mini-btn" data-fleet-refresh title="Poll now">⟳</button>
+        <a class="mini-btn" data-fleet-bus href="/bus" title="Open live cv bus cockpit">🚌 bus</a>
+        <a class="mini-btn" data-fleet-inbox href="/inbox" title="Open cv task inbox">📥 inbox</a>
         <span class="fleet-stamp muted">—</span>
         <span class="fleet-ver muted" title="server version" hidden></span>
       </div>
@@ -471,6 +473,10 @@ class CvFleet extends HTMLElement {
       pauseEl.textContent = this._paused ? "▶ resume" : "⏸ pause";
       pauseEl.setAttribute("aria-pressed", String(this._paused));
     }
+    const busLink = this.querySelector("[data-fleet-bus]");
+    if (busLink) busLink.href = this._endpoint("/bus").href;
+    const inboxLink = this.querySelector("[data-fleet-inbox]");
+    if (inboxLink) inboxLink.href = this._endpoint("/inbox").href;
   }
 
   // ---- offline view ------------------------------------------------------

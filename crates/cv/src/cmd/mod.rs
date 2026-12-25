@@ -25,6 +25,7 @@ pub(crate) mod retire;
 pub(crate) mod schema;
 pub(crate) mod search;
 pub(crate) mod serve;
+pub(crate) mod serve_bus;
 pub(crate) mod serve_tasks;
 pub(crate) mod session_reports;
 pub(crate) mod share;

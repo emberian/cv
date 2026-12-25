@@ -174,6 +174,63 @@ impl Bus {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Read the newest messages from a local `bus.db` without opening a write transaction or
+    /// creating the file. `limit` is clamped to `1..=500`.
+    pub fn recent_messages(
+        path: &Path,
+        channel: Option<&str>,
+        since_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<BusMessageRow>, BusError> {
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(c) => c,
+            Err(rusqlite::Error::SqliteFailure(err, _)) if err.code == rusqlite::ErrorCode::CannotOpen => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        match conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
+            0 => return Ok(Vec::new()),
+            SCHEMA_VERSION => {}
+            found => return Err(BusError::Version { found }),
+        }
+        let capped = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT seq, at, channel, kind, sender, recipient, re, body, session, said_at, ask_state
+               FROM messages
+              WHERE (?1 IS NULL OR channel = ?1)
+                AND (?2 IS NULL OR seq > ?2)
+              ORDER BY seq DESC
+              LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![channel, since_seq, capped], |r| {
+                let kind_str: String = r.get(3)?;
+                Ok(BusMessageRow {
+                    channel: r.get(2)?,
+                    message: Message {
+                        seq: r.get(0)?,
+                        at: r.get(1)?,
+                        kind: kind_from(&kind_str),
+                        from: r.get(4)?,
+                        to: r.get(5)?,
+                        re: r.get(6)?,
+                        body: r.get(7)?,
+                        session: r.get(8)?,
+                        said_at: r.get(9)?,
+                    },
+                    ask_state: r.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn init(mut conn: Connection) -> Result<Self, BusError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;

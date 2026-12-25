@@ -24,4 +24,6 @@ mod tests;
 mod wire;
 
 pub use model::*;
+#[cfg(unix)]
+pub use serve::bus_dir;
 pub use store::{Applied, Bus, BusError};

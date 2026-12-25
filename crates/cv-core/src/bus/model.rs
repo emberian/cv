@@ -509,3 +509,13 @@ pub struct OpenAsk {
     pub at: i64,
     pub body: String,
 }
+
+/// One message as stored on the hub, with its channel and question state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusMessageRow {
+    pub channel: String,
+    #[serde(flatten)]
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_state: Option<String>,
+}

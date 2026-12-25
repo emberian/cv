@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
 - A transcript that makes cv itself fail no longer ends `cv index`: it is named with the reason and left alone until it changes.

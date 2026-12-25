@@ -465,10 +465,10 @@ fn run(
     let hub_tag = if hub { ", hub at /api/hub/*" } else { "" };
     match &web_root {
         Some(dir) => eprintln!(
-            "cv serve on http://{host}:{port} — dashboard at /, inbox at /inbox, API at /api/*{hub_tag} (web root {})",
+            "cv serve on http://{host}:{port} — dashboard at /, bus at /bus, inbox at /inbox, API at /api/*{hub_tag} (web root {})",
             dir.display()
         ),
-        None => eprintln!("cv serve on http://{host}:{port} — inbox at /, API at /api/*{hub_tag} (no --web)"),
+        None => eprintln!("cv serve on http://{host}:{port} — inbox at /, bus at /bus, API at /api/*{hub_tag} (no --web)"),
     }
     let display_host = if is_loopback_host(host) || host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
@@ -620,6 +620,8 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
     let post = method == "POST";
     let put = method == "PUT";
     let is_task_post = post && matches!(parts.as_slice(), ["api", "task", _, _]);
+    let is_bus_post = post && matches!(parts.as_slice(), ["api", "bus", "say" | "ask" | "reply"]);
+    let is_write_post = is_task_post || is_bus_post;
     let is_hub_admin = post
         && matches!(
             parts.as_slice(),
@@ -638,14 +640,18 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
                 ))
             || (put && matches!(parts.as_slice(), ["api", "hub", "packs", _])));
 
-    // GET reads anything; POST is an inbox write (`/api/task/<id>/<verb>`) or (when hub mode is
-    // enabled) a Fleet Hub replication write (`/api/hub/*`, plus `PUT /api/hub/packs/<id>`).
-    if !(method == "GET" || is_task_post || is_hub_write) {
+    // GET reads anything; POST is an inbox/bus write (`/api/task/<id>/<verb>`, `/api/bus/<verb>`)
+    // or (when hub mode is enabled) a Fleet Hub replication write (`/api/hub/*`, plus `PUT /api/hub/packs/<id>`).
+    if !(method == "GET" || is_write_post || is_hub_write) {
         request.respond(json_response(405, &json!({"error": "method not allowed"}), cors, &[]));
         return;
     }
 
     if !is_api {
+        if matches!(parts.as_slice(), ["bus"] | ["bus.html"]) {
+            request.respond(bus_response());
+            return;
+        }
         // The inbox page: at `/inbox` always, and at `/` when no dashboard is being hosted.
         let page = matches!(parts.as_slice(), ["inbox"] | ["inbox.html"])
             || (ctx.web_root.is_none() && matches!(parts.as_slice(), [] | ["index.html"]));
@@ -702,7 +708,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
         } else {
             false
         }
-    } else if is_task_post {
+    } else if is_write_post {
         auth.task_writer
             .as_ref()
             .is_some_and(|secret| bearer_token.is_some_and(|provided| token_matches(provided, secret)))
@@ -713,7 +719,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
             .any(|secret| bearer_token.is_some_and(|provided| token_matches(provided, secret)))
     };
     let cookie_ok = !is_hub_write
-        && !is_task_post
+        && !is_write_post
         && auth.reader.is_some()
         && authorization.is_none()
         && same_origin
@@ -728,7 +734,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
     if local && is_hub_write {
         hub_grant = Some(HubWriteGrant::AdminBootstrap);
     }
-    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write && !is_task_post))
+    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write && !is_write_post))
     {
         request.respond(json_response(
             401,
@@ -759,7 +765,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
         }
         return;
     }
-    if !is_hub_write && !is_task_post && auth.restricted() {
+    if !is_hub_write && !is_write_post && auth.restricted() {
         if parts.as_slice() == ["api", "stream"] {
             if q.raw("lanes").is_some() || q.raw("files").is_some() {
                 let mut response = Response::bytes(
@@ -859,6 +865,14 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
                 }
             }
         }
+    }
+
+    if let Some((status, v)) = super::serve_bus::route(post, &parts, &q, &body, ctx.default_who.as_deref()) {
+        if post && status < 400 {
+            ctx.stream.bump(&["bus"]);
+        }
+        request.respond(json_response(status, &v, cors, &[("Cache-Control", "no-store".into())]));
+        return;
     }
 
     match serve_tasks::route(post, &parts, &q, &body, ctx.default_who.as_deref()) {
@@ -1586,8 +1600,16 @@ fn content_type_for(path: &Path) -> &'static str {
 /// person click an agent's decision through (clickjacking). `X-Frame-Options` covers browsers
 /// that predate `frame-ancestors`. `nosniff` keeps a served file from being run as another type.
 fn inbox_response() -> Response<'static> {
+    html_page_response(serve_tasks::PAGE)
+}
+
+fn bus_response() -> Response<'static> {
+    html_page_response(super::serve_bus::PAGE)
+}
+
+fn html_page_response(template: &str) -> Response<'static> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let html = serve_tasks::PAGE.replacen("\n<script>\n", &format!("\n<script nonce=\"{nonce}\">\n"), 1);
+    let html = template.replacen("\n<script>\n", &format!("\n<script nonce=\"{nonce}\">\n"), 1);
     let csp = format!("frame-ancestors 'none'; script-src 'self' 'nonce-{nonce}'; object-src 'none'; base-uri 'self'");
     let mut resp = Response::bytes(200, html.into_bytes());
     resp.add_header("Content-Type", "text/html; charset=utf-8");
@@ -2360,6 +2382,7 @@ fn file_stamp(path: &Path) -> FileStamp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DiskStamp {
     tasks_log: FileStamp,
+    bus_state: (FileStamp, FileStamp, FileStamp),
     catalog: (FileStamp, FileStamp),
     watch: (FileStamp, FileStamp),
     hub_state: (FileStamp, FileStamp),
@@ -2376,6 +2399,17 @@ impl DiskStamp {
             .as_deref()
             .map(|h| file_stamp(&h.join("tasks").join("events.jsonl")))
             .unwrap_or_default();
+        let bus_state = cv_home
+            .as_deref()
+            .map(|h| {
+                let b = h.join("bus");
+                (
+                    file_stamp(&b.join("bus.db")),
+                    file_stamp(&b.join("bus.db-wal")),
+                    file_stamp(&b.join("spool-2.jsonl")),
+                )
+            })
+            .unwrap_or_default();
         let watch = cv_home
             .as_deref()
             .map(|h| (file_stamp(&h.join("watches.json")), file_stamp(&h.join("watch"))))
@@ -2390,6 +2424,7 @@ impl DiskStamp {
         let sessions_digest = cached_sessions_digest.unwrap_or_else(sessions_fingerprint);
         Self {
             tasks_log,
+            bus_state,
             catalog,
             watch,
             hub_state,
@@ -2520,9 +2555,21 @@ impl StreamHub {
             .as_deref()
             .map(|h| (file_stamp(&h.join("state.db")), file_stamp(&h.join("state.db-wal"))))
             .unwrap_or_default();
+        let fresh_bus = cv_home
+            .as_deref()
+            .map(|h| {
+                let b = h.join("bus");
+                (
+                    file_stamp(&b.join("bus.db")),
+                    file_stamp(&b.join("bus.db-wal")),
+                    file_stamp(&b.join("spool-2.jsonl")),
+                )
+            })
+            .unwrap_or_default();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.stamp.tasks_log = fresh_tasks;
         guard.stamp.hub_state = fresh_hub;
+        guard.stamp.bus_state = fresh_bus;
         guard.record(kinds.to_vec());
         drop(guard);
         self.wake.notify_waiters();
@@ -2546,6 +2593,10 @@ impl StreamHub {
         if next.tasks_log != guard.stamp.tasks_log {
             guard.stamp.tasks_log = next.tasks_log;
             kinds.push("tasks");
+        }
+        if next.bus_state != guard.stamp.bus_state {
+            guard.stamp.bus_state = next.bus_state;
+            kinds.push("bus");
         }
         let sessions_changed = next.catalog != guard.stamp.catalog
             || (cached_sessions.is_none() && next.sessions_digest != guard.stamp.sessions_digest);
@@ -2931,6 +2982,8 @@ mod search_service_tests {
             ("POST", "/api/hub/enroll", "writer"),
             ("POST", "/api/task/x/note", "reader"),
             ("POST", "/api/task/x/note", "producer"),
+            ("POST", "/api/bus/say", "reader"),
+            ("POST", "/api/bus/say", "producer"),
         ] {
             assert_eq!(
                 request(method, path, &[("Authorization", &format!("Bearer {credential}"))]).status(),
@@ -2963,7 +3016,9 @@ mod search_service_tests {
         assert_eq!(request("GET", "/api/health", &cookie_header).status(), 200);
         assert_eq!(request("GET", "/api/sessions", &cookie_header).status(), 200);
         assert_eq!(request("GET", "/api/search?q=secret", &cookie_header).status(), 403);
+        assert_eq!(request("GET", "/api/bus", &cookie_header).status(), 403);
         assert_eq!(request("POST", "/api/task/x/note", &cookie_header).status(), 401);
+        assert_eq!(request("POST", "/api/bus/say", &cookie_header).status(), 401);
         // Cross-port localhost Origin or non-same-origin Sec-Fetch-Site must reject Cookie auth.
         assert_eq!(
             request(

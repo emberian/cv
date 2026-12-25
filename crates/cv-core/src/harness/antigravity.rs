@@ -148,9 +148,28 @@ impl Antigravity {
                 roots: dir.exists().then_some(dir).into_iter().collect(),
             };
         }
-        let roots = gemini_root_dir()
+        let mut roots = gemini_root_dir()
             .map(|gemini| existing_app_dirs(&gemini))
             .unwrap_or_default();
+        if non_empty_env_path("ANTIGRAVITY_GEMINI_DIR").is_none() {
+            if let Some(agy_homes) = crate::env::Env::current()
+                .data_home()
+                .map(|d| d.join("tokeman").join("agy-homes"))
+                .filter(|d| d.is_dir())
+            {
+                if let Ok(entries) = std::fs::read_dir(agy_homes) {
+                    let mut sub_homes: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    sub_homes.sort();
+                    for home in sub_homes {
+                        for app_dir in existing_app_dirs(&home.join(".gemini")) {
+                            if !roots.iter().any(|r| same_app_dir(r, &app_dir)) {
+                                roots.push(app_dir);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Antigravity { roots }
     }
 
