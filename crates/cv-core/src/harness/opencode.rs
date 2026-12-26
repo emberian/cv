@@ -2212,13 +2212,21 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn reading_a_live_wal_store_writes_nothing_in_it() {
-        use crate::harness::store::sqlite::{live_store, store_state};
+        use crate::harness::store::sqlite::{store_state, WriterProcess};
         let world = cv_testkit::World::new("opencode-live-wal");
         let dir = world.base.clone();
         let db = dir.join("opencode.db");
         drop(make_db(&db, true));
-        let writer = live_store(&db, "SELECT 1");
-        seed_session(&writer, "ses_live", true);
+        // The live writer is another process, as OpenCode is: a writer in this one would share
+        // its writable shared memory with cv's reader.
+        let mut writer = WriterProcess::open(&db);
+        // Its open read keeps the seeding connection's close from checkpointing the log away.
+        writer.execute("BEGIN; SELECT count(*) FROM sqlite_master;");
+        let seeder = rusqlite::Connection::open(&db).unwrap();
+        seeder.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+        seed_session(&seeder, "ses_live", true);
+        drop(seeder);
+        writer.execute("COMMIT;");
         assert!(fs::metadata(dir.join("opencode.db-wal")).unwrap().len() > 0);
         let non_shm = |d: &std::path::Path| -> Vec<_> {
             store_state(d)
@@ -2228,7 +2236,7 @@ mod tests {
         };
         for (frozen, checkpointed) in [(true, false), (false, false), (false, true)] {
             if checkpointed {
-                writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)");
             }
             let _guard = frozen.then(|| crate::env::Env::current().as_ref().clone().with_frozen().enter());
             let before_all = store_state(&dir);
