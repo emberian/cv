@@ -2622,13 +2622,23 @@ impl StreamHub {
             })
             .unwrap_or_default();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.stamp.tasks_log != fresh_tasks || guard.stamp.hub_state != fresh_hub {
-            guard.lane_reports.clear();
-        }
+        // Taking the fresh stamps hides these moves from the next `refresh`, and another process
+        // may have made them: they are told here or never.
+        let mut kinds = kinds.to_vec();
+        let mut told = |moved: bool, more: &[&'static str]| {
+            for kind in more.iter().filter(|_| moved) {
+                if !kinds.contains(kind) {
+                    kinds.push(*kind);
+                }
+            }
+        };
+        told(guard.stamp.tasks_log != fresh_tasks, &["tasks"]);
+        told(guard.stamp.hub_state != fresh_hub, &["hub", "lanes"]);
+        told(guard.stamp.bus_state != fresh_bus, &["bus"]);
         guard.stamp.tasks_log = fresh_tasks;
         guard.stamp.hub_state = fresh_hub;
         guard.stamp.bus_state = fresh_bus;
-        guard.record(kinds.to_vec());
+        guard.record(kinds);
         drop(guard);
         self.wake.notify_waiters();
     }
@@ -3413,6 +3423,20 @@ mod stream_tests {
         let current = hub.lane_report("parent", |_| panic!("newer rows must still be cached"));
         assert_eq!(old.get(), r#""old""#);
         assert_eq!(current.get(), r#""new""#);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_bus_bump_reports_other_writers_changes() {
+        let home = std::env::temp_dir().join(format!("cv-stream-bump-{}", std::process::id()));
+        let (_scope, hub) = hub_in(&home);
+        let seen = hub.changes_after(0).0;
+        let root = home.join("cvhome");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::write(root.join("state.db-wal"), "lane").unwrap();
+        std::fs::write(root.join("tasks/events.jsonl"), "task").unwrap();
+        hub.bump(&["bus"]);
+        assert_eq!(hub.changes_after(seen).1, ["bus", "tasks", "hub", "lanes"]);
         std::fs::remove_dir_all(&home).ok();
     }
 
