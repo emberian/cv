@@ -818,7 +818,8 @@ fn lexical_score<'a>(text: &str, needle: &str, words: impl Iterator<Item = &'a s
 
 /// A ~3-message excerpt window: `(role, origin, text, cut)` per message, `cut` when the text ends at
 /// `--excerpt-bytes` (marked `…`).
-type Excerpt = Vec<(Role, cv_core::ir::Origin, String, bool)>;
+type ExcerptMessage = (Role, cv_core::ir::Origin, String, bool);
+type Excerpt = Vec<ExcerptMessage>;
 
 /// One resolved session, distilled: its metadata, the best-matching excerpt window, and
 /// the catalog's record of what the session actually DID.
@@ -918,7 +919,7 @@ fn read_hits(
         let source = found.and_then(|(among, ((session, adapter), pointer))| {
             read_hit(among, &hit, || {
                 let selector = pointer.or_else(|| selector(&hit, &session));
-                let near = hit.messages.clone();
+                let near = hit.messages.as_ref();
                 build_source(session, adapter.as_ref(), query, near, excerpt_bytes, selector, redact)
             })
         });
@@ -948,7 +949,7 @@ fn build_source(
     session: cv_core::SessionRef,
     adapter: &dyn cv_core::Adapter,
     task: &str,
-    near: Option<Range<usize>>,
+    near: Option<&cv_search::fts::MatchedChunk>,
     excerpt_bytes: usize,
     selector: Option<String>,
     redact: bool,
@@ -1362,12 +1363,14 @@ fn best_window_and_ingest_meta(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
     task: &str,
-    near: Option<Range<usize>>,
+    near: Option<&cv_search::fts::MatchedChunk>,
     limit: usize,
     mut metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
     if !cv_core::events::needs_ingest(r) {
-        if let Some(near) = near {
+        // The event catalog may be newer than the search index. A word left in the old
+        // range after a rewrite can still score, even though the real match moved.
+        if let Some(near) = near.and_then(|chunk| chunk.current_range(r)) {
             let observer = WindowObserver::None;
             let read = best_window_inner(adapter, r, task, limit, observer, Some(near), metadata.as_deref_mut())?;
             // Nothing there names the task: the transcript was rewritten, or the index matched on
@@ -1473,7 +1476,9 @@ fn best_window_inner(
         needle: String,
         resolver: Resolver,
         limit: usize,
-        window: cv_core::api::MessageWindow<(Role, cv_core::ir::Origin, String, bool)>,
+        window: cv_core::api::MessageWindow<ExcerptMessage>,
+        prefix: Option<(usize, ExcerptMessage)>,
+        bounded: bool,
         error: Option<anyhow::Error>,
         near: Option<Range<usize>>,
         scored: bool,
@@ -1505,6 +1510,15 @@ fn best_window_inner(
             let (mut before, mut after) = (false, false);
             if let Some(near) = &self.near {
                 let at = self.window.idx;
+                // When the wall stops us before the hit, keep one bounded, unscored
+                // transcript excerpt rather than only the index's stored preview.
+                if self.bounded && at < near.start && self.prefix.is_none() {
+                    if let Ok((text, cut)) = capped_text(&m, &self.resolver, self.limit) {
+                        if !text.trim().is_empty() {
+                            self.prefix = Some((at, (m.role, m.origin, text, cut)));
+                        }
+                    }
+                }
                 if at.saturating_add(NEIGHBOR_REACH) < near.start {
                     self.window.skip();
                     return Flow::Continue;
@@ -1561,6 +1575,8 @@ fn best_window_inner(
         resolver: Resolver::new(Some(r.path.clone())),
         limit,
         window: cv_core::api::MessageWindow::best(),
+        prefix: None,
+        bounded: cv_core::wall::bounded(),
         error: None,
         near,
         scored: false,
@@ -1584,7 +1600,10 @@ fn best_window_inner(
             r.updated_at = meta.updated_at.or(r.updated_at);
         }
     }
-    let selected = sink.window.finish();
+    let mut selected = sink.window.finish();
+    if cut && selected.is_empty() {
+        selected.extend(sink.prefix);
+    }
     let range = selected
         .first()
         .zip(selected.last())
@@ -2410,6 +2429,15 @@ mod tests {
         // A cut read is never recorded as the whole source.
         assert!(rows(&r).is_empty());
         assert!(cv_core::events::needs_ingest(&r));
+        // A hint beyond the wall must not make a nonempty prefix disappear. The excerpt
+        // still names the actual source ordinal, not the unseen index range.
+        let (early, cuts) = cv_core::wall::within(wall(400), || {
+            best_window_inner(&slow, &r, "chosen", EXCERPT_BYTES, WindowObserver::None, Some(250..260), None)
+        });
+        let early = early?;
+        assert!(early.cut && !early.scored && cuts.len() == 1 && cuts[0].messages < 250);
+        assert_eq!(early.window.1, Some((0, 1)));
+        assert!(early.window.0[0].2.contains("step 0 of the chosen task"));
         // Under the wall, the same read is byte-identical to one with no wall, and is not noted.
         let fast = ExcerptFixture(messages);
         let unbounded = best_window(&fast, &r, "chosen", EXCERPT_BYTES)?;

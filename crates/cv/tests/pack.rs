@@ -100,6 +100,17 @@ fn pack_quotes_the_chunk_that_matched_and_rereads_a_rewritten_session() {
     assert!(out.contains("tank of the axolotl"), "{out}\n{err}");
     assert!(!out.contains("zqfirst"), "{out}\n{err}");
 
+    // A rewrite can leave a weak match at the old offsets. Refresh events, not the index:
+    // a non-zero score there does not prove this is still the winning chunk.
+    lines[1] = say(1, "zqmoved axolotl tank");
+    for (n, line) in lines.iter_mut().enumerate().skip(5000) {
+        *line = say(n, "zqdecoy tank");
+    }
+    w.write_session("longsess", &lines);
+    w.cv_ok(&["events", "longsess"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tank"]);
+    assert!(out.contains("zqmoved") && !out.contains("zqdecoy"), "{out}\n{err}");
+
     w.write_session("longsess", &[say(0, "hello"), say(1, "zqmoved axolotl tank")]);
     // With its events taken again and the index not, the recalled messages are past its end.
     w.cv_ok(&["events", "longsess"]);

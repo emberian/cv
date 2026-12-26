@@ -62,12 +62,10 @@ pub struct Hit {
     /// a sub-agent.
     #[serde(skip)]
     pub session: Option<cv_core::SessionRef>,
-    /// The messages of the transcript that the best matching chunk holds, by index; a reader after
-    /// that text need not read past them. A hint: the transcript may have been rewritten since it
-    /// was indexed. `None` when the session's meta document matched best, and for a live scan's
-    /// hit. A title is on every chunk, so a match by title alone can name any of them.
+    /// The best matching chunk, when a body document won. Verify its range against the
+    /// resolved source before limiting a read: a rewrite can leave weaker matches there.
     #[serde(skip)]
-    pub messages: Option<std::ops::Range<usize>>,
+    pub messages: Option<fts::MatchedChunk>,
 }
 
 impl From<cv_core::scan::LiveHit> for Hit {

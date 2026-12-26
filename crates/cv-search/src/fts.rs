@@ -1973,8 +1973,8 @@ impl Marks {
             .split_terminator(';')
             .map(|step| step.split_once(',')?.1.parse::<usize>().ok());
         let first = steps.next()??;
-        let last = steps.try_fold(first, |at, step| Some(at + step?))?;
-        Some(first..last + 1)
+        let last = steps.try_fold(first, |at, step| at.checked_add(step?))?;
+        Some(first..last.checked_add(1)?)
     }
 
     /// Stored as the steps from each to the next.
@@ -4334,15 +4334,36 @@ fn indexed_hit(
         };
         searcher.doc(address).context("reading search metadata")?
     };
+    let messages = messages.map(|mut chunk| {
+        chunk.record = doc.get_first(f.record).and_then(|v| v.as_str()).map(Into::into);
+        chunk
+    });
     Ok(Hit {
         messages,
         ..hit_of(&doc, f, id, score)
     })
 }
 
+/// The winning message ordinals and their source certificate from the same index snapshot.
+/// Only the reader of a selected hit decodes the record or examines the source.
+#[derive(Clone, Debug)]
+pub struct MatchedChunk {
+    range: std::ops::Range<usize>,
+    record: Option<std::sync::Arc<str>>,
+}
+
+impl MatchedChunk {
+    /// A missing or stale certificate leaves the reader to score the whole transcript.
+    pub fn current_range(&self, session: &cv_core::SessionRef) -> Option<std::ops::Range<usize>> {
+        let record = cv_core::source::Record::<InIndex>::decode(self.record.as_ref()?.as_bytes())?;
+        cv_core::source::unchanged(session, &record.baseline).then(|| self.range.clone())
+    }
+}
+
 /// The messages a body doc holds; `None` for a meta doc, which has no marks.
-fn chunk_messages(doc: &TantivyDocument, f: &Fields) -> Option<std::ops::Range<usize>> {
-    doc.get_first(f.marks).and_then(|v| v.as_str()).and_then(Marks::span)
+fn chunk_messages(doc: &TantivyDocument, f: &Fields) -> Option<MatchedChunk> {
+    let range = Marks::span(doc.get_first(f.marks)?.as_str()?)?;
+    Some(MatchedChunk { range, record: None })
 }
 
 /// Session `id`'s hit at `score`, described by its meta doc in `searcher` (the live suffix's
@@ -6487,7 +6508,8 @@ mod tests {
         let path = write_claude_msgs(&source, "chunked", &msgs);
         let refs = [sref("chunked", "fixture", path.clone())];
         index_refs(&dir, &refs, false).unwrap();
-        let messages = text_search(&dir, "zqneedle", 1).unwrap()[0].messages.clone().unwrap();
+        let chunk = text_search(&dir, "zqneedle", 1).unwrap()[0].messages.clone().unwrap();
+        let messages = chunk.current_range(&refs[0]).expect("unchanged source");
         assert!(messages.contains(&25), "{messages:?}");
         assert!(
             messages.start > 0 && messages.end < msgs.len(),
@@ -6497,9 +6519,10 @@ mod tests {
         msgs.push(("user", "zqlater"));
         write_claude_msgs(&source, "chunked", &msgs);
         let live = search_suffixed(&dir, "zqneedle", 1, Default::default(), LiveRead::All, &refs).unwrap();
-        assert_eq!(live.hits[0].messages, Some(messages));
+        assert_eq!(live.hits[0].messages.as_ref().unwrap().range, messages);
+        assert!(chunk.current_range(&refs[0]).is_none());
         let live = search_suffixed(&dir, "zqlater", 1, Default::default(), LiveRead::All, &refs).unwrap();
-        let appended = live.hits[0].messages.clone().unwrap();
+        let appended = &live.hits[0].messages.as_ref().unwrap().range;
         assert!(appended.contains(&40), "{appended:?}");
     }
 
