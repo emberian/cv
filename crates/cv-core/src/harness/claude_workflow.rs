@@ -241,7 +241,7 @@ impl Workflow {
             }
             if let Some(id) = &a.agent_id {
                 let bare = id.strip_prefix("agent-").unwrap_or(id);
-                let raw = dir.join(format!("agent-{bare}.jsonl"));
+                let raw = sidecar::transcript_in(&dir, &format!("agent-{bare}"));
                 let tip = beside
                     .get_or_insert_with(|| super::claude::chain::Beside::of(parent_path))
                     .tip(&raw);
@@ -327,7 +327,7 @@ impl crate::harness::Workflows for Runs {
             std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
                 e.file_name()
                     .to_str()
-                    .is_some_and(|n| n.ends_with(".jsonl") && !n.ends_with(".flat.jsonl") && n.starts_with(stem))
+                    .is_some_and(|n| sidecar::is_transcript_name(n) && n.starts_with(stem))
             })
         };
         has_match(&base)
@@ -1053,7 +1053,7 @@ pub fn ghost_launches(session_path: &Path) -> Vec<WorkflowLaunch> {
                     .filter(|e| {
                         e.file_name()
                             .to_str()
-                            .is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"))
+                            .is_some_and(|n| n.starts_with("agent-") && sidecar::is_transcript_name(n))
                     })
                     .count(),
             );
@@ -1372,7 +1372,7 @@ fn extract_top_level_string_prop(obj: &str, target_key: &str) -> Option<String> 
 }
 
 fn agent_id_from_lane_path(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = super::transcript_stem(path)?;
     Some(stem.strip_prefix("agent-").unwrap_or(stem).to_owned())
 }
 
@@ -1381,7 +1381,7 @@ fn recover_prompt_from_ancestors(path: &Path) -> Option<String> {
     for ancestor in path.ancestors() {
         if ancestor.file_name().and_then(|n| n.to_str()) == Some("subagents") {
             let session_dir = ancestor.parent()?;
-            let parent_transcript = session_dir.with_extension("jsonl");
+            let parent_transcript = sidecar::transcript_in(session_dir.parent()?, session_dir.file_name()?.to_str()?);
             if let Some(prompt) = recover_prompt_from_parent_transcript(&parent_transcript, agent_id.as_deref()) {
                 return Some(prompt);
             }
