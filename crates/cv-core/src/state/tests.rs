@@ -832,7 +832,10 @@ fn frozen_reads_see_committed_wal_frames_without_touching_the_live_store() {
     let base = tmp_state_dir("frozen-live-wal");
     let store = StateStore::at_dir(&base);
     // A live writer holds the store open, so committed rows sit in `-wal` (not yet checkpointed).
-    let writer = store.open_writable().unwrap();
+    // It runs in another process, as on a real host: SQLite shares one shared-memory mapping among
+    // a process's connections, so a writer here would lend the frozen reader a writable one.
+    drop(store.open_writable().unwrap());
+    let writer = crate::harness::store::sqlite::WriterProcess::open(&base.join("state.db"));
     store.append("op-wal", "d-wal", &json!({"x": 2})).unwrap();
     assert!(std::fs::metadata(base.join("state.db-wal")).is_ok_and(|m| m.len() > 0));
     assert!(base.join("state.db-shm").exists());
