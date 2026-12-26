@@ -141,6 +141,54 @@ impl LiveRead {
     }
 }
 
+/// What a `--frozen` search checks of how far the index covers the sessions on disk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenCoverage {
+    /// Every session the catalog recorded is judged against its source, and the footer counts the
+    /// ones the index trails: a stat or more per session and the catalog's rows, whatever the
+    /// query. The default.
+    #[default]
+    Sessions,
+    /// The index alone: no session is listed or judged, and the footer states how old the index
+    /// is (its last commit). For a host whose frozen readers (a hook's `cv pack`, an agent's
+    /// `cv search`) run often and `cv index` runs on a timer.
+    Index,
+}
+
+/// The variable that sets [`FrozenCoverage`]: `sessions` or `index`.
+pub const FROZEN_COVERAGE_VAR: &str = "CV_FROZEN_COVERAGE";
+
+impl FrozenCoverage {
+    /// `$CV_FROZEN_COVERAGE`, else `[search] frozen_coverage` in the config, else
+    /// [`Self::Sessions`]. A value that is neither `sessions` nor `index` is an error naming
+    /// where it was set.
+    pub fn resolve() -> Result<Self> {
+        let (raw, from) = match cv_core::env::var_os(FROZEN_COVERAGE_VAR).filter(|v| !v.is_empty()) {
+            Some(raw) => (raw.to_string_lossy().into_owned(), FROZEN_COVERAGE_VAR),
+            None => match cv_core::config::load().search.frozen_coverage {
+                Some(raw) => (raw, "config search.frozen_coverage"),
+                None => return Ok(Self::Sessions),
+            },
+        };
+        match raw.trim() {
+            "sessions" => Ok(Self::Sessions),
+            "index" => Ok(Self::Index),
+            _ => anyhow::bail!("{from}={raw:?}: expected `sessions` or `index`"),
+        }
+    }
+}
+
+/// The footer of a frozen search under [`FrozenCoverage::Index`]: nothing read or judged, and what
+/// the last pass recorded of the index's coverage.
+pub(super) fn unjudged(dir: &Path, live: LiveRead) -> Suffix {
+    Suffix {
+        live,
+        coverage: Coverage::read(dir),
+        unjudged: true,
+        ..Default::default()
+    }
+}
+
 /// What the live read beside the index covered: the facts the search footer states.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Suffix {
@@ -163,8 +211,12 @@ pub struct Suffix {
     pub failed: usize,
     /// The gap between the index's newest stamp and the newest session file, ns.
     pub behind_ns: i64,
-    /// How far the index covers its sources, when it alone answers ([`LiveRead::Quick`]).
+    /// How far the index covers its sources, when it alone answers ([`LiveRead::Quick`], and
+    /// [`LiveRead::Frozen`] under [`FrozenCoverage::Index`], where no session was judged, so
+    /// `stale` is 0 and says nothing).
     pub coverage: Option<Coverage>,
+    /// Under [`FrozenCoverage::Index`]: no session was listed or judged.
+    pub unjudged: bool,
 }
 
 impl Suffix {
@@ -198,6 +250,16 @@ impl Suffix {
 
     /// The footer line for what was left unread; `None` when every stale session was read.
     pub fn unread_line(&self) -> Option<String> {
+        if self.unjudged {
+            let covers = self
+                .coverage
+                .as_ref()
+                .map_or_else(|| "no pass has recorded how far it covers".to_owned(), Coverage::line);
+            return Some(format!(
+                "--frozen: the index alone answered and no session was checked against its source \
+                 (`search.frozen_coverage` index): {covers}"
+            ));
+        }
         if self.live == LiveRead::Quick {
             // The index alone answered.
             return Some(match &self.coverage {

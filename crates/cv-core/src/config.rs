@@ -8,7 +8,9 @@
 //! a `:`-separated list, is still honored as an ad-hoc union on top — handy for one-off runs.)
 //!
 //! It also holds `[search] live_bytes`: the live-read budget a full-text search uses when the
-//! caller names none (below `--live-bytes`/`live_bytes=` and `$CV_LIVE_BYTES`).
+//! caller names none (below `--live-bytes`/`live_bytes=` and `$CV_LIVE_BYTES`), and `[search]
+//! frozen_coverage`: what a `--frozen` search checks of the index's coverage (below
+//! `$CV_FROZEN_COVERAGE`).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -200,6 +202,11 @@ pub struct Search {
     /// nor `$CV_LIVE_BYTES` names a budget. Unset: every session the index has not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_bytes: Option<u64>,
+    /// What a `--frozen` search checks of the index's coverage when `$CV_FROZEN_COVERAGE` names
+    /// nothing: `"sessions"` judges every session against its source to count the ones the index
+    /// trails, `"index"` states the index's age and lists no session. Unset: `"sessions"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_coverage: Option<String>,
 }
 
 impl Search {
@@ -288,6 +295,7 @@ pub fn save(cfg: &Config) -> Result<PathBuf> {
 fn update_search_section(doc: &mut toml::map::Map<String, toml::Value>, known: Option<&toml::Value>) {
     if let Some(existing) = doc.get_mut("search").and_then(toml::Value::as_table_mut) {
         existing.remove("live_bytes");
+        existing.remove("frozen_coverage");
         if let Some(known_tbl) = known.and_then(toml::Value::as_table) {
             for (k, v) in known_tbl {
                 existing.insert(k.clone(), v.clone());
@@ -444,6 +452,20 @@ mod tests {
         cfg.exports.push("/new".into());
         save(&cfg).unwrap();
         assert_eq!(load().search.live_bytes, Some(52_428_800));
+    }
+
+    #[test]
+    fn reads_and_keeps_the_search_frozen_coverage_default() {
+        let _world = crate::test_world("config-search-frozen-coverage");
+        let path = save(&Config::default()).unwrap();
+        assert_eq!(load().search.frozen_coverage, None);
+        std::fs::write(&path, "[search]\nfrozen_coverage = \"index\"\n").unwrap();
+        assert_eq!(load().search.frozen_coverage.as_deref(), Some("index"));
+        // Registering an export keeps it.
+        let mut cfg = load_for_update().unwrap();
+        cfg.exports.push("/new".into());
+        save(&cfg).unwrap();
+        assert_eq!(load().search.frozen_coverage.as_deref(), Some("index"));
     }
 
     #[test]
