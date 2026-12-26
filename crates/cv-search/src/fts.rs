@@ -52,7 +52,7 @@ mod prepared;
 mod staging;
 mod sweep;
 mod unread;
-pub use live::{BadLiveBytes, Budget, LiveRead, Suffix, LIVE_BYTES_VAR};
+pub use live::{BadLiveBytes, Budget, FrozenCoverage, LiveRead, Suffix, FROZEN_COVERAGE_VAR, LIVE_BYTES_VAR};
 pub use prepared::{IndexedAnswer, PreparedIndex, QueryWork};
 use staging::DocumentBatch;
 use sweep::*;
@@ -3960,7 +3960,12 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
         None
     };
     // Validate/open first: an unusable index must not trigger expensive discovery.
-    let beside = if live_mode == LiveRead::Quick {
+    let frozen_index = live_mode == LiveRead::Frozen
+        && indexed.is_some()
+        && live::FrozenCoverage::resolve()? == live::FrozenCoverage::Index;
+    let beside = if frozen_index {
+        (None, live::unjudged(dir, live_mode), 0)
+    } else if live_mode == LiveRead::Quick {
         let coverage = Coverage::read(dir);
         let own = indexed.as_ref().map(|(_, f, searcher)| (searcher.clone(), f.clone()));
         live::quick(own, coverage.as_ref(), discover)?.unwrap_or_else(|| {
@@ -11514,6 +11519,65 @@ mod tests {
         assert_eq!((swept.changed, swept.resumed), (1, 1));
         let (_, suffix) = suffix_search(&dir, "zanzibar", LiveRead::All, &refs);
         assert_eq!(suffix.stale, 0);
+    }
+
+    /// `CV_FROZEN_COVERAGE=index` (or `[search] frozen_coverage`): a frozen search answers from
+    /// the index without listing a session or judging one against its source, and its footer
+    /// says what the last pass covered instead of how many sessions it trails. On a 18,500-session
+    /// host that judgment was 15.3 s of a 15.5 s frozen search, and the query 41 ms.
+    #[test]
+    fn frozen_index_coverage_answers_without_discovery_and_states_what_the_index_covers() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let one = write_claude(&sdir, "one", "seed");
+        let refs = vec![sref("one", "one", one.clone())];
+        index_refs(&dir, &refs, false).unwrap();
+        // The record a whole pass leaves beside the index.
+        Coverage::begin(&dir);
+        Coverage::end(&dir, &Ok(()));
+        append_claude(&one, "one", 1, "quokka");
+        // By default a frozen search judges every session: this one is behind.
+        let (_, suffix) = suffix_search(&dir, "seed", LiveRead::Frozen, &refs);
+        assert_eq!(suffix.stale, 1);
+
+        let scope = (*cv_core::env::Env::current()).clone().enter();
+        scope.set("CV_FROZEN_COVERAGE", "index");
+        let searched = search_suffixed_allowed(
+            &dir,
+            "seed",
+            10,
+            crate::SearchFilter::default(),
+            None,
+            LiveRead::Frozen,
+            || -> Result<Vec<cv_core::SessionRef>> { panic!("index coverage lists no session") },
+        )
+        .unwrap();
+        assert_eq!(searched.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["one"]);
+        assert_eq!((searched.suffix.stale, searched.work.discovery_sessions), (0, 0));
+        let note = searched
+            .suffix
+            .unread_line()
+            .expect("the footer says what the index covers");
+        assert!(
+            note.contains("--frozen") && note.contains("the index is as of") && note.contains("frozen_coverage"),
+            "{note}"
+        );
+        // The setting is for frozen reads only: a live search still judges and reads the session.
+        let (hits, suffix) = suffix_search(&dir, "quokka", LiveRead::All, &refs);
+        assert_eq!((hits.len(), suffix.stale, suffix.read), (1, 1, 1));
+        // A value that is neither is the caller's mistake, named.
+        scope.set("CV_FROZEN_COVERAGE", "some");
+        let err = search_suffixed(
+            &dir,
+            "seed",
+            10,
+            crate::SearchFilter::default(),
+            LiveRead::Frozen,
+            &refs,
+        )
+        .err()
+        .expect("an unknown coverage is refused");
+        assert!(format!("{err:#}").contains("CV_FROZEN_COVERAGE"), "{err:#}");
     }
 
     #[test]
