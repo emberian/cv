@@ -381,7 +381,9 @@ enum Cmd {
     /// The path is matched absolutely and by suffix, so `cv touched src/ir.rs` finds sessions
     /// that edited `/any/repo/src/ir.rs`. Run `cv index` first to (re)ingest events.
     Touched {
-        path: String,
+        /// One or more files; each is answered in turn.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
         /// Only sessions that EDITED the file (drop read-only appearances).
         #[arg(long)]
         edits_only: bool,
@@ -1151,6 +1153,11 @@ enum Cmd {
         /// what each cut.
         #[arg(long, value_name = "N", default_value_t = pack::EXCERPT_BYTES)]
         excerpt_bytes: usize,
+        /// Seconds the pack may spend reading sources (0: no bound). A read still going then stops,
+        /// and the pack answers from what was read, with a header line saying how much. Unset:
+        /// `$CV_PACK_WALL_SECS`, else the config's `[pack] wall_secs`, else 20.
+        #[arg(long, value_name = "SECS")]
+        wall_secs: Option<u64>,
         /// Skip the default credential-redaction pass (keep raw tokens/passwords in the pack).
         #[arg(long)]
         no_redact: bool,
@@ -1730,11 +1737,11 @@ fn run() -> Result<()> {
             authority,
         } => events::cmd_events(&id, harness, kind, subagents, json, wide, authority),
         Cmd::Touched {
-            path,
+            paths,
             edits_only,
             json,
             authority,
-        } => events::cmd_touched(&path, edits_only, json, authority),
+        } => events::cmd_touched(&paths, edits_only, json, authority),
         Cmd::Blame {
             file,
             lines,
@@ -1762,6 +1769,7 @@ fn run() -> Result<()> {
             thinking,
             json,
             excerpt_bytes,
+            wall_secs,
             no_redact,
             ..
         } => pack::cmd_pack(pack::PackArgs {
@@ -1778,6 +1786,7 @@ fn run() -> Result<()> {
             json,
             excerpt_bytes,
             no_redact,
+            wall_secs,
         }),
         Cmd::Stats { query, json, tokens } => browse::cmd_stats(query, json, tokens),
         Cmd::Prune {
