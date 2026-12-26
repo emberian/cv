@@ -751,6 +751,11 @@ pub(crate) fn append_lane_run(
     let existing = if stop {
         store
             .lane_run_for_stop(&ev.session_id, &ev.agent_id, |run| {
+                // Hooks are separate processes: the stop of one run can arrive after the start of
+                // the next. It cannot be the end of a run that began after it was sent.
+                if run.exited_at.is_none() {
+                    return run.started_at <= ms;
+                }
                 run.exit_status.as_deref() != Some("stop_only")
                     && (run.exited_at.is_some_and(|prev| ms.abs_diff(prev) <= 60_000)
                         || run.exit_status.is_none()
@@ -3582,6 +3587,31 @@ mod tests {
         let current = read_ledger();
         assert_eq!(current.len(), 2);
         assert_eq!(current[1].agent_id, "two");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_delayed_stop_leaves_the_resumed_run_active() {
+        let _world = crate::test_world("late-stop");
+        let store = crate::state::StateStore::default_store().unwrap();
+        let send = |seconds, event| {
+            let ev = LaneEvent {
+                ts: DateTime::from_timestamp(seconds, 0).unwrap(),
+                event,
+                session_id: "session".into(),
+                agent_id: "agent".into(),
+                agent_type: None,
+                transcript_path: None,
+                agent_transcript_path: None,
+                cwd: None,
+                last_text: None,
+            };
+            append_lane_run(&store, &ev, |_| {}).unwrap()
+        };
+        let first = send(10, LaneEventKind::Start);
+        let second = send(30, LaneEventKind::Start);
+        assert_eq!(send(20, LaneEventKind::Stop), first);
+        assert_eq!(send(40, LaneEventKind::Stop), second);
     }
 
     #[cfg(feature = "sqlite")]

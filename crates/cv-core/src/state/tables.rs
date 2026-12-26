@@ -987,7 +987,7 @@ impl StateStore {
             .flatten())
     }
 
-    /// Prefer the newest active run, then the newest compatible closed run. Keep the
+    /// The newest active run that `coalesces` accepts, then the newest such closed run. Keep the
     /// legacy session-as-agent fallback separate so the usual lookup uses the agent index.
     pub(crate) fn lane_run_for_stop(
         &self,
@@ -1010,7 +1010,7 @@ impl StateStore {
                 )?;
                 for row in stmt.query_map([session, agent], row_to_lane_run)? {
                     let run = row?;
-                    if run.exited_at.is_none() || coalesces(&run) {
+                    if coalesces(&run) {
                         return Ok(Some(run));
                     }
                 }
