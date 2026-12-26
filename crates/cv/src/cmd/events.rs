@@ -431,7 +431,8 @@ fn touched_rows(
 fn print_touched(path: &str, edits_only: bool, rows: &[cv_core::events::TouchedSession]) {
     if rows.is_empty() {
         println!(
-            "no sessions {} {path:?} — events are ingested by `cv index` (run it first?)",
+            "no sessions {} {path:?} in what `cv index` has read. This looks up file paths only, whole or by their end; \
+             for a word or a name use `cv search`",
             if edits_only { "edited" } else { "touched" }
         );
         return;
