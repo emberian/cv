@@ -2,7 +2,7 @@
 //! schema the type URL names. Only present scalar facts are projected. Text the call
 //! arguments or the result already carry (a command line, a message, a summary) and
 //! unbounded diffs stay in the COMPLETE wire record.
-use super::{wire, File, Proto, Result, Write};
+use super::{wire, Proto, Result, Staged, Write};
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
@@ -192,7 +192,7 @@ const STEPS: &[(u32, &str)] = &[
 ];
 
 pub(super) fn write_typed(
-    file: &File,
+    file: &Staged,
     type_name: &str,
     message: &Proto,
     fields: &[Field],
@@ -207,7 +207,7 @@ pub(super) fn write_typed(
 
 /// Emits `native_payload` with the type name. Returns whether the schema is known; an
 /// unknown one keeps only its name here and its bytes in the COMPLETE record.
-pub(super) fn project(file: &File, any: &Proto, out: &mut impl Write) -> Result<bool> {
+pub(super) fn project(file: &Staged, any: &Proto, out: &mut impl Write) -> Result<bool> {
     let Some(url) = any.last(1) else {
         return Ok(false);
     };
@@ -242,7 +242,7 @@ pub(super) fn project(file: &File, any: &Proto, out: &mut impl Write) -> Result<
 }
 
 pub(super) fn members(
-    file: &File,
+    file: &Staged,
     message: &Proto,
     fields: &[Field],
     out: &mut impl Write,
@@ -312,7 +312,7 @@ mod tests {
         let data = [bytes(1, url.as_bytes()), bytes(2, value)].concat();
         let staged = ByteSource::arena().unwrap();
         staged.append(|out| Ok(out.write_all(&data)?)).unwrap();
-        let file = staged.file().unwrap();
+        let file = Staged::of(&staged).unwrap();
         let any = Proto::read(&file, 0, data.len() as u64).unwrap();
         let mut out = b"{\"sentinel\":true".to_vec();
         let known = project(&file, &any, &mut out).unwrap();
