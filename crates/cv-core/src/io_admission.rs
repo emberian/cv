@@ -564,14 +564,17 @@ fn detect_unix_device_class(path: &Path, dev: DeviceId) -> DeviceClass {
         // Linux device-number helpers only extract bits and are safe functions.
         let major = libc::major(dev.0 as libc::dev_t);
         let minor = libc::minor(dev.0 as libc::dev_t);
-        let sys_path = format!("/sys/dev/block/{major}:{minor}/queue/rotational");
-        if let Ok(rot) = std::fs::read_to_string(sys_path) {
-            return match rot.trim() {
-                "1" => DeviceClass::RotationalHdd,
-                "0" => DeviceClass::Nvme,
+        let sys_path = PathBuf::from(format!("/sys/dev/block/{major}:{minor}/queue/rotational"));
+        // Device numbers can be reused. Share the observation only within this operation.
+        return crate::source::listed(&sys_path, || {
+            let class = match std::fs::read_to_string(&sys_path).as_deref().map(str::trim) {
+                Ok("1") => DeviceClass::RotationalHdd,
+                Ok("0") => DeviceClass::Nvme,
                 _ => DeviceClass::Unknown,
             };
-        }
+            Some(std::sync::Arc::new(class))
+        })
+        .map_or(DeviceClass::Unknown, |class| *class);
     }
     DeviceClass::Unknown
 }

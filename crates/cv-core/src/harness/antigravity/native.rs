@@ -263,21 +263,32 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
             return Ok(());
         }
         let has_metadata_col = sqlite::Select::of(conn, "steps").has("metadata");
-        // SQLite finds the rows that mention a child; only those are staged and decoded.
-        let mentions = vec!["instr(step_payload, CAST(? AS BLOB)) > 0"; children.len()].join(" OR ");
-        let sql = if has_metadata_col {
-            format!(
-                "SELECT rowid, COALESCE(length(metadata), 0) FROM steps WHERE step_payload IS NOT NULL AND ({mentions}) ORDER BY idx"
-            )
+        // Only rows that mention a child are staged and decoded. One pattern finds any of them in
+        // one pass of each payload: a test per child in SQL cost a swarm's children times its
+        // history, and SQLite refuses an expression past 1,000 of them.
+        let any = children.iter().map(|child| regex::escape(child)).collect::<Vec<_>>();
+        let mentions = regex::bytes::RegexBuilder::new(&any.join("|"))
+            .size_limit(64 << 20)
+            .build()?;
+        let metadata_len = if has_metadata_col {
+            "COALESCE(length(metadata), 0)"
         } else {
-            format!("SELECT rowid, 0 FROM steps WHERE step_payload IS NOT NULL AND ({mentions}) ORDER BY idx")
+            "0"
         };
-        let mut query = conn.prepare(&sql)?;
-        let rows: Vec<(i64, i64)> = query
-            .query_map(rusqlite::params_from_iter(children.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut query = conn.prepare(&format!(
+            "SELECT rowid, {metadata_len}, step_payload FROM steps WHERE step_payload IS NOT NULL ORDER BY idx"
+        ))?;
+        let mut steps = query.query([])?;
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        while let Some(step) = steps.next()? {
+            if step
+                .get_ref(2)?
+                .as_bytes()
+                .is_ok_and(|payload| mentions.is_match(payload))
+            {
+                rows.push((step.get(0)?, step.get(1)?));
+            }
+        }
         let stage = Stage::new()?;
         let file = &stage.file;
         let record_direct_invoke = |inv: &Proto, id: &str, calls: &mut BTreeMap<String, String>| -> Result<()> {
@@ -309,12 +320,7 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
                 Some(m) => Some(m),
                 None => read_side_proto(&stage, conn, "metadata", row, meta_len)?,
             };
-            let Some(call) = metadata
-                .as_ref()
-                .map(|m| inner(m, 4))
-                .transpose()?
-                .flatten()
-            else {
+            let Some(call) = metadata.as_ref().map(|m| inner(m, 4)).transpose()?.flatten() else {
                 continue;
             };
             let Some(id) = text(&call, 1).filter(|s| !s.is_empty()) else {
@@ -1765,7 +1771,8 @@ mod tests {
     #[test]
     fn sqlite_side_columns_recover_cleared_rows_and_direct_spawn_calls_match() {
         let world = crate::test_world("antigravity-side-columns");
-        let path = world.base.join("side.db");
+        std::fs::create_dir_all(world.base.join("conversations")).unwrap();
+        let path = world.base.join("conversations/p.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE steps (
@@ -1842,5 +1849,25 @@ mod tests {
 
         let found = spawn_calls(&path, &["child-143-uuid", "other"]).unwrap();
         assert_eq!(found.get("child-143-uuid").map(String::as_str), Some("call-direct-143"));
+        // A swarm larger than SQLite's expression depth still finds its spawn calls.
+        let mut swarm: Vec<String> = (0..1500).map(|i| format!("member-{i}")).collect();
+        swarm.push("child-143-uuid".into());
+        let swarm: Vec<&str> = swarm.iter().map(String::as_str).collect();
+        let found = spawn_calls(&path, &swarm).unwrap();
+        assert_eq!(found.get("child-143-uuid").map(String::as_str), Some("call-direct-143"));
+
+        // A sibling's truncated protobuf must not hide the requested child's spawn call.
+        let sub = world.base.join("brain/p/.system_generated/subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("other.json"), r#"{"conversationId":"other"}"#).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO steps(idx, step_payload) VALUES (2, ?1)",
+            rusqlite::params![b"\x0a\x7fother".as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+        let got = super::super::spawn_calls_in_session(&world.base, "p", None, &["child-143-uuid"]);
+        assert_eq!(got["child-143-uuid"], "call-direct-143");
     }
 }

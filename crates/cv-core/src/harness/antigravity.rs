@@ -47,7 +47,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 #[cfg(feature = "sqlite")]
 use std::collections::HashMap;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -623,7 +623,23 @@ impl Adapter for Antigravity {
             return Ok(Vec::new());
         }
         #[cfg(feature = "sqlite")]
-        let summaries = read_summaries_map(&loc.app_data_dir.join("conversation_summaries.db")).unwrap_or_default();
+        let summaries = {
+            let store = loc.app_data_dir.join("conversation_summaries.db");
+            forest_inventory("antigravity-summaries", &store, |_| {
+                let rows = read_summaries_map(&store)?;
+                // Allow for the row and short metadata, plus the two free-text fields.
+                let bytes = rows.capacity() * 1024
+                    + rows
+                        .values()
+                        .map(|row| {
+                            row.title.as_ref().map_or(0, String::capacity)
+                                + row.preview.as_ref().map_or(0, String::capacity)
+                        })
+                        .sum::<usize>();
+                Ok((rows, bytes))
+            })
+            .unwrap_or_default()
+        };
         let spawn_calls = {
             let children: Vec<&str> = descriptors.iter().map(|desc| desc.conversation_id.as_str()).collect();
             spawn_calls_in_session(&loc.app_data_dir, &loc.id, Some(&r.path), &children)
@@ -2238,6 +2254,10 @@ fn is_native_store(path: &Path) -> bool {
 }
 
 fn open_transcript(path: &Path) -> Result<jsonl::Read> {
+    open_transcript_with_reads(path, &mut ReadSet::default())
+}
+
+fn open_transcript_with_reads(path: &Path, reads: &mut ReadSet) -> Result<jsonl::Read> {
     #[cfg(not(feature = "sqlite"))]
     anyhow::ensure!(
         !is_native_store(path),
@@ -2250,7 +2270,6 @@ fn open_transcript(path: &Path) -> Result<jsonl::Read> {
     let Some(directory) = chunk_directory(path) else {
         return jsonl::Read::open(path);
     };
-    let mut reads = ReadSet::default();
     reads.record(directory);
     let mut chunks = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
@@ -2274,7 +2293,7 @@ fn open_transcript(path: &Path) -> Result<jsonl::Read> {
         fs::File::open(path)?;
         anyhow::bail!("empty Antigravity chunk history");
     }
-    let input = jsonl::Read::with(crate::json::JsonSource::capture_with_reads(path, &reads)?)?;
+    let input = jsonl::Read::with(crate::json::JsonSource::capture_with_reads(path, reads)?)?;
     let arena = std::sync::Arc::new(super::store::bytes::ByteSource::arena()?);
     let (_, len) = arena.append(|output| {
         for (expected, (index, path)) in chunks.into_iter().enumerate() {
@@ -4282,6 +4301,57 @@ fn find_swarm_registry(app_data_dir: &Path, session_id: &str, parent_hint: Optio
         .cloned()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Reads of a spawner's history this thread made: a test's count of an operation's scans.
+    static SPAWN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn forest_baseline(path: &Path) -> ReadSet {
+    let mut baseline = ReadSet::default();
+    if path.extension().is_some_and(|ext| ext == "db") {
+        baseline.record_sqlite(path);
+    } else {
+        baseline.record(path);
+    }
+    baseline
+}
+
+#[cfg(feature = "sqlite")]
+/// Retry a summary snapshot once uncached if a writer races the inventory checks.
+fn forest_inventory<T: Send + Sync + 'static>(
+    namespace: &'static str,
+    path: &Path,
+    load: impl Fn(&mut ReadSet) -> Result<(T, usize)>,
+) -> Option<std::sync::Arc<T>> {
+    let baseline = forest_baseline(path);
+    let mut load_failed = false;
+    let result = crate::source::inventory(namespace, path, &baseline, || {
+        let mut reads = ReadSet::default();
+        let (value, bytes) = load(&mut reads).inspect_err(|_| load_failed = true)?;
+        Ok((value, reads, bytes))
+    });
+    match result {
+        Ok((value, _)) => Some(value),
+        Err(_) if load_failed => None,
+        Err(_) => load(&mut ReadSet::default())
+            .ok()
+            .map(|(value, _)| std::sync::Arc::new(value)),
+    }
+}
+
+/// Spawn links are append-only within an operation. Only misses need a freshness check.
+#[derive(Default)]
+struct SpawnCalls {
+    asked: HashSet<String>,
+    calls: BTreeMap<String, String>,
+    reads: ReadSet,
+    scans: usize,
+    batch_failed: bool,
+}
+
+/// The calls in `spawner_id`'s history that made `children`. A live parent can grow
+/// between every sibling, so defer further misses after two extra scans to the next operation.
 fn spawn_calls_in_session(
     app_data_dir: &Path,
     spawner_id: &str,
@@ -4291,28 +4361,103 @@ fn spawn_calls_in_session(
     if children.is_empty() {
         return BTreeMap::new();
     }
-    #[cfg(feature = "sqlite")]
-    {
-        let store = app_data_dir.join("conversations").join(format!("{spawner_id}.db"));
-        if store.is_file() {
-            return native::spawn_calls(&store, children).unwrap_or_default();
-        }
-    }
-    let log = transcript_hint
-        .filter(|p| !is_native_store(p) && descriptor_parent(p).is_none() && p.is_file())
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            select_session_source(app_data_dir, spawner_id)
-                .filter(|p| !is_native_store(p) && descriptor_parent(p).is_none())
-        });
-    let Some(log) = log else {
+    let store = app_data_dir.join("conversations").join(format!("{spawner_id}.db"));
+    let history = if cfg!(feature = "sqlite") && store.is_file() {
+        Some(store)
+    } else {
+        transcript_hint
+            .filter(|p| !is_native_store(p) && descriptor_parent(p).is_none() && p.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                select_session_source(app_data_dir, spawner_id)
+                    .filter(|p| !is_native_store(p) && descriptor_parent(p).is_none())
+            })
+    };
+    let Some(history) = history else {
         return BTreeMap::new();
     };
-    jsonl_spawn_calls(&log, spawner_id, children).unwrap_or_default()
+    // `listed` runs its initializer outside its lock. Serialize only slot creation,
+    // never history I/O, so simultaneous first readers get the same per-parent lock.
+    use std::sync::Mutex;
+    let slot = {
+        static CREATE: Mutex<()> = Mutex::new(());
+        let _guard = CREATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::source::listed::<Mutex<SpawnCalls>>(&history, || Some(Default::default())).unwrap_or_default()
+    };
+    let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = &mut *guard;
+    const MAX_SCANS: usize = 3;
+    if found.scans < MAX_SCANS
+        && children.iter().any(|id| !found.calls.contains_key(*id))
+        && (children.iter().any(|id| !found.asked.contains(*id)) || !found.reads.fresh(&mut Probe::default()))
+    {
+        let scan = |wanted: &[&str], reads: &mut ReadSet| {
+            #[cfg(test)]
+            SPAWN_SCANS.with(|n| n.set(n.get() + 1));
+            #[cfg(feature = "sqlite")]
+            if is_native_store(&history) {
+                return native::spawn_calls(&history, wanted);
+            }
+            jsonl_spawn_calls(&history, spawner_id, wanted, reads)
+        };
+        // Capture before reading: concurrent growth can refresh a later miss, not force a retry now.
+        found.reads = forest_baseline(&history);
+        let mut result = None;
+        if !found.batch_failed {
+            found.asked.extend(known_children(app_data_dir, spawner_id));
+            found.asked.extend(children.iter().map(|id| (*id).to_owned()));
+            found.scans += 1;
+            let wanted: Vec<_> = found.asked.iter().map(String::as_str).collect();
+            match scan(&wanted, &mut found.reads) {
+                Ok(calls) => result = Some(calls),
+                Err(_) => {
+                    found.batch_failed = true;
+                    found.asked.clear();
+                }
+            }
+        }
+        // A malformed sibling or oversized batch must not hide a readable child.
+        // Do not repeat the failed batch; narrow scans share the same operation budget.
+        if found.batch_failed && found.scans < MAX_SCANS {
+            found.scans += 1;
+            found.asked.extend(children.iter().map(|id| (*id).to_owned()));
+            result = scan(children, &mut found.reads).ok();
+        }
+        for (id, call) in result.into_iter().flatten() {
+            found.calls.entry(id).or_insert(call);
+        }
+    }
+    children
+        .iter()
+        .filter_map(|child| Some(((*child).to_owned(), found.calls.get(*child)?.clone())))
+        .collect()
 }
 
-fn jsonl_spawn_calls(path: &Path, spawner_id: &str, children: &[&str]) -> Result<BTreeMap<String, String>> {
-    let input = open_transcript(path)?;
+/// The children `spawner_id`'s descriptors name, and the members of the swarm it belongs to.
+fn known_children(app_data_dir: &Path, spawner_id: &str) -> HashSet<String> {
+    let descriptors = app_data_dir
+        .join("brain")
+        .join(spawner_id)
+        .join(".system_generated/subagents");
+    let mut children: HashSet<String> = fs::read_dir(descriptors)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".json")?.to_owned()))
+        .collect();
+    if let Some(registry) = find_swarm_registry(app_data_dir, spawner_id, None) {
+        children.extend(registry.name_by_id.into_keys());
+    }
+    children
+}
+
+fn jsonl_spawn_calls(
+    path: &Path,
+    spawner_id: &str,
+    children: &[&str],
+    reads: &mut ReadSet,
+) -> Result<BTreeMap<String, String>> {
+    let input = open_transcript_with_reads(path, reads)?;
     let mut order = StepOrder::default();
     input.snapshot(0, input.len(), |line| {
         order.ingest(&line)?;
@@ -5424,6 +5569,78 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("missing Antigravity chunk"));
+    }
+
+    #[test]
+    fn many_subagents_read_their_spawner_once_per_operation() {
+        let world = crate::test_world("agy-spawner-once");
+        let app = world.base.join("antigravity-cli");
+        let log = |id: &str| {
+            let logs = app.join("brain").join(id).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            logs.join("transcript_full.jsonl")
+        };
+        let spawn = |i: usize, child: &str| {
+            json!({"step_index":i,"type":"INVOKE_SUBAGENT","native_tool_id":format!("tc{i}"),
+                "content":json!({"conversationId":child}).to_string()})
+            .to_string()
+                + "\n"
+        };
+        let step = |i: usize| json!({"step_index":i,"type":"USER_INPUT","content":"work"}).to_string() + "\n";
+        let ids: Vec<String> = (0..50).map(|i| format!("{i:08}-2222-4222-8222-222222222222")).collect();
+        let descriptors = app.join("brain").join(PARENT_ID).join(".system_generated/subagents");
+        fs::create_dir_all(&descriptors).unwrap();
+        for id in &ids {
+            fs::write(
+                descriptors.join(format!("{id}.json")),
+                json!({"conversationId":id}).to_string(),
+            )
+            .unwrap();
+            fs::write(log(id), step(0)).unwrap();
+        }
+        // The last child's spawn is not in the parent's history yet.
+        let parent = log(PARENT_ID);
+        let rows: String = ids[..49].iter().enumerate().map(|(i, id)| spawn(i, id)).collect();
+        fs::write(&parent, &rows).unwrap();
+
+        let adapter = Antigravity::with_home(&app);
+        let read = |id: &str| {
+            adapter
+                .parse(&SessionRef::new(id, Harness::Antigravity, log(id)))
+                .unwrap()
+        };
+        let operation = |spawned: usize| {
+            let _operation = crate::source::read_scope();
+            let before = SPAWN_SCANS.with(std::cell::Cell::get);
+            for (i, id) in ids.iter().enumerate() {
+                let child = read(id);
+                assert_eq!(child.lineage.parent.as_deref(), Some(PARENT_ID));
+                let call = (i < spawned).then(|| format!("tc{i}"));
+                assert_eq!(child.lineage.spawned_by_tool_use, call, "child {i}");
+            }
+            SPAWN_SCANS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(operation(49), 1, "one read of the spawner for 50 children");
+
+        // A live parent grows between every sibling. Only the last child needs a new scan.
+        {
+            use std::io::Write as _;
+            let _operation = crate::source::read_scope();
+            let before = SPAWN_SCANS.with(std::cell::Cell::get);
+            let mut writer = fs::OpenOptions::new().append(true).open(&parent).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                let row = if i == 49 { spawn(i, id) } else { step(50 + i) };
+                writer.write_all(row.as_bytes()).unwrap();
+                assert_eq!(read(id).lineage.spawned_by_tool_use, Some(format!("tc{i}")));
+            }
+            let scans = SPAWN_SCANS.with(std::cell::Cell::get) - before;
+            assert!(scans <= 3, "{scans} scans of a growing parent");
+        }
+
+        // The next operation reads again: the parent's new row and a child's own new row.
+        fs::write(log(&ids[0]), step(0) + &step(1)).unwrap();
+        assert_eq!(operation(50), 1);
+        assert_eq!(read(&ids[0]).messages.len(), 2);
     }
 
     #[test]
