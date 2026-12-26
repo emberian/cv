@@ -89,6 +89,7 @@ pub mod stream;
 pub mod task;
 pub mod tools;
 pub(crate) mod utf8;
+pub mod wall;
 pub mod watch;
 
 pub use emit::{emit, EmitOptions, SidechainOf};

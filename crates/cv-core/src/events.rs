@@ -680,18 +680,41 @@ pub fn read_ref(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventRo
     Ok(rows)
 }
 
+/// Stream `r` once, whole, into an event `sink` that keeps no mark: through
+/// [`crate::stream::stream_counted`], which takes no checkpoint unless its pass asks. An event sink
+/// says yes to every [`MessageSink::wants_checkpoint`] (it *can* put its state in one), so as the
+/// outermost sink of a bare `try_stream` it had the adapter serialize its whole state after every
+/// record: O(records x state). A 456 MB Claude transcript with a large skipped-parent map read at
+/// about 3 MB/s and took over 20 minutes.
+pub(crate) fn stream_whole(adapter: &dyn crate::Adapter, r: &SessionRef, sink: &mut dyn MessageSink) -> Result<()> {
+    crate::stream::stream_counted(
+        adapter,
+        r,
+        &crate::Demand::LEAN.with_spans(),
+        sink,
+        crate::stream::Pass::default(),
+    )?;
+    Ok(())
+}
+
 fn read_ref_rows(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventRow>> {
     #[cfg(feature = "sqlite")]
     let backing = crate::custody::backing_for(r)?;
     #[cfg(not(feature = "sqlite"))]
     let backing: Option<Box<dyn crate::Adapter>> = None;
     if needs_ingest(r) {
-        if crate::env::frozen() {
+        // A frozen command may not write the catalog, and a read under a wall may be cut short,
+        // so it must not be recorded as the whole source: both read live and keep nothing.
+        if crate::env::frozen() || crate::wall::bounded() {
             let adapter = backing
                 .or_else(|| crate::harness::for_harness(r.harness))
                 .ok_or_else(|| anyhow::anyhow!("no adapter for {}", r.harness))?;
             let mut sink = EventSink::new(r.cwd.clone()).with_source(r.path.clone());
-            adapter.try_stream(r, &crate::Demand::LEAN.with_spans(), &mut sink)?;
+            stream_whole(
+                adapter.as_ref(),
+                r,
+                &mut crate::wall::Guard::new(&r.id, &r.path, &mut sink),
+            )?;
             let mut events = sink.into_events()?;
             // Match catalog order.
             events.sort_by_key(|e| (e.msg_idx, e.kind));
@@ -1252,7 +1275,7 @@ mod db {
             .ok_or_else(|| anyhow::anyhow!("no adapter for {}", r.harness))?;
         let source = crate::source::Probe::default().snapshot(r);
         let mut sink = SpoolingSink::new(r.cwd.clone()).with_source(r.path.clone());
-        adapter.try_stream(r, &crate::stream::Demand::LEAN.with_spans(), &mut sink)?;
+        stream_whole(adapter.as_ref(), r, &mut sink)?;
         let source = source.with_reads(sink.inner().dependencies());
         let events = sink.into_spool()?;
         let len = events.len();
@@ -2052,6 +2075,81 @@ mod tests {
     use super::*;
     use crate::ir::{Message, Role};
     use serde_json::json;
+
+    /// A sink that can put its state in a checkpoint, like [`EventSink`], counting the ones taken.
+    struct Marks(usize);
+    impl MessageSink for Marks {
+        fn message(&mut self, _: Message) -> Flow {
+            Flow::Continue
+        }
+        fn wants_checkpoint(&mut self, _: u64) -> bool {
+            true
+        }
+        fn checkpoint(&mut self, _: &mut Checkpoint) {
+            self.0 += 1;
+        }
+    }
+
+    /// A Claude session of 100 records, each a `Read` of its own file.
+    fn reads_a_hundred_files(dir: &std::path::Path) -> SessionRef {
+        let records: String = (0..100)
+            .map(|i| {
+                let parent = (i > 0).then(|| format!("u{}", i - 1));
+                let record = json!({
+                    "type": "assistant", "uuid": format!("u{i}"), "parentUuid": parent, "sessionId": "00c0ffee",
+                    "timestamp": "2026-10-11T08:00:00Z",
+                    "message": {"id": format!("m{i}"), "role": "assistant", "model": "claude-test-1", "content": [
+                        {"type": "tool_use", "id": format!("t{i}"), "name": "Read",
+                         "input": {"file_path": format!("src/{i}.rs")}}]},
+                });
+                format!("{record}\n")
+            })
+            .collect();
+        let path = dir.join("00c0ffee.jsonl");
+        std::fs::write(&path, records).unwrap();
+        SessionRef::new("00c0ffee", crate::Harness::Claude, path)
+    }
+
+    #[test]
+    fn an_event_read_under_a_passed_wall_stops_and_records_nothing() {
+        let world = crate::test_world("events-wall");
+        let r = reads_a_hundred_files(&world.base);
+        let open = Some(crate::wall::Wall::new(
+            std::time::Duration::from_secs(600),
+            "--wall-secs",
+        ));
+        let (whole, cuts) = crate::wall::within(open, || read_ref(&r, None));
+        let whole = whole.unwrap();
+        assert!(!whole.is_empty() && cuts.is_empty());
+        assert!(needs_ingest(&r), "a bounded read recorded the source");
+        let passed = Some(crate::wall::Wall::new(std::time::Duration::ZERO, "--wall-secs"));
+        let (rows, cuts) = crate::wall::within(passed, || read_ref(&r, None));
+        assert!(rows.unwrap().len() < whole.len());
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].session, "00c0ffee");
+        // A read the wall may cut keeps nothing, so the next unbounded read still ingests it whole.
+        assert!(needs_ingest(&r), "a cut read recorded the source");
+        let again = crate::wall::within(None, || read_ref(&r, None)).0.unwrap();
+        assert_eq!(again.len(), whole.len());
+        assert!(!needs_ingest(&r));
+    }
+
+    #[test]
+    fn a_whole_event_read_takes_no_checkpoint_per_record() {
+        let world = crate::test_world("events-whole-read");
+        let r = reads_a_hundred_files(&world.base);
+        let adapter = crate::harness::for_harness(crate::Harness::Claude).unwrap();
+        // Not vacuous: as the outermost sink of a bare stream, it is asked at every record.
+        let mut bare = Marks(0);
+        adapter
+            .try_stream(&r, &crate::Demand::LEAN.with_spans(), &mut bare)
+            .unwrap();
+        assert!(bare.0 > 50, "a bare stream checkpointed {} times", bare.0);
+        // Each of those serialized the adapter's whole state: an event read keeps no mark.
+        let mut whole = Marks(0);
+        stream_whole(adapter.as_ref(), &r, &mut whole).unwrap();
+        assert_eq!(whole.0, 0, "an event read that keeps no mark took checkpoints");
+    }
 
     #[test]
     fn native_codex_patch_facts_deduplicate_by_exact_call_identity_across_checkpoints() {

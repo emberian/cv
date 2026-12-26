@@ -8,7 +8,9 @@
 //! a `:`-separated list, is still honored as an ad-hoc union on top — handy for one-off runs.)
 //!
 //! It also holds `[search] live_bytes`: the live-read budget a full-text search uses when the
-//! caller names none (below `--live-bytes`/`live_bytes=` and `$CV_LIVE_BYTES`).
+//! caller names none (below `--live-bytes`/`live_bytes=` and `$CV_LIVE_BYTES`), and
+//! `[pack] wall_secs`: the bound on a pack's source reads (below `--wall-secs` and
+//! `$CV_PACK_WALL_SECS`; [`crate::wall`]).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,8 @@ pub struct Config {
     pub exports: Vec<PathBuf>,
     /// `[search]`: defaults for full-text search.
     pub search: Search,
+    /// `[pack]`: defaults for `cv pack`.
+    pub pack: Pack,
     /// `[privacy]`: default scrubbing & session-admission profile for sharing/exports.
     pub privacy: ScrubProfile,
     /// `[replication.<name>]`: per-destination scrubbing & filter profiles for fleet/hub sync.
@@ -40,6 +44,9 @@ impl Serialize for Config {
         if !self.search.is_unset() {
             len += 1;
         }
+        if !self.pack.is_unset() {
+            len += 1;
+        }
         if !self.privacy.is_unset() {
             len += 1;
         }
@@ -50,6 +57,9 @@ impl Serialize for Config {
         map.serialize_entry("exports", &self.exports)?;
         if !self.search.is_unset() {
             map.serialize_entry("search", &self.search)?;
+        }
+        if !self.pack.is_unset() {
+            map.serialize_entry("pack", &self.pack)?;
         }
         if !self.privacy.is_unset() {
             map.serialize_entry("privacy", &self.privacy)?;
@@ -168,6 +178,8 @@ impl<'de> Deserialize<'de> for Config {
             #[serde(default)]
             search: Search,
             #[serde(default)]
+            pack: Pack,
+            #[serde(default)]
             privacy: ScrubProfile,
             #[serde(default)]
             replication: BTreeMap<String, serde_json::Value>,
@@ -186,6 +198,7 @@ impl<'de> Deserialize<'de> for Config {
         Ok(Config {
             exports: wire.exports,
             search: wire.search,
+            pack: wire.pack,
             privacy: wire.privacy,
             replication,
             replication_overrides,
@@ -200,9 +213,30 @@ pub struct Search {
     /// nor `$CV_LIVE_BYTES` names a budget. Unset: every session the index has not seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_bytes: Option<u64>,
+    /// Seconds a search may spend reading unindexed sessions live when neither `--wall-secs` nor
+    /// `$CV_SEARCH_WALL_SECS` names a bound; `0` for none. Unset:
+    /// [`crate::wall::SEARCH_WALL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
 }
 
 impl Search {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The `[pack]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pack {
+    /// Seconds a pack may spend reading sources when neither `--wall-secs` nor
+    /// `$CV_PACK_WALL_SECS` names a bound; `0` for none. Unset:
+    /// [`crate::wall::PACK_WALL_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
+}
+
+impl Pack {
     fn is_unset(&self) -> bool {
         *self == Self::default()
     }
@@ -262,6 +296,7 @@ pub fn save(cfg: &Config) -> Result<PathBuf> {
     let known_table = known.as_table().context("serialized config must be a TOML table")?;
     let table = document.as_table_mut().context("config must be a TOML table")?;
     update_search_section(table, known_table.get("search"));
+    update_pack_section(table, known_table.get("pack"));
     update_privacy_section(table, known_table.get("privacy"));
     if cfg.replication.is_empty() {
         table.remove("replication");
@@ -288,6 +323,7 @@ pub fn save(cfg: &Config) -> Result<PathBuf> {
 fn update_search_section(doc: &mut toml::map::Map<String, toml::Value>, known: Option<&toml::Value>) {
     if let Some(existing) = doc.get_mut("search").and_then(toml::Value::as_table_mut) {
         existing.remove("live_bytes");
+        existing.remove("wall_secs");
         if let Some(known_tbl) = known.and_then(toml::Value::as_table) {
             for (k, v) in known_tbl {
                 existing.insert(k.clone(), v.clone());
@@ -300,6 +336,23 @@ fn update_search_section(doc: &mut toml::map::Map<String, toml::Value>, known: O
         doc.insert("search".into(), known_val.clone());
     } else {
         doc.remove("search");
+    }
+}
+
+fn update_pack_section(doc: &mut toml::map::Map<String, toml::Value>, known: Option<&toml::Value>) {
+    let existing = doc.get_mut("pack").and_then(toml::Value::as_table_mut);
+    match (existing, known.and_then(toml::Value::as_table)) {
+        (Some(existing), known) => {
+            existing.remove("wall_secs");
+            existing.extend(known.into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
+            if existing.is_empty() {
+                doc.remove("pack");
+            }
+        }
+        (None, Some(known)) => {
+            doc.insert("pack".into(), toml::Value::Table(known.clone()));
+        }
+        (None, None) => {}
     }
 }
 
@@ -444,6 +497,20 @@ mod tests {
         cfg.exports.push("/new".into());
         save(&cfg).unwrap();
         assert_eq!(load().search.live_bytes, Some(52_428_800));
+    }
+
+    #[test]
+    fn reads_and_keeps_the_pack_wall_secs_default() {
+        let _world = crate::test_world("config-pack-wall-secs");
+        let path = save(&Config::default()).unwrap();
+        assert_eq!(load().pack.wall_secs, None);
+        std::fs::write(&path, "[pack]\nwall_secs = 0\n").unwrap();
+        assert_eq!(load().pack.wall_secs, Some(0));
+        // Registering an export keeps it.
+        let mut cfg = load_for_update().unwrap();
+        cfg.exports.push("/new".into());
+        save(&cfg).unwrap();
+        assert_eq!(load().pack.wall_secs, Some(0));
     }
 
     #[test]
