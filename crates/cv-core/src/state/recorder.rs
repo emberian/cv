@@ -428,8 +428,8 @@ pub struct RecorderServer {
     committer_thread: Option<JoinHandle<()>>,
     #[cfg(unix)]
     hooks_thread: Option<JoinHandle<()>>,
-    #[cfg(not(unix))]
-    _owner_lock: Option<File>,
+    // Drop runs stop_inner (including the hook receiver join) before releasing this file.
+    _owner_lock: Arc<File>,
 }
 
 impl RecorderServer {
@@ -448,7 +448,7 @@ impl RecorderServer {
         let deadline = Instant::now() + Duration::from_secs(3);
         let owner_lock = loop {
             if let Some(lock) = store.try_acquire_owner_lock()? {
-                break lock;
+                break Arc::new(lock);
             }
             if Instant::now() >= deadline {
                 return Err(StateError::Io(std::io::Error::new(
@@ -542,6 +542,7 @@ impl RecorderServer {
             let fault_commit = Arc::clone(&fault_mode);
             let commit_sock_path = sock_path.clone();
             let commit_epoch = epoch.clone();
+            let crash_lock = Arc::clone(&owner_lock);
 
             let committer_thread = std::thread::Builder::new()
                 .name("cv-state-commit".into())
@@ -591,8 +592,11 @@ impl RecorderServer {
                         );
                     }
                     drop(conn);
-                    let _ = FileExt::unlock(&owner_lock);
-                    drop(owner_lock);
+                    if crashed_unclean {
+                        // Fault injection simulates process death while the test still
+                        // holds RecorderServer and waits for serverless fallback.
+                        let _ = FileExt::unlock(crash_lock.as_ref());
+                    }
                 })?;
 
             let mut owner = Self {
@@ -601,6 +605,7 @@ impl RecorderServer {
                 fault_mode,
                 stop,
                 sock_path,
+                _owner_lock: owner_lock,
                 hooks_thread: None,
                 acceptor_thread: Some(acceptor_thread),
                 committer_thread: Some(committer_thread),
@@ -621,7 +626,7 @@ impl RecorderServer {
                 epoch,
                 fault_mode,
                 stop,
-                _owner_lock: Some(owner_lock),
+                _owner_lock: owner_lock,
             })
         }
     }
@@ -666,10 +671,6 @@ impl RecorderServer {
             if let Some(h) = self.committer_thread.take() {
                 let _ = h.join();
             }
-        }
-        #[cfg(not(unix))]
-        if let Some(lock) = self._owner_lock.take() {
-            let _ = FileExt::unlock(&lock);
         }
     }
 }
@@ -855,4 +856,20 @@ fn write_wire_response(stream: &mut UnixStream, resp: &WireResponse) -> std::io:
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
     stream.flush()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn ownership_outlives_the_committer_until_worker_handoff() {
+    let _world = crate::test_world("recorder-handoff");
+    let store = StateStore::default_store().unwrap();
+    let mut old = RecorderServer::start(store.clone(), "old").unwrap();
+    old.stop.store(true, Ordering::Release);
+    old.committer_thread.take().unwrap().join().unwrap();
+    assert!(store.try_acquire_owner_lock().unwrap().is_none());
+    old.shutdown();
+    let replacement = RecorderServer::start(store.clone(), "new").unwrap();
+    assert!(store.hook_socket_path().exists());
+    replacement.shutdown();
+    assert!(!store.hook_socket_path().exists());
 }

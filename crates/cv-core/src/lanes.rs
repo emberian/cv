@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{Block, Message, MessageKind, Role, SessionRef, Usage};
+use crate::source::{FileId, Prefix};
 use crate::stream::{Demand, Flow};
 use crate::AgentRef;
 
@@ -874,10 +875,13 @@ fn wal_path_of(db_path: &std::path::Path) -> PathBuf {
 }
 
 #[cfg(feature = "sqlite")]
-fn state_memo_key(
-    db_path: &std::path::Path,
-    wal_path: &std::path::Path,
-) -> Option<(crate::source::FileId, Option<crate::source::FileId>, u64)> {
+type StateKey = (crate::source::FileId, Option<crate::source::FileId>, u64);
+
+#[cfg(feature = "sqlite")]
+type StateSnapshot = (std::sync::Arc<[LaneEvent]>, Option<StateKey>);
+
+#[cfg(feature = "sqlite")]
+fn state_memo_key(db_path: &std::path::Path, wal_path: &std::path::Path) -> Option<StateKey> {
     let db_id = crate::source::FileId::at(db_path)?;
     let wal_id = crate::source::FileId::at(wal_path);
     let write_gen = IN_PROC_LANE_WRITE_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -888,16 +892,16 @@ fn state_memo_key(
 fn load_events_from_state_store(
     db_path: &std::path::Path,
     wal_path: &std::path::Path,
-) -> Option<(std::sync::Arc<[LaneEvent]>, bool)> {
+    before: StateKey,
+) -> Option<StateSnapshot> {
     let meta = std::fs::metadata(db_path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let before = state_memo_key(db_path, wal_path);
     let reader = crate::harness::store::sqlite::open_ro(db_path).ok()?;
     let raw = reader
         .read_snapshot(|conn, _reads| {
-            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if ver == 0 {
                 return Ok(Vec::new());
             }
@@ -999,12 +1003,43 @@ fn load_events_from_state_store(
         })
         .ok()?;
     drop(reader);
-    let after = state_memo_key(db_path, wal_path);
-    let stable = before.is_some() && before == after;
+    // A concurrent commit can follow this comparison at any time. Never
+    // label the returned rows with a fresh stat taken by the caller.
+    let validated = state_memo_key(db_path, wal_path).filter(|post_close| *post_close == before);
     let mut raw = raw;
     raw.sort_by_key(|a| (a.0, a.1, a.2));
     let events: Vec<LaneEvent> = raw.into_iter().map(|(_, _, _, ev)| ev).collect();
-    Some((events.into(), stable))
+    Some((events.into(), validated))
+}
+
+#[cfg(feature = "sqlite")]
+fn read_state_ledger(
+    load: impl FnOnce(&std::path::Path, &std::path::Path, StateKey) -> Option<StateSnapshot>,
+) -> Option<std::sync::Arc<[LaneEvent]>> {
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+    type Memo = HashMap<PathBuf, (StateKey, Arc<[LaneEvent]>)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+
+    let db_path = ledger_path();
+    let wal_path = wal_path_of(&db_path);
+    let before = state_memo_key(&db_path, &wal_path)?;
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some((_, rows)) = memo
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&db_path)
+        .filter(|(seen, _)| *seen == before)
+    {
+        return Some(Arc::clone(rows));
+    }
+    let (rows, validated) = load(&db_path, &wal_path, before)?;
+    if let Some(key) = validated {
+        memo.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(db_path, (key, Arc::clone(&rows)));
+    }
+    Some(rows)
 }
 
 /// Every row of the lane ledger in chronological/commit order, backed by `$CLUSTERVISION_HOME/state.db`
@@ -1014,49 +1049,18 @@ fn load_events_from_state_store(
 /// `hook_forest` and `--subagents` reuse one `Arc<[LaneEvent]>` across unchanged reads and
 /// invalidate immediately on in-process or cross-process WAL commits.
 pub fn read_ledger() -> std::sync::Arc<[LaneEvent]> {
-    use crate::source::FileId;
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, OnceLock};
 
     static EMPTY: OnceLock<Arc<[LaneEvent]>> = OnceLock::new();
     let empty = || Arc::clone(EMPTY.get_or_init(|| Arc::from([])));
 
     #[cfg(feature = "sqlite")]
     {
-        type StateKey = (FileId, Option<FileId>, u64);
-        type Memo = HashMap<PathBuf, (StateKey, Arc<[LaneEvent]>)>;
-        static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
-
-        let db_path = ledger_path();
-        let wal_path = wal_path_of(&db_path);
-        let Some(before) = state_memo_key(&db_path, &wal_path) else {
-            return empty();
-        };
-        let memo = MEMO.get_or_init(Default::default);
-        if let Some((_, rows)) = memo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&db_path)
-            .filter(|(seen, _)| *seen == before)
-        {
-            return Arc::clone(rows);
-        }
-        let (rows, stable) = match load_events_from_state_store(&db_path, &wal_path) {
-            Some(pair) => pair,
-            None => (empty(), true),
-        };
-        if stable {
-            if let Some(post_close) = state_memo_key(&db_path, &wal_path) {
-                if post_close.2 == before.2 {
-                    memo.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(db_path, (post_close, Arc::clone(&rows)));
-                }
-            }
-        }
-        rows
+        read_state_ledger(load_events_from_state_store).unwrap_or_else(empty)
     }
     #[cfg(not(feature = "sqlite"))]
     {
+        use std::sync::{Mutex, PoisonError};
         type Memo = HashMap<PathBuf, (FileId, Arc<[LaneEvent]>)>;
         static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
         let path = ledger_path();
@@ -1221,6 +1225,7 @@ pub struct Parents(std::collections::HashMap<PathBuf, ParentRead>);
 
 #[derive(Debug, Default)]
 struct ParentRead {
+    observed: Option<Observed>,
     from: u64,
     read_to: u64,
     /// The last return of each agent: the byte its record ends at, and when.
@@ -1231,25 +1236,29 @@ impl Parents {
     /// Read on in the parents of `watches`, and forget all others. Reading starts where the first of
     /// them does.
     pub fn read(&mut self, watches: &[&TurnWatch]) -> Result<(), Vec<(PathBuf, anyhow::Error)>> {
-        let mut wanted: std::collections::HashMap<&PathBuf, (crate::ir::Harness, u64)> = Default::default();
-        for watch in watches {
+        let mut wanted: HashMap<&PathBuf, &TurnWatch> = HashMap::new();
+        for &watch in watches {
             if let Some((_, path)) = &watch.parent {
-                let from = &mut wanted.entry(path).or_insert((watch.harness, watch.parent_from)).1;
-                *from = watch.parent_from.min(*from);
+                let first = wanted.entry(path).or_insert(watch);
+                if watch.parent_from < first.parent_from {
+                    *first = watch;
+                }
             }
         }
         self.0.retain(|path, _| wanted.contains_key(path));
         let mut unread = Vec::new();
-        for (path, (harness, from)) in wanted {
-            let read = self.0.entry(path.clone()).or_default();
-            if from < read.from || read.read_to < from {
-                *read = ParentRead {
-                    from,
-                    read_to: from,
-                    ..ParentRead::default()
-                };
+        for (path, watch) in wanted {
+            let start = || ParentRead {
+                from: watch.parent_from,
+                read_to: watch.parent_from,
+                observed: watch.parent_origin,
+                ..ParentRead::default()
+            };
+            let read = self.0.entry(path.clone()).or_insert_with(start);
+            if watch.parent_from < read.from {
+                *read = start();
             }
-            if let Err(error) = read.go_on(path, harness) {
+            if let Err(error) = read.go_on(path, watch.harness) {
                 unread.push((path.clone(), error));
             }
         }
@@ -1262,20 +1271,32 @@ impl Parents {
 
     fn returned(&self, watch: &TurnWatch) -> Option<DateTime<Utc>> {
         let (agent, path) = watch.parent.as_ref()?;
-        let (end, at) = self.0.get(path)?.returned.get(agent)?;
-        (*end > watch.parent_from).then_some(*at)
+        let read = self.0.get(path)?;
+        let (end, at) = read.returned.get(agent)?;
+        // A join offset only excludes earlier records of the original file.
+        let after_join = *end > watch.parent_from
+            || watch
+                .parent_origin
+                .zip(read.observed)
+                .is_some_and(|(old, now)| !old.id.grew_into(&old.prefix, &now.id, path));
+        after_join.then_some(*at)
     }
 }
 
 impl ParentRead {
     fn go_on(&mut self, path: &std::path::Path, harness: crate::ir::Harness) -> Result<()> {
-        if !grown(path, self.read_to)? {
+        let Some((current, replaced)) = Observed::change(path, self.observed)? else {
             return Ok(());
+        };
+        if replaced || current.id.len < self.read_to {
+            self.returned.clear();
+            self.read_to = 0;
         }
         let Some(adapter) = crate::harness::rootless(harness) else {
             return Ok(());
         };
         if let Some(more) = adapter.returned_agents(path, self.read_to)? {
+            self.observed = Some(current);
             self.read_to = more.read_to;
             for (agent, end, at) in more.agents {
                 self.returned.insert(agent, (end, at));
@@ -1285,41 +1306,52 @@ impl ParentRead {
     }
 }
 
-/// Byte offset of a whole JSONL record boundary within the last `window` bytes of `path`.
-fn tail_record_start(path: &std::path::Path, window: u64) -> u64 {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let Ok(meta) = file.metadata() else {
-        return 0;
-    };
-    let len = meta.len();
-    if len <= window {
-        return 0;
-    }
-    let start = len - window;
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return len;
-    }
-    let mut buf = vec![0u8; window as usize];
-    let Ok(read) = file.read(&mut buf) else {
-        return len;
-    };
-    match buf[..read].iter().position(|&b| b == b'\n') {
-        Some(nl) if start + nl as u64 + 1 <= len => start + nl as u64 + 1,
-        _ => len,
+/// The observed extent includes any unfinished record. The committed offset
+/// stays at the previous LF so a later append can finish that record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Observed {
+    id: FileId,
+    prefix: Prefix,
+}
+
+impl Observed {
+    fn change(path: &std::path::Path, previous: Option<Self>) -> Result<Option<(Self, bool)>> {
+        let id = FileId::of(&std::fs::metadata(path)?).context("missing transcript timestamps")?;
+        if previous.is_some_and(|old| old.id == id) {
+            return Ok(None);
+        }
+        let replaced = previous.is_some_and(|old| !old.id.grew_into(&old.prefix, &id, path));
+        let prefix = Prefix::of(&std::fs::File::open(path)?, id.len).context("cannot sample transcript")?;
+        anyhow::ensure!(prefix.ino == id.ino, "transcript changed while opening");
+        Ok(Some((Self { id, prefix }, replaced)))
     }
 }
 
-/// Whether there is anything after byte `from`. A transcript that got shorter was written anew, and
-/// what was read of it says nothing any more.
-fn grown(path: &std::path::Path, from: u64) -> Result<bool> {
-    let len = std::fs::metadata(path)?.len();
-    if len < from {
-        anyhow::bail!("it was {from} bytes long and is now {len}");
+/// Last complete record boundary at or before `end`. Even a single record
+/// larger than the tail window must be read from its beginning after a reseed.
+fn record_boundary(path: &std::path::Path, mut end: u64) -> Result<u64> {
+    use crate::harness::store::jsonl::ranges::read_exact_at;
+    if end == 0 {
+        return Ok(0);
     }
-    Ok(len > from)
+    let file = std::fs::File::open(path)?;
+    let mut buf = vec![0; end.min(64 * 1024) as usize];
+    while end != 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let bytes = &mut buf[..(end - start) as usize];
+        read_exact_at(&file, bytes, start)?;
+        if let Some(at) = bytes.iter().rposition(|&b| b == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// Adapter checkpoint at the last complete record.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnState {
+    pub(crate) antigravity: crate::harness::antigravity::TurnTools,
 }
 
 /// Follows one conversation from a point in its transcript, reading each byte once.
@@ -1329,8 +1361,19 @@ pub struct TurnWatch {
     pub transcript: PathBuf,
     /// A sub-agent's id, and its parent's transcript.
     pub parent: Option<(String, PathBuf)>,
+    #[serde(default)]
+    observed: Option<Observed>,
+    #[serde(default)]
+    state: TurnState,
+    #[serde(default)]
+    seed_tail: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    scans: usize,
     from: u64,
     parent_from: u64,
+    #[serde(default)]
+    parent_origin: Option<Observed>,
     /// The last word of its own transcript: when, and whether the turn was over with it.
     own: Option<(DateTime<Utc>, bool)>,
     #[serde(default)]
@@ -1340,25 +1383,30 @@ pub struct TurnWatch {
 impl TurnWatch {
     /// Watch from the present end of the transcripts on.
     pub fn from_now(harness: crate::ir::Harness, transcript: PathBuf, parent: Option<(String, PathBuf)>) -> Self {
-        let len = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
-        Self {
-            from: len(&transcript),
-            parent_from: parent.as_ref().map_or(0, |(_, path)| len(path)),
-            harness,
-            transcript,
-            parent,
-            own: None,
-            unread: None,
+        let mut watch = Self::from_tail(harness, transcript, parent);
+        watch.seed_tail = false;
+        if let Ok(Some((current, _))) = Observed::change(&watch.transcript, None) {
+            watch.from = record_boundary(&watch.transcript, current.id.len).unwrap_or(current.id.len);
+            watch.observed = Some(current);
         }
+        watch
     }
 
-    /// Watch seeded from a record boundary near the tail of `transcript` (last 64 KiB), so the
-    /// first check observes whether the conversation is already between turns or mid-turn.
+    /// Read from a record boundary near the tail (last 64 KiB) on the first poll.
     pub fn from_tail(harness: crate::ir::Harness, transcript: PathBuf, parent: Option<(String, PathBuf)>) -> Self {
-        let len = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+        let parent_origin = parent
+            .as_ref()
+            .and_then(|(_, path)| Observed::change(path, None).ok().flatten())
+            .map(|(current, _)| current);
         Self {
-            from: tail_record_start(&transcript, 64 * 1024),
-            parent_from: parent.as_ref().map_or(0, |(_, path)| len(path)),
+            observed: None,
+            state: TurnState::default(),
+            seed_tail: true,
+            #[cfg(test)]
+            scans: 0,
+            from: 0,
+            parent_from: parent_origin.map_or(0, |current| current.id.len),
+            parent_origin,
             harness,
             transcript,
             parent,
@@ -1371,13 +1419,43 @@ impl TurnWatch {
     /// this, so that a sub-agent resumed in between is seen as resumed. A transcript that has not
     /// grown costs one `stat`.
     pub fn has_stopped(&mut self, parents: &Parents) -> Result<bool> {
-        if grown(&self.transcript, self.from)? {
-            let turn = crate::harness::rootless(self.harness)
-                .map(|adapter| adapter.turn(&self.transcript, self.from))
-                .transpose()?
-                .flatten()
-                .context("cv cannot tell a turn in this harness's transcripts")?;
+        if let Some((current, replaced)) = Observed::change(&self.transcript, self.observed)? {
+            let reset = self.seed_tail || replaced || current.id.len < self.from;
+            let from = if reset {
+                record_boundary(&self.transcript, current.id.len.saturating_sub(64 * 1024))?
+            } else {
+                self.from
+            };
+            // Commit the parser state and offset together, only on a successful read.
+            let mut state = if reset {
+                TurnState::default()
+            } else {
+                self.state.clone()
+            };
+            let turn = if current.id.len > from {
+                #[cfg(test)]
+                {
+                    self.scans += 1;
+                }
+                crate::harness::rootless(self.harness)
+                    .map(|adapter| adapter.resume_turn(&self.transcript, from, &mut state))
+                    .transpose()?
+                    .flatten()
+                    .context("cv cannot tell a turn in this harness's transcripts")?
+            } else {
+                Turn {
+                    read_to: from,
+                    ..Default::default()
+                }
+            };
+            if reset {
+                self.own = None;
+                self.unread = None;
+            }
+            self.seed_tail = false;
+            self.observed = Some(current);
             self.from = turn.read_to;
+            self.state = state;
             self.unread = turn.unread.or(self.unread.filter(|_| turn.last.is_none()));
             self.own = turn.last.or(self.own);
         }
@@ -1607,9 +1685,7 @@ fn populate_task_obligations(lanes: &mut [Lane], model: &crate::task::TaskReadMo
         }
         lane.open_obligations.open_claimed_tasks = open_claimed_tasks;
         lane.open_obligations.unanswered_decisions = unanswered_decisions;
-        let crashed_mid_turn = lane.status_source == StatusSource::ProcessExit && lane.status == LaneStatus::Stopped;
-        lane.stranded = compute_stranded(&lane.status, &lane.open_obligations, crashed_mid_turn);
-        lane.attention = lane.attention_at(Utc::now());
+        lane.refresh_obligations();
     }
 }
 
@@ -1664,6 +1740,12 @@ pub fn attach_tasks(lanes: &mut [Lane], model: &crate::task::TaskReadModel) {
 }
 
 impl Lane {
+    fn refresh_obligations(&mut self) {
+        let crashed_mid_turn = self.status_source == StatusSource::ProcessExit && self.status == LaneStatus::Stopped;
+        self.stranded = compute_stranded(&self.status, &self.open_obligations, crashed_mid_turn);
+        self.attention = self.attention_at(Utc::now());
+    }
+
     /// Finished for real: a terminal status AND not structurally stranded.
     pub fn is_done(&self) -> bool {
         matches!(self.status.as_str(), "completed" | "done" | "returned") && !self.stranded
@@ -1903,7 +1985,14 @@ struct Pass {
     diary_ledger_divergence: Option<crate::doctor::DiaryLedgerDivergence>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static LANE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn pass(r: &SessionRef) -> Result<Pass> {
+    #[cfg(test)]
+    LANE_PASSES.set(LANE_PASSES.get() + 1);
     use crate::tools::classify::{visit_tool_ops, ClassifyOpts, ToolSemantic};
     let adapter = crate::harness::for_harness(r.harness).context("unsupported lane harness")?;
     let mut p = Pass::default();
@@ -2376,7 +2465,7 @@ fn lane_of(
     notices: &HashMap<String, TaskNotice>,
     ledger: &HashMap<String, DateTime<Utc>>,
     state_facts_map: &HashMap<String, AgentStateFacts>,
-    visited_ancestors: &HashSet<PathBuf>,
+    visited_ancestors: Option<&HashSet<PathBuf>>,
 ) -> Result<Lane> {
     let p = pass(&sub.session)?;
     let end = crate::harness::rootless(sub.session.harness)
@@ -2412,18 +2501,11 @@ fn lane_of(
     };
     let last_text = sub.result_summary.clone().or(p.last_text);
 
-    // Count unreturned child subagents in this lane's own subagent tree (cycle-safe).
-    let unreturned_subagents =
-        if !visited_ancestors.contains(&sub.session.path) && crate::harness::rootless(sub.session.harness).is_some() {
-            let mut child_visited = visited_ancestors.clone();
-            child_visited.insert(sub.session.path.clone());
-            match lanes_of_inner(&sub.session, &child_visited) {
-                Ok(children) => children.iter().filter(|c| !c.is_done()).count(),
-                Err(_) => 0,
-            }
-        } else {
-            0
-        };
+    // Linked forests count descendants after every lane has been evaluated.
+    let unreturned_subagents = visited_ancestors
+        .filter(|visited| !visited.contains(&sub.session.path))
+        .and_then(|visited| lanes_of_inner(&sub.session, visited).ok())
+        .map_or(0, |children| children.iter().filter(|c| !c.is_done()).count());
 
     let open_obligations = OpenObligations {
         unreturned_subagents,
@@ -2513,7 +2595,7 @@ fn lane_or_vanished(
     notices: &HashMap<String, TaskNotice>,
     ledger: &HashMap<String, DateTime<Utc>>,
     state_facts_map: &HashMap<String, AgentStateFacts>,
-    visited_ancestors: &HashSet<PathBuf>,
+    visited_ancestors: Option<&HashSet<PathBuf>>,
 ) -> Option<Result<Lane>> {
     let path = sub.session.path.clone();
     match lane_of(sub, notices, ledger, state_facts_map, visited_ancestors) {
@@ -2536,15 +2618,28 @@ pub fn replay_tasks_readonly() -> Result<crate::task::ReplayOutcome> {
 }
 
 fn lanes_of_inner(parent: &SessionRef, visited_ancestors: &HashSet<PathBuf>) -> Result<Vec<Lane>> {
-    let subs = crate::subagent_tree_of(parent)?;
+    let Some(adapter) = crate::harness::rootless(parent.harness) else {
+        return Ok(Vec::new());
+    };
+    let mut edges = Vec::new();
+    let subs = if let Some(linked) = adapter.linked_forest(parent)? {
+        linked
+            .into_iter()
+            .map(|(sub, owner)| {
+                edges.push((sub.session.id.clone(), owner));
+                sub
+            })
+            .collect()
+    } else {
+        crate::subagent_tree_of(parent)?
+    };
     if subs.is_empty() {
         return Ok(Vec::new());
     }
-    let adapter = crate::harness::rootless(parent.harness);
     // A sub-agent split across an in-place resume resolves its forest entry to the tip segment's
     // session, where `<task-notification>` and `SubagentStop` arrive after the move.
     let mut extra_owners: Vec<SessionRef> = Vec::new();
-    if let Some(adapter) = adapter {
+    {
         let mut seen_ids: HashSet<String> = HashSet::from([parent.id.clone()]);
         for sub in &subs {
             if let Some(owner) = adapter.subagent_owner(&sub.session.path) {
@@ -2554,34 +2649,32 @@ fn lanes_of_inner(parent: &SessionRef, visited_ancestors: &HashSet<PathBuf>) -> 
             }
         }
     }
-    let mut notices = adapter.map(|a| a.task_notices(parent)).transpose()?.unwrap_or_default();
-    if let Some(adapter) = adapter {
-        for owner in &extra_owners {
-            match adapter.task_notices(owner) {
-                Ok(more) => {
-                    for (aid, notice) in more {
-                        let replace = match notices.get(&aid) {
-                            None => true,
-                            Some(prev) => match (prev.ts, notice.ts) {
-                                (Some(old), Some(new)) => new >= old,
-                                (None, _) => true,
-                                (Some(_), None) => false,
-                            },
-                        };
-                        if replace {
-                            notices.insert(aid, notice);
-                        }
+    let mut notices = adapter.task_notices(parent)?;
+    for owner in &extra_owners {
+        match adapter.task_notices(owner) {
+            Ok(more) => {
+                for (aid, notice) in more {
+                    let replace = match notices.get(&aid) {
+                        None => true,
+                        Some(prev) => match (prev.ts, notice.ts) {
+                            (Some(old), Some(new)) => new >= old,
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                        },
+                    };
+                    if replace {
+                        notices.insert(aid, notice);
                     }
                 }
-                Err(error) if crate::harness::is_not_found(&error) => {}
-                Err(error) => return Err(error),
             }
+            Err(error) if crate::harness::is_not_found(&error) => {}
+            Err(error) => return Err(error),
         }
     }
     let parent_ids: Vec<&str> = std::iter::once(parent.id.as_str())
         .chain(extra_owners.iter().map(|o| o.id.as_str()))
         .collect();
-    let scope = adapter.and_then(|a| a.capabilities().lane_stops);
+    let scope = adapter.capabilities().lane_stops;
     let index = ledger_index();
     let ledger = match scope {
         Some(StopScope::Parent) => ledger_stops(
@@ -2609,7 +2702,13 @@ fn lanes_of_inner(parent: &SessionRef, visited_ancestors: &HashSet<PathBuf>) -> 
     next_visited.insert(parent.path.clone());
 
     let mut lanes = crate::par_filter_map(subs, |s| {
-        lane_or_vanished(s, &notices, &ledger, &state_facts, &next_visited)
+        lane_or_vanished(
+            s,
+            &notices,
+            &ledger,
+            &state_facts,
+            edges.is_empty().then_some(&next_visited),
+        )
     })
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
@@ -2622,8 +2721,29 @@ fn lanes_of_inner(parent: &SessionRef, visited_ancestors: &HashSet<PathBuf>) -> 
         }
     }
 
+    if !edges.is_empty() {
+        count_unreturned(&mut lanes, &edges);
+    }
     lanes.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.agent_id.cmp(&b.agent_id)));
     Ok(lanes)
+}
+
+/// Reverse discovery order visits children first. A stranded return is itself
+/// unfinished, so refresh each lane after its tasks and descendants, before
+/// contributing the entire subtree to its parent. A vanished node contributes
+/// only its surviving descendants.
+fn count_unreturned(lanes: &mut [Lane], edges: &[(String, String)]) {
+    let mut by_id: HashMap<_, _> = lanes.iter_mut().map(|l| (l.session_id.clone(), l)).collect();
+    let mut counts = HashMap::<&str, usize>::new();
+    for (child, parent) in edges.iter().rev() {
+        let mut count = counts.remove(child.as_str()).unwrap_or_default();
+        if let Some(lane) = by_id.remove(child) {
+            lane.open_obligations.unreturned_subagents = count;
+            lane.refresh_obligations();
+            count += usize::from(!lane.is_done());
+        }
+        *counts.entry(parent).or_default() += count;
+    }
 }
 
 /// Every sub-agent of `parent` as a [`Lane`], **launch order** (oldest first — the order the
@@ -2681,6 +2801,133 @@ mod tests {
         }
         frozen.check().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_chain_evaluates_each_descendant_once() {
+        let world = crate::test_world("codex-lane-chain");
+        world.scope.set("CV_THREADS", "1"); // Count passes on this test thread.
+        let root = SessionRef::new("n0", crate::Harness::Codex, world.base.join("root.jsonl"));
+        for depth in (1..=10).rev() {
+            let id = format!("n{depth}");
+            let parent = format!("n{}", depth - 1);
+            let path = world.base.join(format!("{id}.jsonl"));
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"parent_thread_id":parent}});
+            std::fs::write(&path, format!("{header}\n")).unwrap();
+            append_lane_event(&LaneEvent {
+                ts: DateTime::from_timestamp(1700000000 + depth, 0).unwrap(),
+                event: LaneEventKind::Start,
+                session_id: parent,
+                agent_id: id,
+                agent_type: None,
+                transcript_path: None,
+                agent_transcript_path: Some(path),
+                cwd: None,
+                last_text: None,
+            })
+            .unwrap();
+        }
+        LANE_PASSES.set(0);
+        let lanes = lanes_of(&root).unwrap();
+        assert_eq!(LANE_PASSES.get(), 10);
+        assert_eq!(lanes.len(), 10);
+        for (i, lane) in lanes.iter().enumerate() {
+            assert_eq!(lane.session_id, format!("n{}", i + 1));
+            assert_eq!(lane.open_obligations.unreturned_subagents, 9 - i);
+        }
+        let flat = crate::subagent_tree_of(&root).unwrap();
+        assert!(flat
+            .iter()
+            .rev()
+            .zip(&lanes)
+            .all(|(sub, l)| sub.session.id == l.session_id));
+    }
+
+    #[test]
+    fn unfinished_descendants_strand_their_returned_ancestors_only() {
+        let mut lanes = ["branch", "leaf", "sibling", "top"].map(|id| bare_lane(id, LaneStatus::Returned, None));
+        lanes[1].open_obligations.open_claimed_tasks = 1;
+        let edges = [
+            ("top", "root"),
+            ("sibling", "top"),
+            ("branch", "top"),
+            ("leaf", "branch"),
+        ]
+        .map(|(child, owner)| (format!("agent-{child}"), format!("agent-{owner}")));
+        count_unreturned(&mut lanes, &edges);
+        assert_eq!(
+            lanes.each_ref().map(|l| l.open_obligations.unreturned_subagents),
+            [1, 0, 0, 2]
+        );
+        assert!(lanes[2].is_done());
+        assert_eq!(lanes[3].attention, AttentionState::NeedsYou);
+    }
+
+    #[test]
+    fn turn_watch_skips_an_unchanged_torn_tail_and_reseeds_after_replacement() {
+        use std::io::Write as _;
+        let world = crate::test_world("watch-torn-tail");
+        let path = world.base.join("live.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut watch = TurnWatch::from_now(crate::Harness::Claude, path.clone(), None);
+        let parents = Parents::default();
+        let stopped = r#"{"type":"assistant","timestamp":"2026-12-21T22:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}"#;
+        let working =
+            r#"{"type":"user","timestamp":"2026-12-21T22:00:01Z","message":{"role":"user","content":"go on"}}"#;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "{}", stopped.replace("done", &"x".repeat(8 << 20))).unwrap();
+        for _ in 0..60 {
+            assert!(!watch.has_stopped(&parents).unwrap());
+        }
+        assert_eq!(watch.scans, 1);
+        assert_eq!(watch.from, 0);
+        writeln!(file).unwrap();
+        assert!(watch.has_stopped(&parents).unwrap());
+        assert_eq!(watch.scans, 2);
+        assert_eq!(watch.from, file.metadata().unwrap().len());
+        drop(file);
+
+        std::fs::write(&path, format!("{working}\n")).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap(), "shorter rewrite");
+        std::fs::write(&path, format!("{stopped}\n")).unwrap();
+        assert!(
+            watch.has_stopped(&parents).unwrap(),
+            "larger rewrite with changed prefix"
+        );
+        let replacement = path.with_extension("new");
+        std::fs::write(&replacement, format!("{working:width$}\n", width = stopped.len())).unwrap();
+        assert_eq!(std::fs::metadata(&replacement).unwrap().len(), watch.from);
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap(), "equal-length replacement");
+        std::fs::write(&path, "bad\n").unwrap();
+        assert!(watch.has_stopped(&parents).is_err());
+        std::fs::write(&path, "").unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap(), "truncation clears unread state");
+    }
+
+    #[test]
+    fn parent_return_offsets_belong_to_one_transcript() {
+        let world = crate::test_world("watch-parent-replaced");
+        let parent = world.base.join("parent.jsonl");
+        let own = world.base.join("own.jsonl");
+        std::fs::write(&own, "").unwrap();
+        let returned = |id: &str| {
+            format!(
+                r#"{{"type":"user","timestamp":"2026-12-21T22:00:00Z","message":{{"role":"user","content":[]}},"toolUseResult":{{"status":"completed","agentId":"{id}"}}}}"#
+            ) + "\n"
+        };
+        std::fs::write(&parent, returned("a1")).unwrap();
+        let mut watch = TurnWatch::from_now(crate::Harness::Claude, own, Some(("a1".into(), parent.clone())));
+        let mut parents = Parents::default();
+        parents.read(&[&watch]).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap());
+        for (id, over) in [("a1", true), ("a2", false)] {
+            let new = parent.with_extension("new");
+            std::fs::write(&new, returned(id)).unwrap();
+            std::fs::rename(new, &parent).unwrap();
+            parents.read(&[&watch]).unwrap();
+            assert_eq!(watch.has_stopped(&parents).unwrap(), over);
+        }
     }
 
     /// The records Claude Code 2.1.354 wrote in each way a sub-agent stopped, cut to what is read.
@@ -3335,6 +3582,39 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
+    fn ledger_retries_failed_reads_and_never_labels_old_rows_with_a_new_wal() {
+        let _world = crate::test_world("lane-wal-memo");
+        // A separate SQLite writer, like a different process, never bumps our generation.
+        let writer = crate::state::StateStore::default_store()
+            .unwrap()
+            .open_writable()
+            .unwrap();
+        let insert = |id: &str| {
+            writer
+                .execute(
+                    "INSERT INTO lane_runs(run_id, session_id, agent_id, started_at) VALUES (?1, 'parent', ?1, 1)",
+                    [id],
+                )
+                .unwrap();
+        };
+        insert("one");
+        assert!(read_state_ledger(|_, _, _| None).is_none());
+        let original = read_state_ledger(|db, wal, before| {
+            let snapshot = load_events_from_state_store(db, wal, before)?;
+            // Exactly between validation and memo insertion.
+            insert("two");
+            assert_ne!(crate::source::FileId::at(wal), before.1);
+            Some(snapshot)
+        })
+        .unwrap();
+        assert_eq!(original.len(), 1);
+        let current = read_ledger();
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[1].agent_id, "two");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
     fn state_store_ledger_roundtrips_without_lanes_jsonl_and_guards_recycled_pid() {
         let root = std::env::temp_dir().join(format!("cv-lanes-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3506,7 +3786,7 @@ mod tests {
         std::fs::remove_file(&vanished_path).unwrap();
         let kept: Vec<Lane> = subs
             .into_iter()
-            .filter_map(|s| lane_or_vanished(s, &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashSet::new()))
+            .filter_map(|s| lane_or_vanished(s, &HashMap::new(), &HashMap::new(), &HashMap::new(), None))
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_eq!(kept.len(), 1);

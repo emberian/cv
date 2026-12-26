@@ -83,16 +83,10 @@ pub fn files(bus: &Path) -> Vec<(PathBuf, i64, i64)> {
 #[derive(Default)]
 pub(super) struct Look {
     /// By name and join, since who joins again starts afresh.
-    watches: HashMap<(Actor, i64), Seen>,
+    watches: HashMap<(Actor, i64), TurnWatch>,
     parents: Parents,
     /// What was said of each file that could not be read, so that it is said once.
     complaints: HashMap<PathBuf, String>,
-}
-
-struct Seen {
-    watch: TurnWatch,
-    /// The length at which reading failed: it is tried again when there is more.
-    failed_at: Option<(u64, String)>,
 }
 
 impl Look {
@@ -115,7 +109,7 @@ impl Look {
                     for joined in joined {
                         let Some(watch) = joined.watch else { continue };
                         let key = (joined.actor, joined.joined_at);
-                        let seen = self.watches.remove(&key).unwrap_or(Seen { watch, failed_at: None });
+                        let seen = self.watches.remove(&key).unwrap_or(watch);
                         kept.insert(key, seen);
                     }
                 }
@@ -124,25 +118,24 @@ impl Look {
                 }
             }
         }
-        let watches: Vec<&TurnWatch> = kept.values().map(|seen| &seen.watch).collect();
+        let watches: Vec<&TurnWatch> = kept.values().collect();
         if let Err(unread) = self.parents.read(&watches) {
             complaints.extend(unread.into_iter().map(|(path, error)| (path, format!("{error:#}"))));
         }
         let mut turns = Turns::default();
-        for ((actor, _), seen) in &mut kept {
-            if seen
-                .watch
+        for ((actor, _), watch) in &mut kept {
+            if watch
                 .parent
                 .as_ref()
                 .is_some_and(|(_, path)| complaints.contains_key(path))
             {
                 continue; // It may have returned, for all one can tell.
             }
-            match seen.has_stopped(&self.parents) {
+            match watch.has_stopped(&self.parents) {
                 Ok(true) => turns.stopped.push(actor.clone()),
                 Ok(false) => turns.working.push(actor.clone()),
                 Err(why) => {
-                    complaints.insert(seen.watch.transcript.clone(), why);
+                    complaints.insert(watch.transcript.clone(), format!("{why:#}"));
                 }
             }
         }
@@ -160,19 +153,5 @@ impl Look {
             list.sort_by(|a, b| (&a.channel, &a.name).cmp(&(&b.channel, &b.name)));
         }
         Some((lock, turns))
-    }
-}
-
-impl Seen {
-    fn has_stopped(&mut self, parents: &Parents) -> Result<bool, String> {
-        let len = std::fs::metadata(&self.watch.transcript).map_or(0, |m| m.len());
-        if let Some((at, why)) = &self.failed_at {
-            if *at == len {
-                return Err(why.clone());
-            }
-        }
-        let found = self.watch.has_stopped(parents).map_err(|error| format!("{error:#}"));
-        self.failed_at = found.as_ref().err().map(|why| (len, why.clone()));
-        found
     }
 }

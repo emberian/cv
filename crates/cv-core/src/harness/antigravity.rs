@@ -736,8 +736,7 @@ impl Adapter for Antigravity {
         let mut trailing_wake = false;
         let mut saw_assistant_or_abort = false;
         let mut last_assistant_zero_tools = false;
-        let mut swarm_wait_ids: BTreeSet<String> = BTreeSet::new();
-        let mut completed_swarm_wait = false;
+        let mut wait = SwarmWait::default();
         let mut ended_in_abort = false;
 
         let session = self.try_stream(
@@ -796,15 +795,12 @@ impl Adapter for Antigravity {
                             .and_then(|bag| bag.get("interrupted"))
                             .and_then(Value::as_bool)
                             == Some(true);
-                        swarm_wait_ids.clear();
-                        completed_swarm_wait = false;
+                        wait = SwarmWait::default();
                         let mut tool_count = 0usize;
                         for b in &m.content {
                             if let Block::ToolUse { id, name, .. } = b {
                                 tool_count += 1;
-                                if name == "swarm_wait" && !id.is_empty() {
-                                    swarm_wait_ids.insert(id.clone());
-                                }
+                                wait.call(id, name);
                             }
                         }
                         last_assistant_zero_tools = tool_count == 0;
@@ -818,12 +814,7 @@ impl Adapter for Antigravity {
                                 ..
                             } = b
                             {
-                                if swarm_wait_ids.contains(tool_use_id)
-                                    && status.as_deref() == Some("completed")
-                                    && !*is_error
-                                {
-                                    completed_swarm_wait = true;
-                                }
+                                wait.result(tool_use_id, status.as_deref() == Some("completed") && !*is_error);
                             }
                         }
                     }
@@ -840,7 +831,7 @@ impl Adapter for Antigravity {
             && open_tools.is_empty()
             && !trailing_wake
             && saw_assistant_or_abort
-            && (last_assistant_zero_tools || completed_swarm_wait || ended_in_abort);
+            && (last_assistant_zero_tools || wait.completed || ended_in_abort);
         let is_swarm_member = session
             .harness_extra(Harness::Antigravity)
             .and_then(|bag| bag.get("member"))
@@ -865,7 +856,16 @@ impl Adapter for Antigravity {
     }
 
     fn turn(&self, transcript: &Path, from: u64) -> Result<Option<crate::lanes::Turn>> {
-        antigravity_turn(transcript, from).map(Some)
+        antigravity_turn(transcript, from, &mut TurnTools::default()).map(Some)
+    }
+
+    fn resume_turn(
+        &self,
+        transcript: &Path,
+        from: u64,
+        state: &mut crate::lanes::TurnState,
+    ) -> Result<Option<crate::lanes::Turn>> {
+        antigravity_turn(transcript, from, &mut state.antigravity).map(Some)
     }
 
     fn returned_agents(&self, parent: &Path, from: u64) -> Result<Option<crate::lanes::Returned>> {
@@ -2016,7 +2016,33 @@ fn detect_parent_from_first_line(root: &Path, child_id: &str, own_transcript: &P
     Some((parent_id, parent_transcript))
 }
 
-fn antigravity_turn(path: &Path, from: u64) -> Result<crate::lanes::Turn> {
+/// Only a successful result for a wait issued by the last planner response
+/// parks a swarm member. A generic result or its display text alone says nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SwarmWait {
+    ids: BTreeSet<String>,
+    completed: bool,
+}
+
+impl SwarmWait {
+    fn call(&mut self, id: &str, name: &str) {
+        if name == "swarm_wait" && !id.is_empty() {
+            self.ids.insert(id.to_owned());
+        }
+    }
+
+    fn result(&mut self, id: &str, completed: bool) {
+        self.completed |= completed && self.ids.contains(id);
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TurnTools {
+    pending: VecDeque<PendingCall>,
+    wait: SwarmWait,
+}
+
+fn antigravity_turn(path: &Path, from: u64, tools: &mut TurnTools) -> Result<crate::lanes::Turn> {
     let (mut last, mut unread) = (None, None);
     let mut read_to = from;
     jsonl::Read::open(path)?.lines(from, |line| {
@@ -2030,8 +2056,17 @@ fn antigravity_turn(path: &Path, from: u64) -> Result<crate::lanes::Turn> {
             }
             return Ok(Flow::Continue);
         };
-        let Some(fields) =
-            super::store::document::Fields::parse(view, &["type", "status", "created_at", "tool_calls"])?
+        let Some(fields) = Fields::parse(
+            view,
+            &[
+                "type",
+                "status",
+                "created_at",
+                "step_index",
+                "tool_calls",
+                "native_tool_id",
+            ],
+        )?
         else {
             unread = Some(line.end);
             return Ok(Flow::Continue);
@@ -2041,28 +2076,49 @@ fn antigravity_turn(path: &Path, from: u64) -> Result<crate::lanes::Turn> {
         };
         let ty = fields.string("type")?.unwrap_or_default();
         let status = fields.string("status")?;
-        let over = if status.as_deref() == Some("CANCELED") {
-            Some(true)
-        } else {
-            match ty.as_str() {
-                "ERROR_MESSAGE" => Some(true),
-                "PLANNER_RESPONSE" => match status.as_deref() {
-                    Some("ERROR" | "FAILED" | "INVALID") => Some(true),
-                    Some("RUNNING" | "PENDING" | "WAITING" | "QUEUED" | "GENERATING") => Some(false),
-                    _ => {
-                        let has_tools = fields
-                            .get("tool_calls")
-                            .map(JsonView::array)
-                            .transpose()?
-                            .flatten()
-                            .is_some_and(|mut arr| arr.next().is_some());
-                        Some(!has_tools)
+        let status = status.as_deref();
+        let over = match ty.as_str() {
+            "ERROR_MESSAGE" => Some(true),
+            _ if status == Some("CANCELED") => Some(true),
+            "PLANNER_RESPONSE" => {
+                *tools = TurnTools::default();
+                let step = fields
+                    .get("step_index")
+                    .and_then(|v| v.as_number().ok().flatten())
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                if let Some(calls) = fields.get("tool_calls").map(JsonView::array).transpose()?.flatten() {
+                    for (k, item) in calls.enumerate() {
+                        let call = pending_call(item?, step, k)?;
+                        tools.wait.call(&call.id, &call.name);
+                        tools.pending.push_back(call);
                     }
-                },
-                "USER_INPUT" | "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "CHECKPOINT" => Some(false),
-                other if other == "GENERIC" || is_tool_step_type(other) => Some(false),
-                _ => None,
+                }
+                Some(match status {
+                    Some("ERROR" | "FAILED" | "INVALID") => true,
+                    Some("RUNNING" | "PENDING" | "WAITING" | "QUEUED" | "GENERATING") => false,
+                    _ => tools.pending.is_empty(),
+                })
             }
+            "USER_INPUT" | "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" | "CHECKPOINT" => {
+                *tools = TurnTools::default();
+                Some(false)
+            }
+            other if is_tool_step_type(other) => {
+                let id = fields.string("native_tool_id")?.filter(|id| !id.is_empty());
+                if matches!(
+                    status,
+                    Some("RUNNING" | "PENDING" | "WAITING" | "QUEUED" | "GENERATING")
+                ) {
+                    Some(false)
+                } else {
+                    if let Some(call) = take_pending_call(&mut tools.pending, id.as_deref()) {
+                        tools.wait.result(&call.id, status == Some("DONE"));
+                    }
+                    Some(tools.pending.is_empty() && tools.wait.completed)
+                }
+            }
+            _ => None,
         };
         if let Some(over) = over {
             (last, unread) = (Some((at, over)), None);
@@ -2751,6 +2807,37 @@ struct PendingCall {
     name: String,
 }
 
+fn pending_call(item: JsonView<'_>, step: u64, k: usize) -> Result<PendingCall> {
+    let name = item
+        .get("name")?
+        .map(JsonView::string)
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    let id = item
+        .get("id")?
+        .map(JsonView::string)
+        .transpose()?
+        .flatten()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| derived_call_id("antigravity", format!("{step}.{k}")));
+    Ok(PendingCall { id, name })
+}
+
+/// An explicit native ID wins. Calls whose IDs were lost in the export
+/// have derived IDs and are answered in order, like anonymous results.
+fn take_pending_call(pending: &mut VecDeque<PendingCall>, id: Option<&str>) -> Option<PendingCall> {
+    if let Some(id) = id {
+        if let Some(at) = pending.iter().position(|call| call.id == id) {
+            return pending.remove(at);
+        }
+        if !pending.front()?.id.starts_with(&derived_call_id("antigravity", "")) {
+            return None;
+        }
+    }
+    pending.pop_front()
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ScheduleSpec {
     max_fires: Option<u64>,
@@ -3025,12 +3112,7 @@ impl StepCodec {
                 if let Some(calls) = fields.get("tool_calls").map(JsonView::array).transpose()?.flatten() {
                     for (k, item) in calls.enumerate() {
                         let item = item?;
-                        let name = item
-                            .get("name")?
-                            .map(JsonView::string)
-                            .transpose()?
-                            .flatten()
-                            .unwrap_or_default();
+                        let PendingCall { id: call_id, name } = pending_call(item, step_index, k)?;
                         let input = item
                             .get("args")?
                             .map(|v| v.argument(self.spans))
@@ -3040,13 +3122,6 @@ impl StepCodec {
                             Some(arguments) => arguments.encoded_argument()?,
                             None => input,
                         };
-                        let call_id = item
-                            .get("id")?
-                            .map(JsonView::string)
-                            .transpose()?
-                            .flatten()
-                            .filter(|id| !id.is_empty())
-                            .unwrap_or_else(|| derived_call_id("antigravity", format!("{step_index}.{k}")));
                         #[cfg(feature = "sqlite")]
                         let call_id = self
                             .enrich
@@ -3116,25 +3191,7 @@ impl StepCodec {
                 #[cfg(feature = "sqlite")]
                 let explicit_id =
                     explicit_id.or_else(|| self.enrich.verified.get(&step_index).and_then(|m| m.result.clone()));
-                // A native id cannot name a call whose own id was not recoverable (its planner
-                // row was cleared, so the exported call has a derived id): such calls are
-                // answered in order, which the planner step's inferred identity discloses.
-                let derived = derived_call_id("antigravity", "");
-                let selected = match &explicit_id {
-                    Some(id) => match self.state.pending_calls.iter().position(|call| &call.id == id) {
-                        Some(at) => self.state.pending_calls.remove(at),
-                        None if self
-                            .state
-                            .pending_calls
-                            .front()
-                            .is_some_and(|call| call.id.starts_with(&derived)) =>
-                        {
-                            self.state.pending_calls.pop_front()
-                        }
-                        None => None,
-                    },
-                    None => self.state.pending_calls.pop_front(),
-                };
+                let selected = take_pending_call(&mut self.state.pending_calls, explicit_id.as_deref());
                 let (tool_use_id, tool_name) = match selected {
                     Some(call) => (call.id, Some(call.name)),
                     None => (
@@ -6167,7 +6224,25 @@ mod tests {
             json!({"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-11-15T03:00:02Z","content":"Waiting for a message..."}),
             json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-15T03:00:03Z","content":format!("<SYSTEM_MESSAGE>\n[Message] sender={coord_id} content=[swarm] new board message #3\n</SYSTEM_MESSAGE>")}),
         ];
-        let shard2_path = write_log(shard2, &shard2_woken);
+        let shard2_path = write_log(shard2, &shard2_woken[..2]);
+        let parents = crate::lanes::Parents::default();
+        let watch = || crate::lanes::TurnWatch::from_tail(Harness::Antigravity, shard2_path.clone(), None);
+        let mut resumed = watch();
+        assert!(!resumed.has_stopped(&parents).unwrap());
+        let checkpoint = serde_json::to_vec(&resumed).unwrap();
+        let mut resumed: crate::lanes::TurnWatch = serde_json::from_slice(&checkpoint).unwrap();
+        let append_step = |step: usize| {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new().append(true).open(&shard2_path).unwrap();
+            writeln!(file, "{}", shard2_woken[step]).unwrap();
+        };
+        append_step(2);
+        assert!(!resumed.has_stopped(&parents).unwrap(), "only the post returned");
+        append_step(3);
+        assert!(resumed.has_stopped(&parents).unwrap(), "swarm_wait completed");
+        assert!(watch().has_stopped(&parents).unwrap(), "already parked on join");
+        append_step(4);
+        assert!(!resumed.has_stopped(&parents).unwrap(), "board message woke the worker");
 
         // `helper`: ended at 0-tool `PLANNER_RESPONSE` => parked (`"waiting"`), unless coordinator `swarm status` says `"stopped"`.
         let _helper_path = write_log(
@@ -6496,14 +6571,20 @@ mod turn_watch_tests {
             f,
             r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T22:00:05Z","content":"done"}}"#
         ).unwrap();
-        assert!(watch.has_stopped(&parents).unwrap(), "zero-tool PLANNER_RESPONSE stops turn");
+        assert!(
+            watch.has_stopped(&parents).unwrap(),
+            "zero-tool PLANNER_RESPONSE stops turn"
+        );
 
         // Reactive wakeup (SYSTEM_MESSAGE) resumes turn.
         writeln!(
             f,
             r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-25T22:00:10Z","content":"wakeup"}}"#
         ).unwrap();
-        assert!(!watch.has_stopped(&parents).unwrap(), "SYSTEM_MESSAGE wakeup marks working");
+        assert!(
+            !watch.has_stopped(&parents).unwrap(),
+            "SYSTEM_MESSAGE wakeup marks working"
+        );
 
         // Canceled tool step stops turn immediately.
         writeln!(
@@ -6536,7 +6617,8 @@ mod turn_watch_tests {
         fs::write(
             p_subs.join(format!("{child_id}.json")),
             format!(r#"{{"conversationId":"{child_id}","state":"SUBAGENT_STATE_ALIVE"}}"#),
-        ).unwrap();
+        )
+        .unwrap();
         fs::write(
             &c_tr,
             format!(

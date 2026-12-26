@@ -40,6 +40,8 @@ pub(super) struct Spool {
     file: File,
     len: u64,
     waiting: VecDeque<Entry>,
+    /// Decodable operations still waiting, including refused and foreign-hub requests.
+    op_ids: HashSet<String>,
     /// Something in the file is not in `waiting`.
     stale: bool,
     /// `file` has the name `path` by a rename that a power cut may still undo.
@@ -55,6 +57,8 @@ struct Entry {
     request: Result<Request, String>,
     /// The hub at hand would not have it, and there was no inbox to return it to.
     refused: Option<String>,
+    /// Legacy spools may already contain this operation again, later in the file.
+    repeated: bool,
 }
 
 impl Entry {
@@ -74,6 +78,7 @@ impl Entry {
             line: line.to_vec(),
             request,
             refused: None,
+            repeated: false,
         }
     }
 
@@ -113,11 +118,19 @@ impl Spool {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let whole = whole_lines(&bytes);
+        let mut waiting: VecDeque<_> = whole.split_inclusive(|b| *b == b'\n').map(Entry::read).collect();
+        let mut op_ids = HashSet::new();
+        for entry in waiting.iter_mut().rev() {
+            if let Ok(request) = &entry.request {
+                entry.repeated = !op_ids.insert(request.op_id.clone());
+            }
+        }
         Ok(Self {
             path: path.to_owned(),
             file,
             len: whole.len() as u64,
-            waiting: whole.split_inclusive(|b| *b == b'\n').map(Entry::read).collect(),
+            waiting,
+            op_ids,
             stale: false,
             unsettled: false,
             sync_dir,
@@ -127,7 +140,7 @@ impl Spool {
     /// Keep `request` for good before returning. One already kept is not kept twice.
     pub(super) fn keep(&mut self, mut request: Request) -> io::Result<()> {
         self.settle()?;
-        if self.find(&request.op_id).is_some() {
+        if self.op_ids.contains(&request.op_id) {
             return Ok(());
         }
         request.spooled = true;
@@ -147,10 +160,12 @@ impl Spool {
             return Err(error);
         }
         self.len = end;
+        self.op_ids.insert(request.op_id.clone());
         self.waiting.push_back(Entry {
             line,
             request: Ok(request),
             refused: None,
+            repeated: false,
         });
         Ok(())
     }
@@ -197,7 +212,9 @@ impl Spool {
     /// `op_id` has the answer of the hub that has `db`.
     pub(super) fn delivered(&mut self, op_id: &str, db: &str) -> io::Result<()> {
         if let Some(at) = self.find(op_id) {
-            self.waiting.remove(at);
+            if !self.waiting.remove(at).expect("found entry").repeated {
+                self.op_ids.remove(op_id);
+            }
             self.stale = true;
         }
         self.tidy(db)

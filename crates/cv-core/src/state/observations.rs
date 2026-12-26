@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -244,6 +244,7 @@ fn buffer(socket: &UnixDatagram, which: libc::c_int, bytes: usize) {
 pub struct HookReceiver {
     socket: UnixDatagram,
     path: PathBuf,
+    identity: (u64, u64),
     store: StateStore,
 }
 
@@ -258,7 +259,14 @@ impl HookReceiver {
         }
         socket.set_nonblocking(true)?;
         buffer(&socket, libc::SO_RCVBUF, QUEUE_BYTES);
-        Ok(Self { socket, path, store })
+        // The directory entry, not the socket descriptor (a different inode on Linux).
+        let meta = std::fs::symlink_metadata(&path)?;
+        Ok(Self {
+            socket,
+            path,
+            identity: (meta.dev(), meta.ino()),
+            store,
+        })
     }
 
     pub(super) fn run(mut self, stop: Arc<AtomicBool>) {
@@ -287,7 +295,11 @@ impl HookReceiver {
 
 impl Drop for HookReceiver {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.identity)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -514,4 +526,24 @@ fn record_lane(store: &StateStore, ev: &crate::hooks::Event, payload: &Value, ts
         store.bind_lane_endpoint(&run.run_id, &endpoint)?;
     }
     Ok(())
+}
+
+#[test]
+fn dropping_a_displaced_receiver_preserves_the_replacement_socket() {
+    let _world = crate::test_world("hook-handoff");
+    let store = StateStore::default_store().unwrap();
+    let old = HookReceiver::bind(store.clone()).unwrap();
+    let mut replacement = HookReceiver::bind(store.clone()).unwrap();
+    drop(old);
+    observe(
+        "lane",
+        Harness::Claude,
+        &serde_json::json!({
+            "hook_event_name": "SubagentStart", "session_id": "parent", "agent_id": "child", "agent_type": "worker"
+        }),
+    );
+    replacement.read_one().unwrap();
+    let runs = store.list_lane_runs_for_session("parent").unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].agent_id.as_deref(), Some("child"));
 }

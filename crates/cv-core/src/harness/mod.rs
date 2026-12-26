@@ -949,6 +949,17 @@ pub trait Adapter: Send + Sync {
         Ok(None)
     }
 
+    /// Continue a turn with the adapter's checkpoint at `from`. A stateless reader
+    /// needs only the complete-record offset.
+    fn resume_turn(
+        &self,
+        transcript: &std::path::Path,
+        from: u64,
+        _state: &mut crate::lanes::TurnState,
+    ) -> Result<Option<crate::lanes::Turn>> {
+        self.turn(transcript, from)
+    }
+
     /// The sub-agents that `parent` shows as having returned, in what was written after byte `from`:
     /// some ends leave no trace in the sub-agent's own transcript. Default: the parent does not say.
     fn returned_agents(&self, _parent: &std::path::Path, _from: u64) -> Result<Option<crate::lanes::Returned>> {
@@ -1239,6 +1250,13 @@ pub trait Adapter: Send + Sync {
         _select: &(dyn Fn(&str, Option<&str>) -> bool + Sync),
     ) -> Result<Vec<crate::AgentRef>> {
         Ok(Vec::new())
+    }
+
+    /// When the forest is transitive and each member has a verified immediate parent,
+    /// return (member, parent session id) in parent-before-child order for the lane fold.
+    /// Otherwise lanes discover children separately via [`Self::forest`].
+    fn linked_forest(&self, _r: &SessionRef) -> Result<Option<Vec<(crate::AgentRef, String)>>> {
+        Ok(None)
     }
 
     /// Tolerant forest enumeration for indexers (`cv index --subagents`): returns every readable

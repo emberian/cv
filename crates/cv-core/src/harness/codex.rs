@@ -389,7 +389,13 @@ impl Adapter for Codex {
         workflow: Option<&str>,
         select: &(dyn Fn(&str, Option<&str>) -> bool + Sync),
     ) -> Result<Vec<crate::AgentRef>> {
-        Ok(super::select_forest(hook_forest(r)?, workflow, select))
+        let mut agents: Vec<_> = hook_forest(r)?.into_iter().map(|(agent, _)| agent).collect();
+        agents.sort_by_key(|s| std::cmp::Reverse(s.session.created_at));
+        Ok(super::select_forest(agents, workflow, select))
+    }
+
+    fn linked_forest(&self, r: &SessionRef) -> Result<Option<Vec<(crate::AgentRef, String)>>> {
+        hook_forest(r).map(Some)
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -584,7 +590,7 @@ impl CodexCtx {
 
 /// Codex hook membership is a native UUID/parent relation, verified against each child's header.
 /// This also makes the registered forest available to tools and query consumers of the one API.
-fn hook_forest(parent: &SessionRef) -> Result<Vec<crate::AgentRef>> {
+fn hook_forest(parent: &SessionRef) -> Result<Vec<(crate::AgentRef, String)>> {
     let ledger = crate::lanes::ledger_index();
     let rows = &ledger.rows;
     let mut known = std::collections::HashSet::from([parent.id.clone()]);
@@ -624,7 +630,7 @@ fn hook_forest(parent: &SessionRef) -> Result<Vec<crate::AgentRef>> {
             session.cwd = head.cwd;
             session.created_at = head.created_at.or(Some(row.ts));
             session.updated_at = Some(row.ts);
-            out.push(crate::AgentRef {
+            let agent = crate::AgentRef {
                 session,
                 agent_type: row.agent_type.clone(),
                 description: None,
@@ -632,10 +638,10 @@ fn hook_forest(parent: &SessionRef) -> Result<Vec<crate::AgentRef>> {
                 workflow: None,
                 result_status: None,
                 result_summary: None,
-            });
+            };
+            out.push((agent, row.session_id.clone()));
         }
     }
-    out.sort_by_key(|s| std::cmp::Reverse(s.session.created_at));
     Ok(out)
 }
 

@@ -586,6 +586,28 @@ fn said(db: &str, body: &str) -> Request {
     }
 }
 
+#[test]
+fn spool_indexes_pending_ids_across_reopen_refusal_and_delivery() {
+    let home = Home::new();
+    fs::create_dir(home.bus()).unwrap();
+    let request = said("h1", "once");
+    let mut spool = Spool::open(&home.bus()).unwrap();
+    spool.keep(request.clone()).unwrap();
+    spool.keep(request.clone()).unwrap();
+    assert_eq!(spool.len(), 1);
+    drop(spool);
+
+    let mut spool = Spool::open(&home.bus()).unwrap();
+    spool.refused(&request.op_id, "h1", "later".into()).unwrap();
+    spool.keep(request.clone()).unwrap();
+    assert_eq!(spool.len(), 1);
+    spool.try_again();
+    spool.delivered(&request.op_id, "h1").unwrap();
+    assert_eq!(spool.len(), 0);
+    spool.keep(request).unwrap();
+    assert_eq!(spool.len(), 1);
+}
+
 /// The rename succeeded and the directory cannot be synced: the old file has no name any more.
 #[test]
 fn a_spool_promises_nothing_while_its_new_file_may_not_last() {

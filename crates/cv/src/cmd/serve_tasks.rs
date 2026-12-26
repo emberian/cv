@@ -125,7 +125,7 @@ pub(crate) fn lanes_report(session: &str) -> (u16, Value) {
     // An empty forest has no task join to perform and must not inspect the task log.
     let mut warnings = Vec::new();
     if !lanes.is_empty() {
-        match task::replay() {
+        match task::fold_readonly() {
             Ok(outcome) => {
                 cv_core::lanes::attach_tasks(&mut lanes, &outcome.model);
                 warnings = outcome.warnings;

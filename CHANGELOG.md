@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cv lanes` reads each nested Codex agent once and counts unfinished descendants throughout the forest.
+- Restarting the recorder keeps the replacement hook socket reachable.
+- Lane reports pick up other processes’ SQLite commits and retry failed ledger reads.
+- `cv bus` reports Antigravity agents parked on `swarm_wait` as stopped until woken.
+- Turn watches skip unchanged partial records and recover when transcripts shrink or are replaced.
+- `cv serve` resumes lane task enrichment from saved task checkpoints.
+- Offline bus appends check for duplicate operations without scanning the queue.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
