@@ -1108,7 +1108,7 @@ fn resolve_id(
 ) -> Result<Option<(SessionRef, Box<dyn Adapter>)>> {
     let hits: Vec<SessionRef> = refs
         .into_iter()
-        .filter(|r| harness.is_none_or(|h| r.harness == h) && (r.id.starts_with(id) || r.session_selector() == id))
+        .filter(|r| harness.is_none_or(|h| r.harness == h) && (r.id.starts_with(id) || r.matches_selector(id)))
         // Mirror the fast path: never return a session whose file has vanished (deleted between
         // the scan and now, or a stale probe-path catalog row). Stat only the id matches — cheap.
         .filter(|r| r.path.exists())

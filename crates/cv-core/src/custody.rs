@@ -1497,7 +1497,14 @@ impl ScopedView {
             let exact: Vec<_> = candidates
                 .iter()
                 .filter(|s| {
-                    s.r.id == id || s.r.session_selector() == id || native_of(s) == id || s.r.path == Path::new(id)
+                    s.r.id == id
+                        || native_of(s) == id
+                        || s.r.path == Path::new(id)
+                        || if s.entry.is_none() && !is_pack_ref(&s.r) {
+                            s.r.matches_selector(id)
+                        } else {
+                            s.r.session_selector() == id
+                        }
                 })
                 .cloned()
                 .collect();

@@ -13,12 +13,12 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// The configuration directory `transcript` lies in, and its project's directory. `None` for a
+/// The `projects` root `transcript` lies in, and its project's directory. `None` for a
 /// sub-agent's transcript: these stores name sessions only.
 fn homes(transcript: &Path) -> Option<(&Path, &Path)> {
     let project = transcript.parent()?;
     let projects = project.parent()?;
-    (projects.file_name()? == "projects").then_some((projects.parent()?, project))
+    (projects.file_name()? == "projects").then_some((projects, project))
 }
 
 #[derive(Deserialize)]
@@ -68,12 +68,40 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         .with_context(|| format!("decoding {}", path.display()))
 }
 
-fn processes(config: &Path) -> Result<Vec<Process>> {
+/// Discovery uses the default spelling for linked projects, whereas `roots()` keeps the first
+/// spelling. Keep explicit roots and recover only the default and caller's matching profile.
+fn configs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = roots
+        .iter()
+        .filter_map(|root| root.parent().map(Path::to_owned))
+        .collect();
+    let real: std::collections::HashSet<_> = roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
+    let default = crate::env::home_dir().map(|h| h.join(".claude"));
+    for dir in [default, super::active_profile()].into_iter().flatten() {
+        if !dirs.contains(&dir) && dir.join("projects").canonicalize().is_ok_and(|p| real.contains(&p)) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Profiles can share either store independently. Leave errors to `side_entries`.
+fn stores<'a>(configs: &'a [PathBuf], name: &'static str) -> impl Iterator<Item = PathBuf> + 'a {
+    let mut seen = std::collections::HashSet::new();
+    configs
+        .iter()
+        .map(move |dir| dir.join(name))
+        .filter(move |path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())))
+}
+
+fn processes(configs: &[PathBuf]) -> Result<Vec<Process>> {
     let mut found = Vec::new();
-    for entry in side_entries(&config.join("sessions"))? {
-        let path = entry.path();
-        if path.extension().is_some_and(|x| x == "json") {
-            found.extend(read(&path)?);
+    for dir in stores(configs, "sessions") {
+        for entry in side_entries(&dir)? {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "json") {
+                found.extend(read(&path)?);
+            }
         }
     }
     Ok(found)
@@ -94,11 +122,12 @@ fn runs(p: &Process) -> bool {
 }
 
 pub(super) fn affordances(r: &SessionRef) -> Result<Vec<Affordance>> {
-    let Some((config, project)) = homes(&r.path) else {
+    let Some((root, project)) = homes(&r.path) else {
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for p in processes(config)?.into_iter().filter(|p| p.session_id == r.id) {
+    let configs = configs(&[root.to_owned()]);
+    for p in processes(&configs)?.into_iter().filter(|p| p.session_id == r.id) {
         let alive = runs(&p);
         let summary = match (&p.status, alive) {
             (_, true) => format!("process {}", p.pid),
@@ -112,26 +141,27 @@ pub(super) fn affordances(r: &SessionRef) -> Result<Vec<Affordance>> {
             ..Affordance::store(Kind::Activity, format!("sessions/{}.json", p.pid), summary, Vec::new())
         });
     }
-    rows.extend(jobs(config, &r.id)?);
+    for dir in stores(&configs, "jobs") {
+        rows.extend(jobs(&dir, &r.id)?);
+    }
     rows.extend(memory(project)?);
     Ok(rows)
 }
 
 /// The sessions whose process runs now.
 pub(super) fn sessions(roots: &[PathBuf]) -> Result<Vec<String>> {
-    let configs: std::collections::BTreeSet<&Path> = roots.iter().filter_map(|root| root.parent()).collect();
-    let mut ids = Vec::new();
-    for config in configs {
-        ids.extend(processes(config)?.into_iter().filter(runs).map(|p| p.session_id));
-    }
-    Ok(ids)
+    Ok(processes(&configs(roots))?
+        .into_iter()
+        .filter(runs)
+        .map(|p| p.session_id)
+        .collect())
 }
 
 /// The background jobs that ran `session`. The daemon stops writing a job's state when either ends,
 /// so an unfinished word is as old as the row's `as_of`.
-fn jobs(config: &Path, session: &str) -> Result<Vec<Affordance>> {
+fn jobs(dir: &Path, session: &str) -> Result<Vec<Affordance>> {
     let mut rows = Vec::new();
-    for entry in side_entries(&config.join("jobs"))? {
+    for entry in side_entries(dir)? {
         let Some(job) = read_job(&entry.path().join("state.json"))? else {
             continue;
         };
@@ -203,6 +233,84 @@ fn memory(project: &Path) -> Result<Option<Affordance>> {
             items,
         )
     }))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod linked_tests {
+    use super::*;
+    use crate::harness::{claude::Claude, Adapter};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn registry(config: &Path, status: &str) {
+        let dir = config.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let record = serde_json::json!({"pid":pid,"sessionId":"one","status":status});
+        fs::write(dir.join(format!("{pid}.json")), record.to_string()).unwrap();
+    }
+
+    fn session_with_registry(default: &Path) -> SessionRef {
+        registry(default, "default");
+        SessionRef::new("one", crate::Harness::Claude, default.join("projects/p/one.jsonl"))
+    }
+
+    #[test]
+    fn linked_profiles_read_each_live_directory_once() {
+        let world = crate::test_world("claude-live-links");
+        let default = world.home.join(".claude");
+        let session = session_with_registry(&default);
+        let job = |config: &Path| {
+            let dir = config.join("jobs/j");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"sessionId":"one","state":"working"}"#).unwrap();
+        };
+        job(&default);
+        for (name, processes, jobs) in [("alias", 1, 1), ("jobs", 2, 1), ("sessions", 1, 2)] {
+            let profile = world.base.join(name);
+            if name == "alias" {
+                symlink(&default, &profile).unwrap();
+            } else {
+                fs::create_dir(&profile).unwrap();
+                symlink(default.join("projects"), profile.join("projects")).unwrap();
+                symlink(default.join(name), profile.join(name)).unwrap();
+                if name == "jobs" {
+                    registry(&profile, name);
+                } else {
+                    job(&profile);
+                }
+            }
+            world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+            let rows = affordances(&session).unwrap();
+            let working = rows.iter().filter(|r| r.status.as_deref() == Some("working")).count();
+            assert_eq!((rows.len() - working, working), (processes, jobs), "{name}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn live_selection_keeps_default_and_only_the_active_linked_profile() {
+        let world = crate::test_world("claude-live-selection");
+        let default = world.home.join(".claude");
+        let session = session_with_registry(&default);
+        for name in ["first", "second"] {
+            let profile = world.base.join(name);
+            fs::create_dir(&profile).unwrap();
+            symlink(default.join("projects"), profile.join("projects")).unwrap();
+            world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+            let adapter = Claude::detect();
+            assert_eq!(adapter.roots(), [profile.join("projects")]);
+            assert_eq!(adapter.live_sessions().unwrap(), ["one"]);
+            registry(&profile, name);
+            let rows = adapter.live_affordances(&session).unwrap();
+            let statuses: Vec<_> = rows.iter().filter_map(|r| r.status.as_deref()).collect();
+            assert_eq!(statuses, ["default", name]);
+        }
+        let other = world.base.join("other");
+        fs::create_dir_all(other.join("projects")).unwrap();
+        assert!(sessions(&[other.join("projects")]).unwrap().is_empty());
+        registry(&other, "other");
+        assert_eq!(sessions(&[other.join("projects")]).unwrap(), ["one"]);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

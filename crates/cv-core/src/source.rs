@@ -228,6 +228,16 @@ impl FileId {
 /// How many bytes a [`Prefix`] samples at the head of the file and again just before its end.
 pub(crate) const SAMPLE_SPAN: u64 = 4096;
 
+/// Whether two paths name one file: its device and inode (on Unix; elsewhere, one canonical path).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if cfg!(unix) {
+        let id = |p| FileId::at(p).map(|id| (id.dev, id.ino));
+        id(a).is_some_and(|a| Some(a) == id(b))
+    } else {
+        std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+    }
+}
+
 /// The bytes `0..len` of one file (by inode, as [`FileId`] compares), sampled: FNV-1a over the first
 /// [`SAMPLE_SPAN`] bytes, the [`SAMPLE_SPAN`] bytes before `len` (overlapping on a short file)
 /// and `len` itself. A sample, not a digest of the whole prefix.

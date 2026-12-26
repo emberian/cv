@@ -181,8 +181,29 @@ fn ls_and_path_on_empty_archive_are_read_only_under_frozen() {
 /// #tooth A packed revision and its live namesake remain independently selectable after a sweep.
 #[test]
 fn archive_frozen_search_show_pack_and_strict_port_keep_profile_twins_separate() {
-    let w = world("archive-profile-twins");
+    check_profile_twins(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nested_projects_link_cannot_claim_an_archived_namesake() {
+    check_profile_twins(true);
+}
+
+fn check_profile_twins(nested: bool) {
+    let w = world(if nested {
+        "nested-profile"
+    } else {
+        "archive-profile-twins"
+    });
     let second = w.home.join(".claude-alt");
+    #[cfg(unix)]
+    if nested {
+        let shadow = w.home.join(".claude/projects/shadow");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        std::os::unix::fs::symlink(shadow, second.join("projects")).unwrap();
+    }
     let project = second.join("projects/test");
     fs::create_dir_all(&project).unwrap();
     let twin = project.join("alphasess.jsonl");

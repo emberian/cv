@@ -2237,7 +2237,7 @@ mod imp {
         if let Some((native, _)) = crate::SessionKey::split_selector(id) {
             return lookup_in(conn, native, harness)
                 .into_iter()
-                .find(|r| r.session_selector() == id);
+                .find(|r| r.matches_selector(id));
         }
         let mut stmt = conn
             .prepare_cached(&format!(
@@ -2262,7 +2262,7 @@ mod imp {
         if let Some((native_id, _)) = crate::SessionKey::split_selector(id) {
             return lookup_in(&conn, native_id, harness)
                 .into_iter()
-                .filter(|r| r.session_selector() == id)
+                .filter(|r| r.matches_selector(id))
                 .collect();
         }
         lookup_in(&conn, id, harness)

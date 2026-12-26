@@ -83,6 +83,75 @@ fn pack_corpus(w: &World) {
     );
 }
 
+/// The index keeps the spelling of a path it read, the catalog the one the last discovery saw.
+/// A Codex home whose `sessions` links to the default one spells the same rollout both ways.
+#[cfg(unix)]
+#[test]
+fn pack_opens_an_indexed_hit_the_catalog_lists_under_a_linked_codex_home() {
+    let w = World::new("linked-codex-home");
+    let (linked, selector) = linked_codex_index(&w, false);
+    let env = [("CODEX_HOME", linked.to_str().unwrap())];
+    let (ok, _, out, err) = w.cv_env(&["--frozen", "pack", "axolotls"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("count the axolotls"), "{out}\n{err}");
+    assert!(!err.contains("no longer on disk"), "{err}");
+    let (ok, _, out, err) = w.cv_env(&["pack", "--place", "local", "--session", &selector], &env);
+    assert!(ok && out.contains("count the axolotls"), "{out}\n{err}");
+}
+
+#[cfg(unix)]
+fn linked_codex_index(w: &World, with_child: bool) -> (std::path::PathBuf, String) {
+    let default = w.home.join(".codex");
+    let day = default.join("sessions/2026/02/01");
+    fs::create_dir_all(&day).unwrap();
+    let id = "00000000-0000-4000-8000-000000000001";
+    let rows = [
+        serde_json::json!({"timestamp":"2026-02-01T10:00:00Z","type":"session_meta","payload":{"id":id,"cwd":"/work/proj"}}),
+        serde_json::json!({"timestamp":"2026-02-01T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"count the axolotls"}]}}),
+    ];
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    let path = day.join(format!("rollout-2026-02-01T10-00-00-{id}.jsonl"));
+    fs::write(&path, text).unwrap();
+    let selector = cv_core::SessionRef::new(id, cv_core::Harness::Codex, path).session_selector();
+    if with_child {
+        let child = "00000000-0000-4000-8000-000000000002";
+        let mut continuation = rows;
+        continuation[0]["payload"]["id"] = serde_json::json!(child);
+        continuation[0]["payload"]["derived_from"] = serde_json::json!(id);
+        let text: String = continuation.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(day.join(format!("rollout-2026-02-01T10-00-00-{child}.jsonl")), text).unwrap();
+    }
+    let linked = w.base.join("account-home");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(default.join("sessions"), linked.join("sessions")).unwrap();
+
+    w.cv_ok(&["index"]);
+    let env = [("CODEX_HOME", linked.to_str().unwrap())];
+    let (ok, _, listed, err) = w.cv_env(&["ls", "--json"], &env);
+    assert!(ok, "{err}");
+    assert!(
+        listed.contains("account-home"),
+        "the catalog lists the linked spelling: {listed}"
+    );
+    (linked, selector)
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_codex_search_still_collapses_a_continuation() {
+    let w = World::new("linked-codex-chain");
+    let (linked, _) = linked_codex_index(&w, true);
+    let env = [("CODEX_HOME", linked.to_str().unwrap())];
+    for (extra, expected) in [(Some("--all"), 2), (None, 1)] {
+        let mut args = vec!["search", "axolotls", "--json"];
+        args.extend(extra);
+        let (ok, _, out, err) = w.cv_env(&args, &env);
+        assert!(ok, "{err}");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["hits"].as_array().unwrap().len(), expected, "{out}");
+    }
+}
+
 // ───────────────────────────── md format (default) ─────────────────────────────
 
 #[test]

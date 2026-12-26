@@ -682,7 +682,7 @@ pub fn chain_fetch_limit(limit: usize, all: bool) -> usize {
 /// catalog metadata, including the last known message count of a vanished transcript.
 fn chain_reference(harness: &str, id: &str, live: bool) -> Option<cv_core::SessionRef> {
     let h = cv_core::Harness::parse(harness)?;
-    let exact = |r: &cv_core::SessionRef| r.id == id || native_id(&r.id) == id || r.session_selector() == id;
+    let exact = |r: &cv_core::SessionRef| r.id == id || native_id(&r.id) == id || r.matches_selector(id);
     if live {
         return cv_core::find(id, Some(h)).ok()?.map(|(r, _)| r).filter(exact);
     }

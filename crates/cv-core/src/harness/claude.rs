@@ -185,13 +185,7 @@ impl Claude {
         if let Some(listed) = cv_home.and_then(|d| configured_roots(&d.join("claude-roots"))) {
             entries.extend(listed.iter().cloned());
         }
-        let entries = entries
-            .into_iter()
-            .map(|e| match (e.strip_prefix("~"), &home) {
-                (Ok(rest), Some(h)) => h.join(rest),
-                _ => e,
-            })
-            .collect();
+        let entries = entries.into_iter().map(|e| expand_home(e, home.as_deref())).collect();
         Claude { entries }
     }
 
@@ -645,13 +639,8 @@ impl Adapter for Claude {
             // agent row carry thousands of entries it never read.
             deps.files.push(session.join("tool-results"));
         }
-        if let Some(config) = r
-            .path
-            .ancestors()
-            .find(|p| p.file_name().is_some_and(|n| n == "projects"))
-            .and_then(Path::parent)
-        {
-            deps.directories.push(config.join("tasks").join(&r.id));
+        if let Some(dir) = task_dir(&r.path, &r.id) {
+            deps.directories.push(dir);
         }
         Some(())
     }
@@ -667,9 +656,19 @@ impl Adapter for Claude {
         // two roots (a transcript copied into another config dir to resume there) is listed twice,
         // once per file; `crate::find` resolves such an id to the most recently updated copy.
         // An unreadable directory, and a transcript whose scan fails, are skipped and reported.
+        // What is kept about a transcript is keyed by its path, so `~/.claude/projects` reached by
+        // a second name (a `$CLAUDE_CONFIG_DIR` that links to it) is walked under its own name,
+        // which does not depend on the caller's variable.
+        let default = crate::env::home_dir().map(|home| home.join(".claude").join("projects"));
+        let real = default.as_ref().and_then(|dir| fs::canonicalize(dir).ok());
+        let mut roots = self.resolve_roots();
+        for (root, default) in roots.iter_mut().flat_map(|root| Some((root, default.as_ref()?))) {
+            if real.is_some() && fs::canonicalize(&*root).ok() == real {
+                root.clone_from(default);
+            }
+        }
         let mut walk_errors = Vec::new();
-        let paths: Vec<_> = self
-            .resolve_roots()
+        let paths: Vec<_> = roots
             .iter()
             .flat_map(|root| super::walk_dir_bulk(root, 2, 2, false, &mut walk_errors))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
@@ -1969,10 +1968,16 @@ fn scan(path: &Path) -> Result<SessionRef> {
     Ok(scan_at(path, None)?.0)
 }
 
+/// Every transcript read for its listing row, for the tests that count reads.
+#[cfg(test)]
+static SCANNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// The scan from `from`, and the distinct predecessor segment files consulted before `path`.
 fn scan_at(path: &Path, from: Option<&Checkpoint>) -> Result<(SessionRef, Option<Checkpoint>, Vec<PathBuf>)> {
     #[cfg(test)]
     assert!(!path.to_string_lossy().contains("zqpanics"), "a scan that fails");
+    #[cfg(test)]
+    SCANNED.lock().unwrap().push(path.to_path_buf());
     let read = jsonl::Read::open(path)?;
     let source = read.source();
     let (prefix_runs, tail_start) = chain::prefix_and_tail(path);
@@ -2197,17 +2202,80 @@ impl Claude {
     }
 }
 
-/// `<config>/tasks/<session id>/*.json` (`{id, subject, description, status, blocks, blockedBy}`)
-/// as the session's plan, found from the transcript's own path (`<config>/projects/<p>/<id>.jsonl`).
-fn task_list(transcript: &Path, id: &str) -> Result<Option<crate::affordance::Affordance>> {
-    let Some(config) = transcript
+/// Discovery can replace the caller's linked projects name with the default one. Only undo
+/// that substitution for side stores; an explicit path under another config remains its own.
+fn transcript_config(transcript: &Path) -> Option<&Path> {
+    transcript
         .ancestors()
-        .find(|a| a.file_name().is_some_and(|n| n == "projects"))
-        .and_then(Path::parent)
-    else {
+        .find(|p| p.file_name().is_some_and(|n| n == "projects"))?
+        .parent()
+}
+
+struct ProfileLinks {
+    projects: bool,
+    tasks: bool,
+}
+
+pub(crate) fn active_profile() -> Option<PathBuf> {
+    let dir = PathBuf::from(crate::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())?);
+    Some(expand_home(dir, crate::env::home_dir().as_deref()))
+}
+
+fn expand_home(dir: PathBuf, home: Option<&Path>) -> PathBuf {
+    match (dir.strip_prefix("~"), home) {
+        (Ok(rest), Some(h)) => h.join(rest),
+        _ => dir,
+    }
+}
+
+pub(crate) fn linked_profile(config: &Path) -> Option<(PathBuf, bool)> {
+    let profile = active_profile()?;
+    if profile == config || config != crate::env::home_dir()?.join(".claude") {
+        return None;
+    }
+    // Cache both matches and misses for a bulk operation. Even standalone probes on Unix
+    // can follow the two directory links with stat rather than resolving every path component.
+    let links = crate::source::listed(&profile, || {
+        let shared = |name: &str| {
+            let (a, b) = (profile.join(name), config.join(name));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+            }
+        };
+        let projects = shared("projects");
+        Some(std::sync::Arc::new(ProfileLinks {
+            projects,
+            tasks: projects && shared("tasks"),
+        }))
+    })?;
+    links.projects.then_some((profile, links.tasks))
+}
+
+/// Read and guard the same plan. Only a private per-session directory changes the dependency
+/// name; absent plans and a shared tasks tree keep the indexer's default spelling.
+fn task_dir(transcript: &Path, id: &str) -> Option<PathBuf> {
+    let config = transcript_config(transcript)?;
+    if let Some((profile, false)) = linked_profile(config) {
+        let private = profile.join("tasks").join(id);
+        if !matches!(private.try_exists(), Ok(false)) {
+            return Some(private);
+        }
+    }
+    Some(config.join("tasks").join(id))
+}
+
+/// `<config>/tasks/<session id>/*.json` (`{id, subject, description, status, blocks, blockedBy}`)
+/// as the session's plan.
+fn task_list(transcript: &Path, id: &str) -> Result<Option<crate::affordance::Affordance>> {
+    let Some(dir) = task_dir(transcript, id) else {
         return Ok(None);
     };
-    let dir = config.join("tasks").join(id);
     let items: Vec<_> = crate::affordance::json_files(&dir)?
         .iter()
         .filter_map(|(_, v)| crate::affordance::item_of(v))
@@ -4334,6 +4402,139 @@ mod tests {
             coordinator.content = vec![Block::from_text(wrapped.clone().into() )];
             assert_eq!(ROOTLESS.delivered_body(&coordinator, &wrapped), Some("ship wave 2"));
         }
+    }
+
+    /// A Claude Code whose own config dir links `projects` to `~/.claude`'s lists under the names
+    /// an index pass without that variable saved, and so reads none of the transcripts again. The
+    /// config dir itself stays a root, for what lies beside its `projects`.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_dir_reads_nothing_the_last_pass_read() {
+        let world = crate::test_world("claude-linked-config-dir");
+        let turn = serde_json::json!({"type":"user","sessionId":"one","message":{"role":"user","content":"hi"}});
+        let one = world.write_session("one", &[turn]);
+        let scans = || {
+            SCANNED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(&world.base))
+                .count()
+        };
+        let default = world.home.join(".claude");
+        let profile = world.base.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(default.join("projects"), profile.join("projects")).unwrap();
+        let tasks = default.join("tasks/one");
+        fs::create_dir_all(&tasks).unwrap();
+        fs::write(tasks.join("1.json"), r#"{"subject":"shared"}"#).unwrap();
+        let mut listed = crate::discover_all();
+        assert_eq!(listed.iter().map(|r| &r.path).collect::<Vec<_>>(), [&one]);
+        let mut baseline = Probe::default().snapshot(&listed[0]);
+        assert_eq!(scans(), 1);
+        for linked in [true, false, true] {
+            if linked {
+                world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+            } else {
+                world.scope.remove("CLAUDE_CONFIG_DIR");
+                // First linked pass: no tasks folder. Second: the hub's shared folder.
+                std::os::unix::fs::symlink(default.join("tasks"), profile.join("tasks")).unwrap();
+            }
+            // The indexer and caller are separate processes; only persisted rows count.
+            #[cfg(feature = "sqlite")]
+            crate::discover_cache::forget_process_cache();
+            listed = crate::discover_all();
+            assert_eq!(scans(), 1, "switching profile read the transcript again");
+            assert_eq!(listed.iter().map(|r| &r.path).collect::<Vec<_>>(), [&one]);
+            assert!(crate::source::unchanged(&listed[0], &baseline));
+            baseline = Probe::default().snapshot(&listed[0]);
+            assert_eq!(
+                Claude::detect().store_affordances(&listed[0]).unwrap()[0].items[0].content,
+                "shared"
+            );
+        }
+        assert_eq!(Claude::detect().roots(), [profile.join("projects")]);
+        let old = SessionRef::new(
+            "one",
+            Harness::Claude,
+            profile.join(one.strip_prefix(&default).unwrap()),
+        );
+        let selector = old.session_selector();
+        assert_ne!(selector, listed[0].session_selector());
+        let lookup = || {
+            crate::find(&selector, Some(Harness::Claude))
+                .unwrap()
+                .map(|(r, _)| r.path)
+        };
+        assert_eq!(lookup().as_ref(), Some(&one));
+        assert!(crate::resolve_id(listed.clone(), &selector, None).unwrap().is_some());
+        world.scope.remove("CLAUDE_CONFIG_DIR");
+        assert_eq!(lookup(), None, "an inactive alias is not a native-id fallback");
+        world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+        // What the profile keeps beside its `projects` is still the session's.
+        #[cfg(feature = "sqlite")]
+        {
+            let job = profile.join("jobs/j");
+            fs::create_dir_all(&job).unwrap();
+            fs::write(job.join("state.json"), r#"{"sessionId":"one","state":"working"}"#).unwrap();
+            let rows = Claude::detect().live_affordances(&listed[0]).unwrap();
+            assert!(
+                rows.iter().any(|row| row.status.as_deref() == Some("working")),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_private_plan_is_read_and_guarded_together() {
+        let world = crate::test_world("claude-linked-private-plan");
+        let turn = serde_json::json!({"type":"user","sessionId":"one","message":{"role":"user","content":"hi"}});
+        world.write_session("one", &[turn]);
+        let default = world.home.join(".claude");
+        let profile = world.base.join("profile");
+        fs::create_dir_all(profile.join("tasks")).unwrap();
+        std::os::unix::fs::symlink(default.join("projects"), profile.join("projects")).unwrap();
+        world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+        let r = &crate::discover_all()[0];
+        let plan = |config: &Path, subject: &str| {
+            let tasks = config.join("tasks/one");
+            fs::create_dir_all(&tasks).unwrap();
+            fs::write(tasks.join("1.json"), serde_json::json!({"subject":subject}).to_string()).unwrap();
+        };
+        plan(&default, "fallback");
+        let before = Probe::default().snapshot(r);
+        let subject = || {
+            Claude::detect().store_affordances(r).unwrap()[0].items[0]
+                .content
+                .clone()
+        };
+        assert_eq!(subject(), "fallback");
+        plan(&profile, "private");
+        assert_eq!(subject(), "private");
+        assert!(!crate::source::unchanged(r, &before));
+        let baseline = Probe::default().snapshot(r);
+        plan(&default, "changed fallback");
+        assert!(crate::source::unchanged(r, &baseline));
+        plan(&profile, "changed private");
+        assert!(!crate::source::unchanged(r, &baseline));
+        // A different plan invalidates derived counts, not the transcript listing.
+        for linked in [false, true, false, true] {
+            if linked {
+                world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+            } else {
+                world.scope.remove("CLAUDE_CONFIG_DIR");
+            }
+            #[cfg(feature = "sqlite")]
+            crate::discover_cache::forget_process_cache();
+            assert_eq!(crate::discover_all()[0].path, r.path);
+            assert_eq!(subject(), if linked { "changed private" } else { "changed fallback" });
+            assert_eq!(SCANNED.lock().unwrap().iter().filter(|p| **p == r.path).count(), 1);
+        }
+        let other = world.base.join("other");
+        plan(&other, "explicit");
+        let path = other.join("projects/p/one.jsonl");
+        assert_eq!(task_list(&path, "one").unwrap().unwrap().items[0].content, "explicit");
     }
 
     /// A panic while one transcript is listed leaves the others listed, sessions and sub-agents.

@@ -33,6 +33,7 @@
 //! abandoned at the budget. Sessions are taken newest first. A session not read keeps whatever
 //! the index last saw of it, and the footer says how many and how large.
 use super::*;
+use cv_core::source::same_file;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// How much of what the index has not seen a search reads live.
@@ -647,7 +648,12 @@ pub(super) fn as_indexed<'r, 'i>(
     aliases: &Aliases<'i>,
 ) -> std::borrow::Cow<'r, cv_core::SessionRef> {
     use std::borrow::Cow;
-    let candidate = metadata.get(&r.session_selector()).map(|m| &m.session).or_else(|| {
+    let same = |other: &&cv_core::SessionRef| {
+        other.harness == r.harness && (other.path == r.path || same_file(&r.path, &other.path))
+    };
+    let candidate = if let Some(m) = metadata.get(&r.session_selector()) {
+        Some(&m.session).filter(same)
+    } else {
         let by_id = aliases.get_or_init(|| {
             let mut grouped = HashMap::<_, Vec<_>>::new();
             for m in metadata.values() {
@@ -656,31 +662,19 @@ pub(super) fn as_indexed<'r, 'i>(
             grouped
         });
         by_id
-            .get(r.id.as_str())?
-            .iter()
-            .copied()
-            .find(|other| other.harness == r.harness && same_file(&r.path, &other.path))
-    });
+            .get(r.id.as_str())
+            .and_then(|rows| rows.iter().copied().find(same))
+    };
     let Some(indexed) = candidate else {
         return Cow::Borrowed(r);
     };
-    if indexed.path == r.path || indexed.harness != r.harness || !same_file(&indexed.path, &r.path) {
+    if indexed.path == r.path {
         return Cow::Borrowed(r);
     }
     Cow::Owned(cv_core::SessionRef {
         path: indexed.path.clone(),
         ..r.clone()
     })
-}
-
-/// Whether two paths name one file: its device and inode (on Unix; elsewhere, one canonical path).
-fn same_file(a: &Path, b: &Path) -> bool {
-    if cfg!(unix) {
-        let id = |p| cv_core::source::FileId::at(p).map(|id| (id.dev, id.ino));
-        id(a).is_some_and(|a| Some(a) == id(b))
-    } else {
-        std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
-    }
 }
 
 /// Read one pending session into the live index: from its mark when the adapter takes it, else

@@ -97,12 +97,11 @@ const RENDERED: [&str; 4] = [
     "renderedBesideToolResult",
 ];
 
-/// The Claude config dir a session file belongs to: `<config>/projects/<project>/<id>.jsonl`.
+/// User skills and legacy commands belong to the caller even when discovery listed its
+/// linked projects under the default name. Keep that config spelling for either kind of file.
 pub fn config_dir_of(session: &Path) -> Option<PathBuf> {
-    let projects = session
-        .ancestors()
-        .find(|p| p.file_name().is_some_and(|n| n == "projects"))?;
-    projects.parent().map(Path::to_path_buf)
+    let config = super::transcript_config(session)?;
+    Some(super::linked_profile(config).map_or_else(|| config.to_owned(), |(profile, _)| profile))
 }
 
 /// Rewrite the main-thread `invoked_skills` records of a session's bytes. `config` is the Claude
@@ -326,6 +325,30 @@ fn stored_body(content: &str) -> (&str, bool) {
         Some(c) => (c.trim(), true),
         None => (content.trim(), false),
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn linked_user_skill_is_not_stale_under_the_default_listing_name() {
+    let world = crate::test_world("claude-linked-user-skill");
+    let default = world.home.join(".claude");
+    let profile = world.base.join("profile");
+    std::fs::create_dir_all(profile.join("skills/fresh")).unwrap();
+    std::fs::write(profile.join("skills/fresh/SKILL.md"), "private").unwrap();
+    std::os::unix::fs::symlink(default.join("projects"), profile.join("projects")).unwrap();
+    world.scope.set("CLAUDE_CONFIG_DIR", &profile);
+    let session = default.join("projects/p/one.jsonl");
+    let config = config_dir_of(&session).unwrap();
+    assert_eq!(config, profile);
+    let skill = serde_json::json!({"path":"userSettings:fresh","content":"private"});
+    assert!(current(&skill, Some(&config), None));
+    std::fs::rename(profile.join("skills"), default.join("skills")).unwrap();
+    std::os::unix::fs::symlink(default.join("skills"), profile.join("skills")).unwrap();
+    assert!(current(&skill, config_dir_of(&session).as_deref(), None));
+    let other = world.base.join("other");
+    assert_eq!(config_dir_of(&other.join("projects/p/one.jsonl")), Some(other));
+    world.scope.set("CLAUDE_CONFIG_DIR", world.base.join("unrelated"));
+    assert_eq!(config_dir_of(&session), Some(default));
 }
 
 #[cfg(test)]
