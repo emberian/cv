@@ -738,16 +738,6 @@ impl Baseline {
             .is_some_and(|(old, now)| old.matches_grown(now, probe))
     }
 
-    pub fn why(&self, current: &Self, probe: &mut Probe) -> String {
-        let (Some(a), Some(b)) = (&self.stamp, &current.stamp) else { return format!("stamp {} {}", self.stamp.is_some(), current.stamp.is_some()) };
-        let (a_e, b_e) = (a.entries().unwrap_or_default(), b.entries().unwrap_or_default());
-        let mut out = format!("grown={} n={} {};", entries_grown(&a_e, &b_e, true), a_e.len(), b_e.len());
-        for e in &a_e { if !b_e.contains(e) { out += &format!(" -{}{}", e.path.display(), if e.gains {"(gains)"} else {""}); } }
-        for e in &b_e { if !a_e.contains(e) { out += &format!(" +{}", e.path.display()); } }
-        match a.reads() { Some(Some(r)) => for e in r { if !e.holds(probe) { out += &format!(" R{} grows={}", e.path.display(), e.grows.is_some()); } }, x => out += &format!(" reads {}", x.is_some()) }
-        out.truncate(900); out
-    }
-
     /// Strict: the primary was captured and is unchanged, and every dependency is as recorded.
     pub fn fresh(&self, current: &Self, probe: &mut Probe) -> bool {
         self.primary.is_some()
