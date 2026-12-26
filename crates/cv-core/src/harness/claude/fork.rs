@@ -163,6 +163,14 @@ fn holds(path: &Path, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
+    let file: Box<dyn std::io::Read> = if jsonl::is_compressed(path) {
+        match crate::harness::store::zst::decoder(file) {
+            Ok(decoded) => Box::new(decoded),
+            Err(_) => return false,
+        }
+    } else {
+        Box::new(file)
+    };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut window = Vec::new();
     loop {
@@ -219,11 +227,13 @@ pub(super) fn source_tracked(
     let dir = path.parent()?;
     sink.dependency(dir); // A new/deleted eligible sibling can change the inferred source.
     let mut candidates: Vec<(DateTime<Utc>, PathBuf, Head)> = Vec::new();
-    for p in fs::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
+    let mut siblings: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    super::sidecar::prefer_plain(&mut siblings);
+    for p in siblings {
         let eligible = p != path
             && p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".jsonl") && !n.ends_with(".flat.jsonl"));
+                .is_some_and(super::sidecar::is_transcript_name);
         if !eligible {
             continue;
         }
@@ -262,7 +272,7 @@ pub(super) fn source_tracked(
                 me.boundary && holds(p, &me.uuid)
             };
         if matched {
-            source = p.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+            source = crate::harness::transcript_stem(p).map(str::to_string);
         }
     }
     source.map(|id| (id, me.began))

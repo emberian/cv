@@ -21,6 +21,11 @@ pub(crate) struct Line<'v> {
     pub blank: bool,
 }
 
+/// A source compressed in place (`*.zst`), which [`Read::open`] decodes.
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
 /// One captured source, shared by whole, resumed and bounded discovery reads. A transcript read
 /// goes through [`drive`]; this boundary owns opening and identity rechecks.
 pub(crate) struct Read {
@@ -76,7 +81,14 @@ pub(crate) fn substitute(path: &Path) -> Option<Substitute> {
 }
 
 impl Read {
+    /// `path` captured and, when it is compressed (`.zst`), decoded ([`Self::decode`]).
     pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_raw(path)?.decode()
+    }
+
+    /// [`Self::open`] without the decode, for an adapter that may already hold this source's
+    /// decoded copy (Codex's discovery handoff) and decodes through [`Self::decode`] otherwise.
+    pub(crate) fn open_raw(path: &Path) -> anyhow::Result<Self> {
         #[cfg(test)]
         OPENED.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
         if let Some(stand_in) = substitute(path) {
@@ -84,6 +96,28 @@ impl Read {
             return Ok(Self::with(stand_in.source)?.decoded(stand_in.bytes, len));
         }
         Self::with(crate::json::JsonSource::capture(path)?)
+    }
+
+    /// A compressed source (`<name>.jsonl.zst`: a cold transcript a harness or a disk keeper
+    /// compressed in place) decoded once into a private arena ([`Self::decoded`]); any other
+    /// source, or one already decoded, as it is. A compressed file is closed: nothing appends to
+    /// it, and its decoded offsets are no file positions, so its reads neither resume from nor
+    /// offer a checkpoint ([`drive_from`]). A build without the `zstd` feature fails here,
+    /// never reading compressed bytes as JSONL.
+    pub(crate) fn decode(self) -> anyhow::Result<Self> {
+        if self.decoded.is_some() || !is_compressed(self.source.path()) {
+            return Ok(self);
+        }
+        let backing = std::sync::Arc::new(super::bytes::ByteSource::arena()?);
+        let (offset, len) = backing.append(|writer| {
+            let mut bytes = super::zst::decoder(self.reader()?)
+                .map_err(|e| anyhow::anyhow!("zstd header of {}: {e}", self.source.path().display()))?;
+            std::io::copy(&mut bytes, &mut { writer })?;
+            Ok(())
+        })?;
+        self.source.check()?;
+        debug_assert_eq!(offset, 0);
+        Ok(self.decoded(backing, len))
     }
 
     /// A read of `source`, a capture the caller already holds (one taken with its read set).
