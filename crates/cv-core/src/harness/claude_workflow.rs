@@ -241,7 +241,7 @@ impl Workflow {
             }
             if let Some(id) = &a.agent_id {
                 let bare = id.strip_prefix("agent-").unwrap_or(id);
-                let raw = dir.join(format!("agent-{bare}.jsonl"));
+                let raw = sidecar::transcript_in(&dir, &format!("agent-{bare}"));
                 let tip = beside
                     .get_or_insert_with(|| super::claude::chain::Beside::of(parent_path))
                     .tip(&raw);
@@ -327,7 +327,7 @@ impl crate::harness::Workflows for Runs {
             std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
                 e.file_name()
                     .to_str()
-                    .is_some_and(|n| n.ends_with(".jsonl") && !n.ends_with(".flat.jsonl") && n.starts_with(stem))
+                    .is_some_and(|n| sidecar::is_transcript_name(n) && n.starts_with(stem))
             })
         };
         has_match(&base)
@@ -755,7 +755,7 @@ pub fn launches(session_path: &Path) -> anyhow::Result<Vec<WorkflowLaunch>> {
     // tool_use_id -> index into `out`, so the (later) tool_result line can set `errored`.
     let mut by_use_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut out: Vec<WorkflowLaunch> = Vec::new();
-    let read = super::store::jsonl::for_each_record(session_path, |view| {
+    let read = super::claude::chain::for_each_record(session_path, |view| {
         let Some(head) = Head::parse(view, Demand::Tools)? else {
             return Ok(());
         };
@@ -849,7 +849,7 @@ impl LaneWork {
     /// recovering the recorded `Agent`/`Task` prompt from the parent session transcript.
     pub fn mine(path: &Path) -> Self {
         let mut miner = Miner::default();
-        if let Err(error) = super::store::jsonl::for_each_record(path, |view| miner.record(view)) {
+        if let Err(error) = super::claude::chain::for_each_record(path, |view| miner.record(view)) {
             if !super::is_not_found(&error) {
                 miner.work.unread = Some(format!("{error:#}"));
             }
@@ -1050,12 +1050,11 @@ pub fn ghost_launches(session_path: &Path) -> Vec<WorkflowLaunch> {
                     .into_iter()
                     .flatten()
                     .flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"))
-                    })
-                    .count(),
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with("agent-") && sidecar::is_transcript_name(n))
+                    .map(|n| n.trim_end_matches(".zst").to_owned())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
             );
             g.journal_result_count = Some(sidecar::journal_results(&debris).len());
         }
@@ -1372,7 +1371,7 @@ fn extract_top_level_string_prop(obj: &str, target_key: &str) -> Option<String> 
 }
 
 fn agent_id_from_lane_path(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = super::transcript_stem(path)?;
     Some(stem.strip_prefix("agent-").unwrap_or(stem).to_owned())
 }
 
@@ -1381,7 +1380,7 @@ fn recover_prompt_from_ancestors(path: &Path) -> Option<String> {
     for ancestor in path.ancestors() {
         if ancestor.file_name().and_then(|n| n.to_str()) == Some("subagents") {
             let session_dir = ancestor.parent()?;
-            let parent_transcript = session_dir.with_extension("jsonl");
+            let parent_transcript = sidecar::transcript_in(session_dir.parent()?, session_dir.file_name()?.to_str()?);
             if let Some(prompt) = recover_prompt_from_parent_transcript(&parent_transcript, agent_id.as_deref()) {
                 return Some(prompt);
             }
@@ -1424,7 +1423,7 @@ fn recover_prompt_from_parent_transcript(parent_path: &Path, target_agent_id: Op
     let mut by_agent_id: BTreeMap<String, String> = BTreeMap::new();
     let target_norm = target_agent_id.map(|id| id.strip_prefix("agent-").unwrap_or(id));
 
-    let _ = super::store::jsonl::for_each_record(parent_path, |view| {
+    let _ = super::claude::chain::for_each_record(parent_path, |view| {
         let Some(head) = Head::parse(view, Demand::Tools)? else {
             return Ok(());
         };

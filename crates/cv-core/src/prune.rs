@@ -842,6 +842,7 @@ fn prune_session_after_stage(
     let reference = crate::ir::SessionRef::from_path(src_path, harness);
     let subagent = crate::rewind::is_subagent(&reference);
     let identity = crate::derive::identity(reference.harness)?;
+    crate::harness::claude::chain::refuse_packed(src_path)?;
     let source = crate::json::JsonSource::capture(src_path)?;
     let file = std::fs::File::open(src_path)?;
     source.check_metadata(file.metadata()?)?;

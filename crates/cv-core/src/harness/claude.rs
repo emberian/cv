@@ -16,7 +16,7 @@ pub mod adopt;
 pub mod artifacts;
 /// `--carry-agents` / `adopt --join`: carry or join sub-agents under a derived session id.
 pub mod carry;
-pub(super) mod chain;
+pub(crate) mod chain;
 pub(crate) mod emit;
 mod fork;
 mod hook;
@@ -67,7 +67,7 @@ pub fn last_compact_boundary(path: &Path, tail: u64) -> Result<Option<(Option<St
     let Ok(read) = jsonl::Read::open(path) else {
         return Ok(None);
     };
-    let len = read.source().len();
+    let len = read.len();
     let mut last = None;
     read.snapshot(len.saturating_sub(tail), len, |line| {
         let Some(head) = line
@@ -286,6 +286,10 @@ impl Adapter for Claude {
         let Ok(canonical) = r.path.canonicalize() else {
             return Some(Err(format!("{} cannot be read", r.path.display())));
         };
+        // Claude Code opens the plain file alone, without the records a compressed one holds.
+        if let Err(error) = chain::refuse_packed(&r.path) {
+            return Some(Err(format!("{error:#}")));
+        }
         if canonical.file_name().and_then(|n| n.to_str()) != Some(&format!("{}.jsonl", r.id)) {
             return Some(Err(format!("the native filename does not address session {}; restore its native filename or port the transcript into a supported store", r.id)));
         }
@@ -467,9 +471,10 @@ impl Adapter for Claude {
         Some(IDENTITY)
     }
 
-    /// A `.jsonl` transcript only ever grows by appended lines.
+    /// A `.jsonl` transcript only ever grows by appended lines; one with a compressed half beside
+    /// it ([`chain::packed_half`]) is not its own bytes alone.
     fn append_only(&self, r: &SessionRef) -> bool {
-        r.path.extension().is_some_and(|e| e == "jsonl")
+        r.path.extension().is_some_and(|e| e == "jsonl") && chain::packed_half(&r.path).is_none()
     }
 
     fn has_subagent_forest(&self) -> bool {
@@ -477,7 +482,9 @@ impl Adapter for Claude {
     }
 
     fn record_forest_dependencies(&self, r: &SessionRef, guard: &mut crate::source::ReadSet) {
-        let stem = r.path.with_extension("");
+        let Some(stem) = sidecar::session_dir(&r.path) else {
+            return;
+        };
         let subagents = stem.join("subagents");
         let wf_subagents = subagents.join("workflows");
         let workflows = stem.join("workflows");
@@ -615,22 +622,25 @@ impl Adapter for Claude {
     }
 
     fn dependencies(&self, r: &SessionRef, probe: &mut Probe, deps: &mut Dependencies) -> Option<()> {
+        // A transcript split by a compressor, and an agent's segment split off by an in-place
+        // resume, are read with the files they continue ([`chain`]).
+        let before = chain::predecessors_with_probe(&r.path, Some(probe));
         if r.path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("agent-"))
         {
-            deps.files.push(r.path.with_extension("meta.json"));
-            // A segment split off by an in-place resume is read with the ones it continues ([`chain`]).
-            let before = chain::predecessors_with_probe(&r.path, Some(probe));
+            deps.files.push(sidecar::meta_path(&r.path));
             if let Some(root) = before.first() {
-                deps.files.push(root.with_extension("meta.json"));
+                deps.files.push(sidecar::meta_path(root));
             }
-            deps.files.extend(before);
         }
+        deps.files.extend(before);
         // Claude Code writes each spilled output once, before the record naming it: a new file
         // there is a later record's, never a change to what a read of the transcript so far saw.
-        deps.growing.push(r.path.with_extension("").join("tool-results"));
+        if let Some(session) = sidecar::session_dir(&r.path) {
+            deps.growing.push(session.join("tool-results"));
+        }
         // Every agent transcript lives under `<session>/subagents/`, a workflow agent a tier deeper
         // in `subagents/workflows/<run>/`; the nearest `workflows` ancestor is that tier, not the
         // session's own `workflows/` state dir.
@@ -661,26 +671,28 @@ impl Adapter for Claude {
     }
 
     fn discover(&self) -> Result<crate::Discovered> {
-        // Session files sit at projects/<encoded>/<sid>.jsonl (depth 2) in every root. Subagent
+        // Session files sit at projects/<encoded>/<sid>.jsonl (depth 2) in every root, or as
+        // <sid>.jsonl.zst once a cold-file compressor replaced them (the plain file wins while both
+        // are there: the compressor writes the copy before it removes the original). Subagent
         // transcripts live deeper (…/<sid>/subagents/…), which max_depth(2) naturally excludes.
         // Collect paths (cheap), then scan (read + parse) them in parallel. The same session id in
         // two roots (a transcript copied into another config dir to resume there) is listed twice,
         // once per file; `crate::find` resolves such an id to the most recently updated copy.
         // An unreadable directory, and a transcript whose scan fails, are skipped and reported.
         let mut walk_errors = Vec::new();
-        let paths: Vec<_> = self
+        let mut paths: Vec<_> = self
             .resolve_roots()
             .iter()
             .flat_map(|root| super::walk_dir_bulk(root, 2, 2, false, &mut walk_errors))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
             // `cv prune` writes a `<id>.flat.jsonl` sidecar next to the session it creates; it has the
             // `.jsonl` extension but is NOT a session (it holds stashed tool payloads), so exclude it.
             .filter(|p| {
-                !p.file_name()
+                p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".flat.jsonl"))
+                    .is_some_and(sidecar::is_transcript_name)
             })
             .collect();
+        sidecar::prefer_plain(&mut paths);
         let mut found: crate::Discovered =
             crate::par_discovery_filter_map(paths, |path| crate::Skipped::listed(&path, cached_metadata(&path)))
                 .into_iter()
@@ -713,9 +725,15 @@ impl Adapter for Claude {
                 chain::prefix_and_tail(&r.path)
             };
             let mut state = match from {
-                // A mark taken before the segments were joined resumes no joined read.
+                // A mark taken before the segments were joined resumes no joined read, and nothing
+                // in a mark tells whether it counted a compressed half.
                 Start::Checkpoint(cp) => match jsonl::restore::<TranscriptState>(cp) {
-                    Some(state) if prefix_runs.is_empty() || state.session.lineage.continues.is_some() => state,
+                    Some(state)
+                        if prefix_runs.is_empty()
+                            || (state.session.lineage.continues.is_some() && !chain::reads_packed(&prefix_runs)) =>
+                    {
+                        state
+                    }
                     _ => return Ok(None),
                 },
                 _ => TranscriptState {
@@ -727,7 +745,7 @@ impl Adapter for Claude {
             let mut spawns = crate::affordance::AffordanceSink::new(Harness::Claude, sink);
             let mut before_skipped = 0u64;
             if !matches!(from, Start::Checkpoint(_)) {
-                let (flow, skipped) = join(&mut state, &prefix_runs, opts, &mut spawns)?;
+                let (flow, skipped) = join(&mut state, &r.path, &prefix_runs, opts, &mut spawns)?;
                 before_skipped = skipped;
                 if flow == Flow::Stop {
                     super::note_skipped_lines(&mut state.session, before_skipped);
@@ -768,12 +786,13 @@ impl Adapter for Claude {
 }
 
 /// The slices an agent transcript continues ([`chain::prefix_and_tail`]), read into `state`
-/// oldest first: the turns before the resume that split it, the skipped-record `uuid -> parentUuid`
+/// oldest first: the turns before the split, the skipped-record `uuid -> parentUuid`
 /// bridges across them, and the meta its spawn wrote. Their records carry no offsets, which name
 /// places in the file read, not in these; malformed lines are counted and combined with the primary
 /// driver's `skipped_lines`.
 fn join(
     state: &mut TranscriptState,
+    path: &Path,
     before: &[chain::RunSlice],
     opts: &Demand,
     sink: &mut dyn MessageSink,
@@ -781,9 +800,12 @@ fn join(
     let Some(root) = before.first() else {
         return Ok((Flow::Continue, 0));
     };
-    state.session.lineage.continues = before.last().and_then(|s| chain::session_of(&s.path));
-    if opts.tier != Tier::Usage && state.session.lineage.spawned_by_tool_use.is_none() {
-        apply_meta(&mut state.session, &root.path.with_extension("meta.json"));
+    // A compressed half is this session's own: only a segment under another session is continued.
+    let own = chain::session_of(path);
+    let others = before.iter().rev().filter_map(|s| chain::session_of(&s.path));
+    state.session.lineage.continues = others.into_iter().find(|session| Some(session) != own.as_ref());
+    if own.is_some() && opts.tier != Tier::Usage && state.session.lineage.spawned_by_tool_use.is_none() {
+        apply_meta(&mut state.session, &sidecar::meta_path(&root.path));
     }
     let mut skipped = 0u64;
     for slice in before {
@@ -955,7 +977,7 @@ fn apply_subagent_lineage(s: &mut Session, path: &std::path::Path, rich: bool) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+    if !name.starts_with("agent-") || !sidecar::is_transcript_name(name) {
         return;
     }
     let Some(dir) = path.parent() else {
@@ -979,7 +1001,7 @@ fn apply_subagent_lineage(s: &mut Session, path: &std::path::Path, rich: bool) {
     if !rich {
         return;
     }
-    apply_meta(s, &path.with_extension("meta.json"));
+    apply_meta(s, &sidecar::meta_path(path));
     if let Some(run) = workflow_run {
         s.harness_extra_mut(Harness::Claude)
             .insert("workflow_run".into(), Value::String(run));
@@ -1267,10 +1289,7 @@ fn subagent_tree_lossy(
 }
 
 fn unreadable_agent_at(path: PathBuf, err: anyhow::Error) -> super::UnreadableAgent {
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
+    let id = super::transcript_stem(&path)
         .map(str::to_owned)
         .unwrap_or_else(|| path.display().to_string());
     let mut reason = format!("{err:#}");
@@ -1406,18 +1425,15 @@ fn agent_paths_in_dir(
         // Only `agent-*.jsonl`; skip `journal.jsonl`, the `.meta.json` sidecars and the
         // `agent-<id>.flat.jsonl` payload sidecar `cv distill`/`cv prune` write beside a
         // transcript (neither a running lane nor an `--agent` target).
-        let is_agent = p.extension().and_then(|x| x.to_str()) == Some("jsonl")
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("agent-") && !n.ends_with(".flat.jsonl"));
-        if is_agent
-            && p.file_stem()
-                .and_then(|id| id.to_str())
-                .is_some_and(|id| select(id, wf))
-        {
+        let is_agent = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agent-") && sidecar::is_transcript_name(n));
+        if is_agent && super::transcript_stem(&p).is_some_and(|id| select(id, wf)) {
             paths.push(p);
         }
     }
+    sidecar::prefer_plain(&mut paths);
     Ok(paths)
 }
 
@@ -1882,8 +1898,7 @@ fn returned_agent(head: &record::Head) -> Result<Option<String>> {
 /// for records that start with the tag.
 pub fn task_notices(parent_path: &std::path::Path) -> Result<std::collections::HashMap<String, TaskNotice>> {
     let mut map = std::collections::HashMap::new();
-    let read = jsonl::Read::open(parent_path)?;
-    let result = read.lines(0, |line| {
+    let mut notice = |line: jsonl::Line<'_>| {
         let Some(head) = line
             .view
             .map(|view| record::Head::parse(view, record::Demand::Message))
@@ -1932,8 +1947,10 @@ pub fn task_notices(parent_path: &std::path::Path) -> Result<std::collections::H
             );
         }
         Ok(Flow::Continue)
-    });
-    result?;
+    };
+    for slice in chain::runs(parent_path) {
+        jsonl::Read::open(&slice.path)?.snapshot(slice.start, slice.end, &mut notice)?;
+    }
     Ok(map)
 }
 
@@ -1974,12 +1991,12 @@ fn scan_at(path: &Path, from: Option<&Checkpoint>) -> Result<(SessionRef, Option
     #[cfg(test)]
     assert!(!path.to_string_lossy().contains("zqpanics"), "a scan that fails");
     let read = jsonl::Read::open(path)?;
-    let source = read.source();
     let (prefix_runs, tail_start) = chain::prefix_and_tail(path);
+    let from = from.filter(|_| !chain::reads_packed(&prefix_runs));
     let (mut scan, offset) = metadata::Scan::restore(path, from, tail_start);
-    anyhow::ensure!(offset <= source.len(), "discovery checkpoint outside source");
+    anyhow::ensure!(offset <= read.len(), "discovery checkpoint outside source");
     #[cfg(test)]
-    metadata::FRAMED.with(|frames| frames.borrow_mut().push((offset, source.len() - offset)));
+    metadata::FRAMED.with(|frames| frames.borrow_mut().push((offset, read.len() - offset)));
     #[cfg(test)]
     record_forest_read("scan", path);
     let mut deps = Vec::new();
@@ -1997,7 +2014,9 @@ fn scan_at(path: &Path, from: Option<&Checkpoint>) -> Result<(SessionRef, Option
         scan.note_before_turns();
     }
     scan.read(&read, offset)?;
-    let checkpoint = scan.checkpoint();
+    // A compressed transcript is closed: nothing grows it, and its decoded offsets are no file
+    // positions a later scan could resume from.
+    let checkpoint = scan.checkpoint().filter(|_| !read.is_decoded());
     let (session, writer_version) = scan.finish();
     crate::discover_cache::read::Context::current().observe_writer(&session, writer_version.as_deref());
     Ok((session, checkpoint, deps))
