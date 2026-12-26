@@ -2521,6 +2521,8 @@ struct StreamHub {
     gen: String,
     state: std::sync::Mutex<StreamState>,
     wake: tokio::sync::Notify,
+    /// How long an idle lane report is served again.
+    lane_age: std::time::Duration,
 }
 
 impl StreamHub {
@@ -2539,6 +2541,7 @@ impl StreamHub {
                 lane_reports: Default::default(),
             }),
             wake: tokio::sync::Notify::new(),
+            lane_age: SESSION_SCAN_INTERVAL,
         }
     }
 
@@ -2548,11 +2551,7 @@ impl StreamHub {
             let reports = &mut state.lane_reports;
             // Attention also ages with wall time. Bound idle retention and keep
             // in-flight entries joinable even under pressure from other sessions.
-            reports.retain(|r| {
-                r.result
-                    .get()
-                    .is_none_or(|(at, _)| at.elapsed() < SESSION_SCAN_INTERVAL)
-            });
+            reports.retain(|r| r.result.get().is_none_or(|(at, _)| at.elapsed() < self.lane_age));
             if let Some(report) = reports.iter().find(|r| r.session == session) {
                 report.result.clone()
             } else {
@@ -3370,7 +3369,8 @@ mod stream_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let home = std::env::temp_dir().join(format!("cv-stream-lanes-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let (_scope, hub) = hub_in(&home);
+        let (_scope, mut hub) = hub_in(&home);
+        hub.lane_age = std::time::Duration::MAX; // Only a revision may end a report here.
         let builds = AtomicUsize::new(0);
         let build = |session: &str| json!({"session": session, "build": builds.fetch_add(1, Ordering::Relaxed)});
         for revision in 0..2 {
@@ -3414,7 +3414,8 @@ mod stream_tests {
     fn a_late_lane_report_cannot_replace_a_newer_revision() {
         let home = std::env::temp_dir().join(format!("cv-stream-late-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let (_scope, hub) = hub_in(&home);
+        let (_scope, mut hub) = hub_in(&home);
+        hub.lane_age = std::time::Duration::MAX;
         let old = hub.lane_report("parent", |_| {
             hub.bump(&["sessions"]);
             hub.lane_report("parent", |_| json!("new"));
