@@ -62,6 +62,10 @@ pub struct Hit {
     /// a sub-agent.
     #[serde(skip)]
     pub session: Option<cv_core::SessionRef>,
+    /// The best matching chunk, when a body document won. Verify its range against the
+    /// resolved source before limiting a read: a rewrite can leave weaker matches there.
+    #[serde(skip)]
+    pub messages: Option<fts::MatchedChunk>,
 }
 
 impl From<cv_core::scan::LiveHit> for Hit {
@@ -82,6 +86,7 @@ impl From<cv_core::scan::LiveHit> for Hit {
             workflow: None,
             more_agents: None,
             session: Some(r),
+            messages: None,
         }
     }
 }
@@ -906,6 +911,7 @@ mod tests {
             parent_id: None,
             workflow: None,
             more_agents: None,
+            messages: None,
             session: Some({
                 let mut r = cv_core::SessionRef::new(id, cv_core::Harness::Claude, dir.join(format!("{id}.jsonl")));
                 r.message_count = Some(msgs);

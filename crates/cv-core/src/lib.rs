@@ -89,6 +89,7 @@ pub mod stream;
 pub mod task;
 pub mod tools;
 pub(crate) mod utf8;
+pub mod wall;
 pub mod watch;
 
 pub use emit::{emit, EmitOptions, SidechainOf};
@@ -649,11 +650,25 @@ thread_local! {
     static HARNESS_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// `fs::read_dir` calls made while scanning or verifying sub-agent stems on this thread.
     static SUBAGENT_READ_DIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Searches of every store for a sub-agent's parents on this thread.
+    static SUBAGENT_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn note_subagent_read_dir() {
     SUBAGENT_READ_DIRS.with(|n| n.set(n.get() + 1));
+}
+
+/// What one operation's search of a harness found: [`discover_harness_inner`]'s answer.
+struct Searched(Option<(Vec<SessionRef>, bool)>);
+
+/// [`discover_harness_inner`] for a lookup by id that missed, at most once per operation
+/// ([`source::read_scope`]): every other id the same command misses asks the same question.
+fn search_harness(h: Harness, catalog: Option<&mut catalog::Reader>) -> Option<(Vec<SessionRef>, bool)> {
+    let found = source::listed(std::path::Path::new(h.as_str()), || {
+        Some(std::sync::Arc::new(Searched(discover_harness_inner(h, catalog))))
+    });
+    found.and_then(|found| found.0.clone())
 }
 
 /// Enumerate one complete harness scope without certifying freshness of the rest of the fleet.
@@ -879,6 +894,8 @@ pub fn find_workflows_by_name(name: &str) -> Vec<(SessionRef, Workflow)> {
 /// available, falling back to a parallel filename scan ([`harness::Workflows::has_agent`]) when
 /// the catalog cannot be opened or `sqlite` is disabled.
 pub fn find_subagent_parents(agent_id: &str) -> Vec<SessionRef> {
+    #[cfg(test)]
+    SUBAGENT_SEARCHES.with(|n| n.set(n.get() + 1));
     let want = format!("agent-{}", agent_id.strip_prefix("agent-").unwrap_or(agent_id));
     if let Some(parents) = lookup_subagent_parents_indexed(&want) {
         return parents;
@@ -904,7 +921,7 @@ fn lookup_subagent_parents_indexed(want: &str) -> Option<Vec<SessionRef>> {
     let mut unpersisted = std::collections::HashMap::new();
     if !stale.is_empty() {
         for h in stale {
-            if let Some((fresh_refs, persisted)) = discover_harness_inner(h, Some(&mut reader)) {
+            if let Some((fresh_refs, persisted)) = search_harness(h, Some(&mut reader)) {
                 if !persisted {
                     unpersisted.insert(h, fresh_refs);
                 }
@@ -1026,11 +1043,12 @@ fn find_subagent_session(id: &str, harness: Option<Harness>) -> Result<Option<Fo
     if !id.starts_with("agent-") {
         return Ok(None);
     }
-    let Some(found) = resolve::fleet_agent(id, harness)? else {
-        return Ok(None);
-    };
+    Ok(resolve::fleet_agent(id, harness)?.and_then(adapted))
+}
+
+fn adapted(found: resolve::FleetAgent) -> Option<FoundSession> {
     let session = found.agent.session;
-    Ok(harness::for_harness(session.harness).map(|a| (session, a)))
+    harness::for_harness(session.harness).map(|a| (session, a))
 }
 
 /// When every sub-agent matching `id` (`agent-` optional) under `parents` has the same agent id,
@@ -1078,7 +1096,9 @@ fn find_inner(id: &str, harness: Option<Harness>) -> Result<(Option<FoundSession
     // without opening unrelated stores; scoped publication must not stamp a full-fleet sync.
     if let Some(h) = harness {
         let mut reader = catalog::Reader::open();
-        let refs = discover_harness(h, reader.as_mut()).unwrap_or_default();
+        let refs = search_harness(h, reader.as_mut())
+            .map(|(refs, _)| refs)
+            .unwrap_or_default();
         if let Some(reader) = &mut reader {
             reader.persist_discovery(false);
         } else {
@@ -1244,6 +1264,120 @@ mod copy_authority_tests {
             before_dirs,
             "warm sub-agent hit and miss must perform zero read_dir calls"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn recorded_sub_agents_open_without_searching_the_store() {
+        let world = crate::test_world("recorded-sub-agents");
+        let msg =
+            |sid: &str| serde_json::json!({"type":"user","sessionId":sid,"message":{"role":"user","content":"hello"}});
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let sid = format!("parent-{i}");
+            world.write_session(&sid, &[msg(&sid)]);
+            files.push(world.write_agent(&sid, &format!("abc{i:07}"), &serde_json::json!({}), &[msg(&sid)]));
+        }
+        cv_testkit::settle(&world.home);
+        assert_eq!(discover_all().len(), 4);
+        let claude = Some(Harness::Claude);
+        let selectors: Vec<String> = (0..4)
+            .map(|i| {
+                resolve::target(&format!("agent-abc{i:07}"), claude)
+                    .unwrap()
+                    .session
+                    .session_selector()
+            })
+            .collect();
+        // The store moves on, as a live one does, so a search of it has a harness to rediscover.
+        world.write_session("newer", &[msg("newer")]);
+        let counts = || {
+            (
+                SUBAGENT_SEARCHES.with(std::cell::Cell::get),
+                HARNESS_DISCOVERIES.with(std::cell::Cell::get),
+            )
+        };
+        let reset = || {
+            SUBAGENT_SEARCHES.with(|n| n.set(0));
+            HARNESS_DISCOVERIES.with(|n| n.set(0));
+        };
+
+        reset();
+        {
+            let _operation = source::read_scope();
+            for (i, (selector, file)) in selectors.iter().zip(&files).enumerate() {
+                let ((session, _), _) = resolve::recorded_agent(selector, claude, &format!("parent-{i}"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&session.path, file);
+            }
+        }
+        assert_eq!(
+            counts(),
+            (0, 0),
+            "(searches, discoveries) with every transcript where recorded"
+        );
+
+        {
+            let _operation = source::read_scope();
+            for (selector, file) in selectors.iter().zip(&files) {
+                assert_eq!(&resolve::target(selector, claude).unwrap().session.path, file);
+                assert_eq!(&find(selector, claude).unwrap().unwrap().0.path, file);
+                assert_eq!(&find_cheap(selector, claude).unwrap().unwrap().0.path, file);
+            }
+        }
+        assert_eq!(counts().1, 1, "typed selectors share one discovery of the dirty store");
+
+        for file in &files {
+            std::fs::remove_file(file).unwrap();
+        }
+        reset();
+        {
+            let _operation = source::read_scope();
+            for selector in &selectors {
+                let error = resolve::target(selector, claude).map(|_| ()).unwrap_err();
+                assert!(resolve::ResolveError::of(&error).is_some(), "{error:#}");
+            }
+        }
+        assert_eq!(
+            counts().1,
+            1,
+            "one walk of the store for every gone transcript of one command"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn a_recorded_sub_agent_copy_is_the_newest_holders_and_a_gone_one_falls_back() {
+        let world = crate::test_world("recorded-sub-agent-copies");
+        let msg = |sid: &str, ts: &str| serde_json::json!({"type":"user","sessionId":sid,"timestamp":ts,"message":{"role":"user","content":"hello"}});
+        let mut files = Vec::new();
+        for (sid, ts) in [("older", "2026-01-01T00:00:00Z"), ("newest", "2026-02-01T00:00:00Z")] {
+            world.write_session(sid, &[msg(sid, ts)]);
+            files.push(world.write_agent(sid, "abc0000001", &serde_json::json!({}), &[msg(sid, ts)]));
+        }
+        cv_testkit::settle(&world.home);
+        assert_eq!(discover_all().len(), 2);
+        let claude = Some(Harness::Claude);
+        let found = resolve::target("agent-abc0000001", claude).unwrap().session;
+        assert_eq!(found.path, files[1]);
+        let selector = found.session_selector();
+        assert_eq!(resolve::target(&selector, claude).unwrap().session.path, files[1]);
+        std::fs::remove_file(&files[1]).unwrap();
+        assert_eq!(resolve::target(&selector, claude).unwrap().session.path, files[0]);
+
+        // The selector names the profile, not the parent. Adoption can leave the old copy in place.
+        let adopted = msg("adopted", "2026-03-01T00:00:00Z");
+        world.write_session("adopted", std::slice::from_ref(&adopted));
+        let latest = world.write_agent("adopted", "abc0000001", &serde_json::json!({}), &[adopted]);
+        cv_testkit::settle(&world.home);
+        assert_eq!(resolve::target(&selector, claude).unwrap().session.path, latest);
+        assert_eq!(find(&selector, claude).unwrap().unwrap().0.path, latest);
+        assert_eq!(find_cheap(&selector, claude).unwrap().unwrap().0.path, latest);
+        let ((hit, _), pointer) = resolve::recorded_agent(&selector, claude, "older").unwrap().unwrap();
+        assert_eq!(hit.path, files[0]);
+        assert_eq!(resolve::target(&pointer, None).unwrap().session.path, files[0]);
+        assert!(resolve::recorded_agent(&selector, claude, "old").unwrap().is_none());
     }
 
     #[test]

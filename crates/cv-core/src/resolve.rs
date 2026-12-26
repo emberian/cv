@@ -169,8 +169,18 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     if harness.is_some_and(|h| crate::workflow_store(h).is_none()) {
         return Ok(None);
     }
+    let qualified = crate::SessionKey::split_selector(agent);
+    let selector = agent;
+    let agent = qualified.map_or(agent, |(native, _)| native);
     let mut parents = crate::find_subagent_parents(agent);
     parents.retain(|p| harness.is_none_or(|h| p.harness == h));
+    if qualified.is_some() {
+        if let Some(found) = agent_under(&parents, agent, selector)? {
+            return Ok(Some(found));
+        }
+        // The hash covers the profile's path, and one store can be reached by several (a symlinked
+        // home), so the index's spelling may not be today's: the native id then names the agent.
+    }
     // Copies of one agent across sessions read through the newest parent's copy; one agent split
     // across sessions by a resume has a single tip.
     let copies = match parents.len() {
@@ -196,6 +206,46 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     let parent = parents.swap_remove(0);
     let agent = subagent(&parent, agent)?;
     Ok(Some(FleetAgent { parent, agent, holders }))
+}
+
+/// A profile-qualified `agent-…@<hash>` (the key the search index names a session by) is the one
+/// copy of that agent whose transcript carries the selector: the one under the newest of `parents`.
+fn agent_under(parents: &[SessionRef], native: &str, selector: &str) -> Result<Option<FleetAgent>> {
+    for parent in parents {
+        let forest = crate::subagent_tree_filtered_of(parent, SubagentDemand::Rich, None, |id, _| {
+            agent_match(id, native) == Some(true)
+        })?;
+        if let Some(found) = forest.into_iter().find(|s| s.session.session_selector() == selector) {
+            return Ok(Some(FleetAgent {
+                parent: parent.clone(),
+                agent: found,
+                holders: 1,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// A search hit names the parent whose copy matched. A typed selector names only a profile:
+/// it must go through [`fleet_agent`] to see newer adoptions, even if the older file still exists.
+/// On a miss (including a moved parent), the caller falls back to normal resolution.
+pub fn recorded_agent(
+    selector: &str,
+    harness: Option<Harness>,
+    parent_id: &str,
+) -> Result<Option<(FoundSession, String)>> {
+    let Some((native, _)) = crate::SessionKey::split_selector(selector) else {
+        return Ok(None);
+    };
+    let mut parents = crate::catalog::lookup(parent_id, harness);
+    parents.retain(|p| p.id == parent_id && p.path.is_file());
+    parents.sort_by_key(|p| std::cmp::Reverse(p.updated_at.or(p.created_at)));
+    let Some(found) = agent_under(&parents, native, selector)? else {
+        return Ok(None);
+    };
+    // A bare profile selector in the printed `show` command could reopen a different holder.
+    let pointer = format!("{}:{}/{native}", found.parent.harness, found.parent.session_selector());
+    Ok(crate::adapted(found).map(|source| (source, pointer)))
 }
 
 /// How a [`Target`] was reached, for the notes a front-end prints about it.

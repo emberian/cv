@@ -2124,6 +2124,7 @@ pub fn search(
                                 workflow: prov.workflow,
                                 more_agents: Some(0),
                                 session: (!is_folded).then_some(r),
+                                messages: None,
                             });
                         }
                         Ok(VerifyOutcome::NoMatch { .. }) | Ok(VerifyOutcome::Stale) => {
@@ -2181,6 +2182,7 @@ pub fn search(
                                 workflow: prov.workflow,
                                 more_agents: Some(0),
                                 session: (!is_folded).then_some(r),
+                                messages: None,
                             });
                         }
                         Ok(VerifyOutcome::NoMatch { metered_bytes }) => {
@@ -2293,6 +2295,7 @@ pub fn search(
                                     workflow: meta.workflow.clone(),
                                     more_agents: Some(0),
                                     session: None,
+                                    messages: None,
                                 });
                             }
                             Ok(VerifyOutcome::Stale) => {
@@ -2356,6 +2359,7 @@ pub fn search(
                                                     workflow: meta.workflow.clone(),
                                                     more_agents: Some(0),
                                                     session: (meta.parent_id.is_none()).then_some(doc_ref),
+                                                    messages: None,
                                                 });
                                             }
                                             Ok(VerifyOutcome::NoMatch { metered_bytes }) => {

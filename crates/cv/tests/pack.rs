@@ -83,6 +83,41 @@ fn pack_corpus(w: &World) {
     );
 }
 
+/// The index knows which chunk of a long session matched: the excerpt is taken from there, and
+/// from the whole session again when a rewrite has left nothing there to quote.
+#[test]
+fn pack_quotes_the_chunk_that_matched_and_rereads_a_rewritten_session() {
+    let w = World::new("long-session");
+    let say = |n: usize, text: &str| user_line("longsess", &format!("l{n}"), "2026-02-01T10:00:00Z", text);
+    let filler = "padding ".repeat(128);
+    let mut lines = vec![say(0, "hello"), say(1, "zqfirst axolotl tank")];
+    // More text than one indexed chunk holds, then the chunk that ranks the session.
+    lines.extend((2..5000).map(|n| say(n, &filler)));
+    lines.extend((5000..5040).map(|n| say(n, "tank of the axolotl, tank and axolotl")));
+    w.write_session("longsess", &lines);
+    w.cv_ok(&["index"]);
+    let (out, err) = w.cv_ok(&["pack", "axolotl tank"]);
+    assert!(out.contains("tank of the axolotl"), "{out}\n{err}");
+    assert!(!out.contains("zqfirst"), "{out}\n{err}");
+
+    // A rewrite can leave a weak match at the old offsets. Refresh events, not the index:
+    // a non-zero score there does not prove this is still the winning chunk.
+    lines[1] = say(1, "zqmoved axolotl tank");
+    for (n, line) in lines.iter_mut().enumerate().skip(5000) {
+        *line = say(n, "zqdecoy tank");
+    }
+    w.write_session("longsess", &lines);
+    w.cv_ok(&["events", "longsess"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tank"]);
+    assert!(out.contains("zqmoved") && !out.contains("zqdecoy"), "{out}\n{err}");
+
+    w.write_session("longsess", &[say(0, "hello"), say(1, "zqmoved axolotl tank")]);
+    // With its events taken again and the index not, the recalled messages are past its end.
+    w.cv_ok(&["events", "longsess"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tank"]);
+    assert!(out.contains("zqmoved"), "{out}\n{err}");
+}
+
 // ───────────────────────────── md format (default) ─────────────────────────────
 
 #[test]
@@ -128,6 +163,46 @@ fn pack_md_no_index_fallback_and_content() {
         !out.contains("quokkas"),
         "irrelevant session leaked into the pack:\n{out}"
     );
+}
+
+/// A recalled sub-agent is read through the door `cv show` uses: the index names it
+/// `agent-…@<profile>`, which that door must open.
+#[test]
+fn pack_quotes_a_recalled_sub_agent() {
+    let w = World::new("subagent");
+    pack_corpus(&w);
+    w.write_agent(
+        "quokkasess",
+        "a0pack1",
+        &serde_json::json!({"agentType": "general-purpose", "description": "survey the tanks"}),
+        &[
+            serde_json::json!({"type": "user", "uuid": "s1", "parentUuid": null, "isSidechain": true,
+                "agentId": "a0pack1", "sessionId": "quokkasess", "timestamp": "2026-03-01T09:01:00Z",
+                "cwd": "/work/proj", "message": {"role": "user", "content": "count the axolotl tanks"}}),
+        ],
+    );
+    w.cv_ok(&["index"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tanks"]);
+    assert!(out.contains("count the axolotl tanks"), "{out}\n{err}");
+    let pointer = out.split("`cv show ").nth(1).and_then(|r| r.split(['`', ' ']).next());
+    let selector = pointer.unwrap_or_else(|| panic!("no transcript pointer:\n{out}"));
+    // A later adoption must not redirect the pack's pointer to a different transcript.
+    w.write_session("later", &[user_line("later", "l1", "2026-04-01T09:00:00Z", "resume")]);
+    w.write_agent(
+        "later",
+        "a0pack1",
+        &serde_json::json!({}),
+        &[user_line(
+            "later",
+            "l2",
+            "2026-04-01T09:01:00Z",
+            "a different continuation",
+        )],
+    );
+    let (shown, _) = w.cv_ok(&["--frozen", "show", selector.trim_matches('\'')]);
+    assert!(shown.contains("count the axolotl tanks"), "{selector}: {shown}");
+    // The same store reached by another path has another hash; the agent is still the one there.
+    w.cv_ok(&["--frozen", "show", &format!("agent-a0pack1@{}", "0".repeat(64))]);
 }
 
 #[test]

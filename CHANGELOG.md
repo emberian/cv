@@ -22,6 +22,12 @@
 - `cv serve` resumes lane task enrichment from saved task checkpoints.
 - Offline bus appends check for duplicate operations without scanning the queue.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- `cv pack` quotes the sub-agents its recall finds, and `cv show` opens `agent-…@<profile>`; recall skipped them as no longer on disk.
+- `cv pack` opens recalled agents under their indexed parent and shares time among readable hits. Typed selectors still follow newer adoptions.
+- A `pack`'s time is shared among its sources; one not read whole also carries the index's stored text, and says so.
+- `cv touched` takes several paths and answers for each; `--json` then gives rows by path.
+- `cv pack` reads its sources under a wall, 20 s by default (`--wall-secs`, `$CV_PACK_WALL_SECS`, `[pack] wall_secs`), and says how far it got.
+- Reading a changed session's events live takes seconds on a large transcript, not many minutes.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
@@ -179,6 +185,7 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- `cv pack` takes a recalled session's excerpt from the chunk the index matched and stops reading there, not from a score of every message; the excerpt can be another than before. A frozen pack reads a session the event catalog lacks once, not twice.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
