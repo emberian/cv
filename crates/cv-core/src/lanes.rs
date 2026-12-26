@@ -1227,7 +1227,7 @@ impl Parents {
             || watch
                 .parent_origin
                 .zip(read.observed)
-                .is_some_and(|(old, now)| !old.id.grew_into(&old.prefix, &now.id, path));
+                .is_some_and(|(old, now)| !old.id.admits(&old.prefix, &now.id, path));
         after_join.then_some(*at)
     }
 }
@@ -1269,7 +1269,9 @@ impl Observed {
         if previous.is_some_and(|old| old.id == id) {
             return Ok(None);
         }
-        let replaced = previous.is_some_and(|old| !old.id.grew_into(&old.prefix, &id, path));
+        // New timestamps at the old length are a writer mid-`write` (or a chmod, a new link),
+        // not another file: `admits` decides by inode, length and the sampled bytes.
+        let replaced = previous.is_some_and(|old| !old.id.admits(&old.prefix, &id, path));
         let prefix = Prefix::of(&std::fs::File::open(path)?, id.len).context("cannot sample transcript")?;
         anyhow::ensure!(prefix.ino == id.ino, "transcript changed while opening");
         Ok(Some((Self { id, prefix }, replaced)))
@@ -2852,6 +2854,26 @@ mod tests {
         assert!(watch.has_stopped(&parents).is_err());
         std::fs::write(&path, "").unwrap();
         assert!(!watch.has_stopped(&parents).unwrap(), "truncation clears unread state");
+    }
+
+    #[test]
+    fn new_timestamps_at_the_same_length_are_not_a_replacement() {
+        let world = crate::test_world("watch-parent-touched");
+        let parent = world.base.join("parent.jsonl");
+        let own = world.base.join("own.jsonl");
+        std::fs::write(&own, "").unwrap();
+        let returned = r#"{"type":"user","timestamp":"2026-12-21T22:00:00Z","message":{"role":"user","content":[]},"toolUseResult":{"status":"completed","agentId":"a1"}}"#;
+        std::fs::write(&parent, format!("{returned}\n")).unwrap();
+        // It returned before, was resumed, and joins now: that return is not the end of this turn.
+        let mut watch = TurnWatch::from_now(crate::Harness::Claude, own, Some(("a1".into(), parent.clone())));
+        let mut parents = Parents::default();
+        parents.read(&[&watch]).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap());
+        let file = std::fs::OpenOptions::new().write(true).open(&parent).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        parents.read(&[&watch]).unwrap();
+        assert!(!watch.has_stopped(&parents).unwrap());
     }
 
     #[test]
