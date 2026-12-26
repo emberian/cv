@@ -955,7 +955,9 @@ fn build_source(
 ) -> Result<PackSource> {
     // Carry the resolved source through the read, including path-selected duplicate IDs.
     let mut resolved = session.clone();
-    let (excerpt, excerpt_range, rows) = if super::place::current().is_some() {
+    // A frozen pack records nothing, so the events of a session the catalog lacks are read live.
+    let live_events = cv_core::env::frozen() && cv_core::events::needs_ingest(&session);
+    let (excerpt, excerpt_range, rows) = if super::place::current().is_some() || live_events {
         // Single-pass stream: score the excerpt window AND extract tool/file events in one pass
         // instead of decompressing and streaming the session revision twice.
         let mut ev_sink = cv_core::events::EventSink::new(session.cwd.clone()).with_source(session.path.clone());
@@ -2242,6 +2244,57 @@ mod tests {
         std::fs::write(&path, b"{broken transcript")?;
         assert!(best_window_and_ingest(&adapter, &r, "chosen", EXCERPT_BYTES).is_err());
         assert_eq!(format!("{:?}", rows(&r)), expected_rows);
+        Ok(())
+    }
+
+    /// A frozen pack cannot record events: it takes them from the read that finds the excerpt.
+    #[test]
+    fn a_frozen_pack_streams_a_session_the_catalog_lacks_once() -> Result<()> {
+        let world = crate::test_world("pack-frozen-once");
+        let path = world.base.join("one.opensession.json");
+        let mut session = Session::new("one", Harness::OpenSession);
+        for text in ["before", "chosen task", "after"] {
+            let mut m = Message::new(Role::Assistant);
+            m.content.push(Block::from_text(text.into()));
+            m.content.push(Block::ToolUse {
+                id: "call".into(),
+                name: "Bash".into(),
+                namespace: None,
+                input: serde_json::json!({"command": format!("echo {text}")}).into(),
+                extensions: Default::default(),
+            });
+            session.messages.push(m);
+        }
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&cv_core::harness::opensession::document(&session))?,
+        )?;
+        let r = cv_core::SessionRef::new("one", Harness::OpenSession, &path);
+        /// Leaves nothing for a second read.
+        struct Once(Box<dyn cv_core::Adapter>);
+        impl cv_core::Adapter for Once {
+            fn harness(&self) -> Harness {
+                self.0.harness()
+            }
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn discover(&self) -> Result<cv_core::Discovered> {
+                Ok(Default::default())
+            }
+            fn stream(&self, r: &cv_core::SessionRef, demand: &Demand, sink: &mut dyn MessageSink) -> Result<Session> {
+                let read = self.0.try_stream(r, demand, sink)?;
+                std::fs::remove_file(&r.path)?;
+                Ok(read)
+            }
+        }
+        let adapter = Once(cv_core::harness::for_harness(Harness::OpenSession).unwrap());
+        world.scope.set("CV_FROZEN", "1");
+        let expected = event_facts(&cv_core::events::read_ref(&r, None)?).commands;
+        assert_eq!(expected.len(), 3);
+        let source = build_source(r, &adapter, "chosen", None, EXCERPT_BYTES, None, false)?;
+        assert_eq!(source.commands, expected);
+        assert!(source.excerpt.iter().any(|m| m.2.contains("chosen task")));
         Ok(())
     }
 
