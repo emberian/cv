@@ -1,6 +1,6 @@
 //! Retained UI content survives some native payload clearing. Project its known
 //! semantics without treating a rendered command or exit code as a step status.
-use super::{wire, File, Proto, Result, Stage, Write};
+use super::{wire, Proto, Result, Stage, Staged, Write};
 
 /// Emit a body only when the primary result was absent. Text stays in a private
 /// arena so unsupported-only render records do not manufacture an empty result.
@@ -18,7 +18,7 @@ pub(super) fn content(stage: &Stage, info: &Proto, out: &mut impl Write) -> Resu
     Ok(present)
 }
 
-fn body(file: &File, info: &Proto, out: &mut impl Write, present: &mut bool, depth: usize) -> Result<()> {
+fn body(file: &Staged, info: &Proto, out: &mut impl Write, present: &mut bool, depth: usize) -> Result<()> {
     anyhow::ensure!(depth < 64, "native render nesting limit exceeded");
     if let Some(markdown) = info.last(2) {
         paragraph(file, markdown, out, present)?;
@@ -48,7 +48,7 @@ fn nonempty(field: wire::Field) -> bool {
     matches!(field.value, wire::Value::Bytes { len, .. } if len > 0)
 }
 
-fn text(file: &File, field: wire::Field, out: &mut impl Write) -> Result<()> {
+fn text(file: &Staged, field: wire::Field, out: &mut impl Write) -> Result<()> {
     let valid = crate::utf8::read(field.reader(file)?, crate::utf8::Verdict::Reject, |chunk| {
         out.write_all(chunk.as_bytes())
     })?;
@@ -64,7 +64,7 @@ fn separator(out: &mut impl Write, present: &mut bool) -> Result<()> {
     Ok(())
 }
 
-fn paragraph(file: &File, field: wire::Field, out: &mut impl Write, present: &mut bool) -> Result<()> {
+fn paragraph(file: &Staged, field: wire::Field, out: &mut impl Write, present: &mut bool) -> Result<()> {
     if nonempty(field) {
         separator(out, present)?;
         text(file, field, out)?;
@@ -72,7 +72,7 @@ fn paragraph(file: &File, field: wire::Field, out: &mut impl Write, present: &mu
     Ok(())
 }
 
-fn terminal(file: &File, block: &Proto, out: &mut impl Write, present: &mut bool) -> Result<()> {
+fn terminal(file: &Staged, block: &Proto, out: &mut impl Write, present: &mut bool) -> Result<()> {
     if ![1, 2, 4].into_iter().any(|n| block.last(n).is_some_and(nonempty)) && block.last(3).is_none() {
         return Ok(());
     }
@@ -99,7 +99,7 @@ fn terminal(file: &File, block: &Proto, out: &mut impl Write, present: &mut bool
     Ok(())
 }
 
-fn agent_text(file: &File, agent: &Proto, out: &mut impl Write, present: &mut bool) -> Result<()> {
+fn agent_text(file: &Staged, agent: &Proto, out: &mut impl Write, present: &mut bool) -> Result<()> {
     if ![1, 2, 3].into_iter().any(|n| agent.last(n).is_some_and(nonempty)) {
         return Ok(());
     }
@@ -123,7 +123,7 @@ fn agent_text(file: &File, agent: &Proto, out: &mut impl Write, present: &mut bo
 
 /// Keep explicit conversation identities usable as links independently of body
 /// fallback. Repeated references retain ordering; consumers may deduplicate links.
-pub(super) fn agents(file: &File, info: &Proto, out: &mut impl Write) -> Result<()> {
+pub(super) fn agents(file: &Staged, info: &Proto, out: &mut impl Write) -> Result<()> {
     out.write_all(b",\"native_agent_refs\":[")?;
     let mut first = true;
     agent_refs(file, info, out, &mut first, 0)?;
@@ -131,7 +131,7 @@ pub(super) fn agents(file: &File, info: &Proto, out: &mut impl Write) -> Result<
     Ok(())
 }
 
-fn agent_refs(file: &File, info: &Proto, out: &mut impl Write, first: &mut bool, depth: usize) -> Result<()> {
+fn agent_refs(file: &Staged, info: &Proto, out: &mut impl Write, first: &mut bool, depth: usize) -> Result<()> {
     anyhow::ensure!(depth < 64, "native render nesting limit exceeded");
     for (number, agent_number) in [(9, 5), (10, 4)] {
         for field in info.repeated(number) {

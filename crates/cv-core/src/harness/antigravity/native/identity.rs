@@ -1,11 +1,10 @@
 //! Planner and tool-call identity metadata. Binary signatures stay explicitly
 //! encoded bytes; they are never substituted for the planner's text signature.
-use super::wire::{Field, Message as Proto};
+use super::wire::{Field, Message as Proto, Staged};
 use anyhow::Result;
-use std::fs::File;
 use std::io::Write;
 
-pub(super) fn planner(file: &File, response: &Proto, out: &mut impl Write) -> Result<()> {
+pub(super) fn planner(file: &Staged, response: &Proto, out: &mut impl Write) -> Result<()> {
     out.write_all(b",\"native_planner_details\":{")?;
     let mut first = true;
     text(file, response, 6, "message_id", out, &mut first)?;
@@ -82,7 +81,7 @@ fn stop_name(reason: u64) -> Option<&'static str> {
     })
 }
 
-fn signature_bytes(file: &File, signature: Field, out: &mut impl Write) -> Result<()> {
+fn signature_bytes(file: &Staged, signature: Field, out: &mut impl Write) -> Result<()> {
     out.write_all(b"{\"encoding\":\"base64\",\"data\":\"")?;
     super::media::base64(signature.reader(file)?, out)?;
     out.write_all(b"\"}")?;
@@ -98,7 +97,7 @@ fn key(name: &str, out: &mut impl Write, first: &mut bool) -> Result<()> {
     Ok(())
 }
 
-fn text(file: &File, message: &Proto, number: u32, name: &str, out: &mut impl Write, first: &mut bool) -> Result<()> {
+fn text(file: &Staged, message: &Proto, number: u32, name: &str, out: &mut impl Write, first: &mut bool) -> Result<()> {
     if let Some(field) = message.last(number) {
         key(name, out, first)?;
         field.write_json_string(file, out)?;
@@ -118,7 +117,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let file = source.file().unwrap();
+        let file = Staged::of(&source).unwrap();
         let response = Proto::read(&file, 0, bytes.len() as u64).unwrap();
         let mut out = b"{\"test\":true".to_vec();
         planner(&file, &response, &mut out).unwrap();

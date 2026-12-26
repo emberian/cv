@@ -1,8 +1,8 @@
 //! User-supplied context and background-task metadata. Display labels remain
 //! metadata; only actual text/content/model-facing fields enter the user body.
-use super::{wire, File, Proto, Result, Write};
+use super::{wire, Proto, Result, Staged, Write};
 
-pub(super) fn user(file: &File, input: &Proto, out: &mut impl Write) -> Result<()> {
+pub(super) fn user(file: &Staged, input: &Proto, out: &mut impl Write) -> Result<()> {
     out.write_all(b",\"native_content\":[")?;
     let mut first = true;
     for item in input.repeated(3) {
@@ -88,7 +88,7 @@ fn nonempty(field: wire::Field) -> bool {
     matches!(field.value, wire::Value::Bytes { len, .. } if len > 0)
 }
 
-fn component(file: &File, field: wire::Field, out: &mut impl Write, first: &mut bool) -> Result<()> {
+fn component(file: &Staged, field: wire::Field, out: &mut impl Write, first: &mut bool) -> Result<()> {
     if !nonempty(field) {
         return Ok(());
     }
@@ -99,7 +99,7 @@ fn component(file: &File, field: wire::Field, out: &mut impl Write, first: &mut 
     field.write_json_string(file, out)
 }
 
-fn strings(file: &File, message: &Proto, fields: &[(u32, &str)], out: &mut impl Write) -> Result<()> {
+fn strings(file: &Staged, message: &Proto, fields: &[(u32, &str)], out: &mut impl Write) -> Result<()> {
     for (number, name) in fields {
         super::text(file, message, *number, name, out)?;
     }
@@ -115,12 +115,12 @@ fn numbers(message: &Proto, fields: &[(u32, &str)], out: &mut impl Write) -> Res
     Ok(())
 }
 
-fn range(file: &File, message: &Proto, out: &mut impl Write) -> Result<()> {
+fn range(file: &Staged, message: &Proto, out: &mut impl Write) -> Result<()> {
     strings(file, message, &[(1, "uri")], out)?;
     numbers(message, &[(2, "start_line"), (3, "end_line")], out)
 }
 
-fn scope_json(file: &File, field: wire::Field, out: &mut impl Write) -> Result<()> {
+fn scope_json(file: &Staged, field: wire::Field, out: &mut impl Write) -> Result<()> {
     let name = match field.number {
         1 => "file",
         2 => "directory",
@@ -237,7 +237,7 @@ fn scope_json(file: &File, field: wire::Field, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
-pub(super) fn task(file: &File, details: &Proto, out: &mut impl Write) -> Result<()> {
+pub(super) fn task(file: &Staged, details: &Proto, out: &mut impl Write) -> Result<()> {
     out.write_all(b",\"native_task_details\":{\"kind\":\"background_task\"")?;
     strings(
         file,
@@ -269,7 +269,7 @@ pub(super) fn task(file: &File, details: &Proto, out: &mut impl Write) -> Result
     Ok(())
 }
 
-pub(super) fn checkpoint(file: &File, checkpoint: &Proto, out: &mut impl Write) -> Result<()> {
+pub(super) fn checkpoint(file: &Staged, checkpoint: &Proto, out: &mut impl Write) -> Result<()> {
     const DETAIL_FIELDS: &[u32] = &[1, 11, 12, 14, 20, 21, 26, 27, 30, 31];
     if !DETAIL_FIELDS.iter().any(|n| checkpoint.last(*n).is_some()) {
         return Ok(());
@@ -458,7 +458,7 @@ fn obj_key(name: &str, out: &mut impl Write, first: &mut bool) -> Result<()> {
 }
 
 fn obj_strings(
-    file: &File,
+    file: &Staged,
     message: &Proto,
     fields: &[(u32, &str)],
     out: &mut impl Write,
@@ -493,7 +493,7 @@ mod tests {
     fn projection(data: &[u8], is_task: bool) -> serde_json::Value {
         let staged = ByteSource::arena().unwrap();
         staged.append(|out| Ok(out.write_all(data)?)).unwrap();
-        let file = staged.file().unwrap();
+        let file = Staged::of(&staged).unwrap();
         let message = Proto::read(&file, 0, data.len() as u64).unwrap();
         let mut out = b"{\"sentinel\":true".to_vec();
         if is_task {
@@ -628,7 +628,7 @@ mod tests {
         ]
         .concat();
         staged.append(|out| Ok(out.write_all(&data)?)).unwrap();
-        let file = staged.file().unwrap();
+        let file = Staged::of(&staged).unwrap();
         let msg = Proto::read(&file, 0, data.len() as u64).unwrap();
         let mut out = b"{\"sentinel\":true".to_vec();
         checkpoint(&file, &msg, &mut out).unwrap();

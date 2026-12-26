@@ -3,8 +3,57 @@
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use serde_json::ser::Formatter;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
+
+use crate::harness::store::bytes::{self, ByteSource};
+use crate::io_admission::DeviceId;
+
+/// The operation-owned, append-only file wire ranges are read from. Its device is resolved
+/// once and its stage publishes each append's extent here, so checking a range or reading it
+/// costs a `pread`, never an `fstat`. One `fstat` per read and per range came to ~900k in a
+/// single `cv ls` over ~1,400 native sessions.
+pub(in super::super) struct Staged {
+    file: File,
+    dev: DeviceId,
+    len: Cell<u64>,
+}
+
+impl Staged {
+    /// A read handle on `source`'s file; the source stays its only writer.
+    pub(super) fn of(source: &ByteSource) -> io::Result<Self> {
+        let (file, dev) = source.read_handle()?;
+        Ok(Self {
+            file,
+            dev,
+            len: Cell::new(source.byte_len()?),
+        })
+    }
+
+    /// The extent the stage has published.
+    pub(super) fn len(&self) -> u64 {
+        self.len.get()
+    }
+
+    /// The stage appended through `end`.
+    pub(super) fn published(&self, end: u64) {
+        self.len.set(self.len.get().max(end));
+    }
+
+    /// Another handle on the same file, holding the extent published so far.
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            dev: self.dev,
+            len: Cell::new(self.len()),
+        })
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<usize> {
+        bytes::read_at_dev(&self.file, self.dev, out, at)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Value {
@@ -32,13 +81,13 @@ pub(super) struct Message {
 impl Message {
     /// A staged cell: the one range checked against the file. Every nested range is
     /// bounded by the message that holds it.
-    pub fn read(file: &File, at: u64, len: u64) -> Result<Self> {
+    pub fn read(file: &Staged, at: u64, len: u64) -> Result<Self> {
         let end = at.checked_add(len).context("protobuf message range overflow")?;
-        ensure!(end <= file.metadata()?.len(), "protobuf message outside staged cell");
+        ensure!(end <= file.len(), "protobuf message outside staged cell");
         Self::parse(file, at, end)
     }
 
-    fn parse(file: &File, mut at: u64, end: u64) -> Result<Self> {
+    fn parse(file: &Staged, mut at: u64, end: u64) -> Result<Self> {
         let mut fields = Vec::new();
         // Field headers are read a window at a time: a positioned syscall per window
         // that holds headers, not per field. Payloads are skipped, never read here.
@@ -118,7 +167,7 @@ impl Field {
         }
     }
 
-    pub fn message(self, file: &File) -> Result<Message> {
+    pub fn message(self, file: &Staged) -> Result<Message> {
         let Value::Bytes { at, len } = self.value else {
             anyhow::bail!("protobuf message field is not length-delimited")
         };
@@ -129,7 +178,7 @@ impl Field {
         )
     }
 
-    pub fn reader(self, file: &File) -> Result<RangeReader<'_>> {
+    pub fn reader(self, file: &Staged) -> Result<RangeReader<'_>> {
         let Value::Bytes { at, len } = self.value else {
             anyhow::bail!("protobuf byte field is not length-delimited")
         };
@@ -138,7 +187,7 @@ impl Field {
     }
 
     /// A packed repeated varint field, bounded like any scalar metadata.
-    pub fn varints(self, file: &File, max_bytes: usize) -> Result<Vec<u64>> {
+    pub fn varints(self, file: &Staged, max_bytes: usize) -> Result<Vec<u64>> {
         let mut reader = self.reader(file)?;
         ensure!(
             reader.end - reader.at <= max_bytes as u64,
@@ -155,7 +204,7 @@ impl Field {
 
     /// Scalar metadata only. Callers must name a maximum, and oversize input is
     /// refused rather than silently truncated. Body text uses the streaming writer.
-    pub fn string(self, file: &File, max_bytes: usize) -> Result<String> {
+    pub fn string(self, file: &Staged, max_bytes: usize) -> Result<String> {
         let mut reader = self.reader(file)?;
         ensure!(
             reader.end - reader.at <= max_bytes as u64,
@@ -170,7 +219,7 @@ impl Field {
 
     /// Strict protobuf UTF-8, unlike a lossy terminal-output transport. A caller
     /// must discard its unpublished output if validation fails after a prefix.
-    pub fn write_json_string(self, file: &File, out: &mut impl Write) -> Result<()> {
+    pub fn write_json_string(self, file: &Staged, out: &mut impl Write) -> Result<()> {
         struct Fragment;
         impl Formatter for Fragment {
             fn begin_string<W: ?Sized + Write>(&mut self, _: &mut W) -> io::Result<()> {
@@ -193,14 +242,14 @@ impl Field {
 }
 
 /// A reader over one staged range, checked against the file.
-pub(super) fn range(file: &File, at: u64, len: u64) -> Result<RangeReader<'_>> {
+pub(super) fn range(file: &Staged, at: u64, len: u64) -> Result<RangeReader<'_>> {
     let end = at.checked_add(len).context("protobuf byte range overflow")?;
-    ensure!(end <= file.metadata()?.len(), "protobuf bytes outside staged cell");
+    ensure!(end <= file.len(), "protobuf bytes outside staged cell");
     Ok(RangeReader { file, at, end })
 }
 
 pub(super) struct RangeReader<'a> {
-    file: &'a File,
+    file: &'a Staged,
     at: u64,
     end: u64,
 }
@@ -210,7 +259,7 @@ impl Read for RangeReader<'_> {
         if n == 0 {
             return Ok(0);
         }
-        let got = crate::harness::store::bytes::read_at(self.file, &mut bytes[..n], self.at)?;
+        let got = self.file.read_at(&mut bytes[..n], self.at)?;
         if got == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -222,9 +271,9 @@ impl Read for RangeReader<'_> {
     }
 }
 
-fn exact_at(file: &File, mut bytes: &mut [u8], mut at: u64) -> io::Result<()> {
+fn exact_at(file: &Staged, mut bytes: &mut [u8], mut at: u64) -> io::Result<()> {
     while !bytes.is_empty() {
-        let n = crate::harness::store::bytes::read_at(file, bytes, at)?;
+        let n = file.read_at(bytes, at)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -255,15 +304,15 @@ pub(in super::super) fn varint(bytes: &[u8], offset: &mut usize) -> Result<u64> 
 mod tests {
     use super::*;
 
-    fn staged_file(bytes: &[u8]) -> File {
-        let source = crate::harness::store::bytes::ByteSource::arena().unwrap();
+    fn staged_file(bytes: &[u8]) -> Staged {
+        let source = ByteSource::arena().unwrap();
         source
             .append(|out| {
                 out.write_all(bytes)?;
                 Ok(())
             })
             .unwrap();
-        source.file().unwrap()
+        Staged::of(&source).unwrap()
     }
 
     #[test]

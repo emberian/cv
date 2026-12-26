@@ -1,8 +1,7 @@
 //! Native media projection. Binary inline payloads are encoded incrementally; their
 //! protobuf size does not determine the size of a temporary allocation.
-use super::wire::Message;
+use super::wire::{Message, Staged};
 use anyhow::{ensure, Context, Result};
-use std::fs::File;
 use std::io::{Read, Write};
 
 /// Returns whether any item names a local file that is gone and carries no bytes of its own.
@@ -10,7 +9,7 @@ use std::io::{Read, Write};
 /// and legacy `ImageData` (`image_fields`: `1: base64_data, 2: mime_type, 3: caption, 4: uri`) into one
 /// `"media":[...]` array without whole-image heap allocations.
 pub(super) fn project(
-    file: &File,
+    file: &Staged,
     parent: &Message,
     media_fields: &[u32],
     image_fields: &[u32],
@@ -45,7 +44,7 @@ fn nonempty(field: super::wire::Field) -> bool {
     matches!(field.value, super::wire::Value::Bytes { len, .. } if len > 0)
 }
 
-fn project_media_item(file: &File, item: &Message, out: &mut impl Write) -> Result<bool> {
+fn project_media_item(file: &Staged, item: &Message, out: &mut impl Write) -> Result<bool> {
     let mut missing = false;
     out.write_all(b"{\"native\":true")?;
     super::text(file, item, 1, "mime_type", out)?;
@@ -74,7 +73,7 @@ fn project_media_item(file: &File, item: &Message, out: &mut impl Write) -> Resu
     Ok(missing)
 }
 
-fn project_image_item(file: &File, item: &Message, out: &mut impl Write) -> Result<bool> {
+fn project_image_item(file: &Staged, item: &Message, out: &mut impl Write) -> Result<bool> {
     let mut missing = false;
     out.write_all(b"{\"native\":true")?;
     super::text(file, item, 2, "mime_type", out)?;
@@ -100,7 +99,7 @@ fn project_image_item(file: &File, item: &Message, out: &mut impl Write) -> Resu
 }
 
 /// Only a path or `file:` URI can be checked; any other reference is not known missing.
-fn local_file_missing(file: &File, link: super::wire::Field) -> Result<bool> {
+fn local_file_missing(file: &Staged, link: super::wire::Field) -> Result<bool> {
     let mut uri = String::new();
     if link.reader(file)?.take(4097).read_to_string(&mut uri).is_err() || uri.len() > 4096 {
         return Ok(false);
@@ -108,7 +107,7 @@ fn local_file_missing(file: &File, link: super::wire::Field) -> Result<bool> {
     Ok(crate::harness::antigravity::attachment_missing(&uri))
 }
 
-fn inline_mime(file: &File, item: &Message, mime_field: u32) -> Result<String> {
+fn inline_mime(file: &Staged, item: &Message, mime_field: u32) -> Result<String> {
     let Some(field) = item.last(mime_field) else {
         return Ok("application/octet-stream".into());
     };
@@ -233,7 +232,7 @@ mod tests {
             out.write_all(&bytes)?;
             Ok(())
         })?;
-        let file = source.file()?;
+        let file = Staged::of(&source)?;
         let parent = Message::read(&file, 0, bytes.len() as u64)?;
         let mut out = b"{\"test\":true".to_vec();
         project(&file, &parent, &[9], &[], &mut out)?;
@@ -250,7 +249,7 @@ mod tests {
             out.write_all(parent_bytes)?;
             Ok(())
         })?;
-        let file = source.file()?;
+        let file = Staged::of(&source)?;
         let parent = Message::read(&file, 0, parent_bytes.len() as u64)?;
         let mut out = b"{\"test\":true".to_vec();
         let missing = project(&file, &parent, media_fields, image_fields, &mut out)?;

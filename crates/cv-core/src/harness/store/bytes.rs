@@ -65,11 +65,26 @@ thread_local! {
 pub(crate) fn spills_created() -> usize {
     SPILLS.with(std::cell::Cell::get)
 }
+#[cfg(test)]
+thread_local! {
+    static FSTATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// `fstat`s this thread made to learn a descriptor's device or an arena's length: a test's
+/// count of what reading staged bytes costs beyond the reads themselves.
+#[cfg(test)]
+pub(crate) fn fstats() -> usize {
+    FSTATS.with(std::cell::Cell::get)
+}
+fn counted_fstat(file: &std::fs::File) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    FSTATS.with(|n| n.set(n.get() + 1));
+    file.metadata()
+}
 pub(crate) fn file_dev(file: &std::fs::File) -> std::io::Result<crate::io_admission::DeviceId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(crate::io_admission::DeviceId(file.metadata()?.dev()))
+        Ok(crate::io_admission::DeviceId(counted_fstat(file)?.dev()))
     }
     #[cfg(not(unix))]
     {
@@ -149,7 +164,7 @@ impl ArenaState {
     fn byte_len(&self) -> std::io::Result<u64> {
         match (&self.spill, self.private_spill_len) {
             (_, Some(len)) => Ok(len),
-            (Some(spill), None) => Ok(spill.file.as_ref().unwrap().metadata()?.len()),
+            (Some(spill), None) => Ok(counted_fstat(spill.file.as_ref().unwrap())?.len()),
             (None, None) => Ok(self.memory.len() as u64),
         }
     }
@@ -262,6 +277,16 @@ impl Arena {
     }
 
     fn file(&self) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
+        self.handle(true)
+    }
+
+    /// A descriptor a caller only reads: the arena stays the file's only writer, so its own
+    /// count of appended bytes stays its length and no append needs an `fstat`.
+    fn read_handle(&self) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
+        self.handle(false)
+    }
+
+    fn handle(&self, writable: bool) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
         let mut state = self
             .state
             .lock()
@@ -269,7 +294,9 @@ impl Arena {
         if state.spill.is_none() {
             state.spill()?;
         }
-        state.private_spill_len = None;
+        if writable {
+            state.private_spill_len = None;
+        }
         let spill = state.spill.as_ref().unwrap();
         Ok((spill.file.as_ref().unwrap().try_clone()?, spill.dev))
     }
@@ -506,6 +533,13 @@ impl ByteSource {
     }
     pub(crate) fn file(&self) -> std::io::Result<std::fs::File> {
         self.file_with_dev().map(|(file, _)| file)
+    }
+    /// [`Self::file_with_dev`] for a caller that only reads: an arena keeps counting its own length.
+    pub(crate) fn read_handle(&self) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
+        match &self.bytes {
+            Bytes::Arena(arena) => arena.read_handle(),
+            _ => self.file_with_dev(),
+        }
     }
 
     /// Read an operation-owned source, spilling above the fixed memory budget.
