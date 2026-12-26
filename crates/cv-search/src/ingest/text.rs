@@ -102,6 +102,13 @@ impl<T: IndexText> Searchable for Pieces<'_, T> {
                 cv_core::lazy::PersistedHead::Unreadable(reason) => {
                     anyhow::bail!("reading persisted output {}: {reason}", path.display())
                 }
+                cv_core::lazy::PersistedHead::Damaged(reason) => {
+                    eprintln!(
+                        "cv: persisted output {} is damaged ({reason}): indexed as far as it decodes",
+                        path.display()
+                    );
+                    self.0.push("\n");
+                }
                 cv_core::lazy::PersistedHead::Text(_) => self.0.push("\n"),
                 cv_core::lazy::PersistedHead::Absent => {}
             }

@@ -214,6 +214,16 @@ the file's identity and a prefix sample. Unchanged costs a stat; grown costs the
 compressed `.jsonl.zst` rollouts included; `0` means a counted session with no turns. A full read
 or `cv index` certifies counts.
 
+### Compressed transcripts
+
+A transcript compressed in place (`<id>.jsonl.zst`) reads as its plain twin with no decoded copy:
+each pass over it decodes it forward, and a span read back after its pass decodes forward to it,
+keeping the last 8 MiB and decoding the frame again from its start for a span before them (after
+eight of those it decodes once into a private temp copy). Its decoded length is the one its frame
+header declares, else one decode counts it. `$CV_COMPRESSED_READS=copy` decodes it once into a
+temp copy that every pass reads: its whole decoded length written to temp, one decode. Either way
+one `show` or `pack` opens it once however many passes read it.
+
 ### Sub-agents
 
 Sub-agents (each adapter's `forest`: Claude, Codex, Devin, Kimi, Kimi Code, Hermes) are not in

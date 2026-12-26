@@ -703,7 +703,7 @@ fn mine_lane(a: &cv_core::WorkflowAgent, run_id: &str, session_path: Option<&std
         return rev;
     };
     let bare = id.strip_prefix("agent-").unwrap_or(id);
-    let path = dir.join(format!("agent-{bare}.jsonl"));
+    let path = cv_core::harness::claude::sidecar::transcript_in(&dir, &format!("agent-{bare}"));
     apply(cv_core::LaneWork::mine(&path), &mut rev);
     rev
 }

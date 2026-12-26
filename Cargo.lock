@@ -413,6 +413,7 @@ dependencies = [
  "libc",
  "regex",
  "rusqlite",
+ "ruzstd",
  "serde",
  "serde_json",
  "tokio",
