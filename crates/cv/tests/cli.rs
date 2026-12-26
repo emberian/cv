@@ -390,6 +390,57 @@ fn search_shows_a_session_and_its_sub_agents_as_one_hit() {
     assert!(out.contains("4 of 4 matches\n") && !out.contains("more match"), "{out}");
 }
 
+/// A question typed as a person writes it always searches. What parses keeps its meaning; what
+/// does not is searched by its words, and stderr says so.
+#[test]
+fn search_takes_a_typed_question() {
+    let w = World::new("searchprose");
+    let text = "the parser's reader can't keep the writer's buffer: offsets drift [slow] (node 0); does it still hold";
+    w.write_session(
+        "prosesess",
+        &[claude::user("prosesess", "u1", "2026-01-01T00:00:00Z", text)],
+    );
+    w.cv_ok(&["index"]);
+    let ask = |q: &str| {
+        let (out, err) = w.cv_ok(&["--frozen", "search", "--json", "--", q]);
+        (search_json(&out).0.len(), err.contains("not valid search syntax"))
+    };
+    for q in [
+        "the parser's reader: offsets drift",
+        "does the parser's reader keep the writer's buffer",
+        "reader's cache; offsets drift",
+        "the writer's buffer/offsets",
+        "can't keep: the writer's buffer; does it hold",
+        "offsets drift [slow]",
+        "buffer: offsets",
+        "\"offsets drift\"",
+        "offsets AND (drift OR zebra)",
+        "harness:claude offsets",
+    ] {
+        // "reader's" is not in the text, so that query may miss; none may be refused.
+        assert_eq!(ask(q), (usize::from(!q.contains("reader's")), false), "{q:?}");
+    }
+    for q in [
+        "offsets AND",
+        "the parser's offsets AND",
+        "\"offsets drift",
+        "offsets drift\"",
+        "(node 0",
+        "offsets ]drift[ )",
+    ] {
+        assert_eq!(ask(q), (1, true), "{q:?}");
+    }
+    assert_eq!(
+        ask("offsets AND zebra"),
+        (0, false),
+        "a valid query that misses is not widened"
+    );
+    assert_eq!(ask(""), (0, false));
+    // Nothing to search for is still an error.
+    let (_, err) = w.cv_fails(&["--frozen", "search", "--", "("]);
+    assert!(err.contains("Syntax Error"), "{err}");
+}
+
 #[test]
 fn search_json_emits_machine_readable_hits() {
     let w = World::new("searchjson");

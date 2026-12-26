@@ -228,6 +228,18 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
     // The index (+ live suffix of unindexed changes) answers full-text search: an empty result
     // means "no match", and an unusable index is an error naming the cause and the fix, never a
     // silent full scan of every transcript.
+    let full_text = |query: &str| {
+        cv_search::Searcher.search_allowed_with_work(
+            query,
+            filter,
+            allowed_ids.as_ref(),
+            fetch_limit,
+            source,
+            live_bytes,
+        )
+    };
+    let words = plain_words(query);
+    let mut query = query;
     let result = if exact {
         cv_search::Searcher.search_exact_in_allowed_with_work(
             &cv_search::default_trigram_dir(),
@@ -239,14 +251,14 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
             live_bytes,
         )
     } else {
-        cv_search::Searcher.search_allowed_with_work(
-            query,
-            filter,
-            allowed_ids.as_ref(),
-            fetch_limit,
-            source,
-            live_bytes,
-        )
+        match full_text(query) {
+            Err(e) if cv_search::is_invalid_text_query(&e) && !words.is_empty() => {
+                eprintln!("(note: not valid search syntax, so searched for these words: {words})");
+                query = &words;
+                full_text(query)
+            }
+            result => result,
+        }
     };
     let (mut found, work) =
         match result {
@@ -268,6 +280,16 @@ pub(crate) fn cmd_search(args: SearchArgs<'_>) -> Result<()> {
     // The answer above is the index as it stands; the next one finds it fresher.
     crate::util::refresh_if_due();
     render(found, work, query, json, stats, auth_envelope.as_ref())
+}
+
+/// A query's words alone, for one that does not parse (`foo AND`, an unclosed quote): no marks and no
+/// operators. Empty when it has none.
+fn plain_words(query: &str) -> String {
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+        .collect();
+    super::pack::literal_query(&words.join(" "))
 }
 
 #[derive(serde::Deserialize)]
