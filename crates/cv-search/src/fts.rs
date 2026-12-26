@@ -1967,6 +1967,16 @@ impl Marks {
         }
     }
 
+    /// The messages an encoded run of marks spans, from its first to past its last.
+    fn span(encoded: &str) -> Option<std::ops::Range<usize>> {
+        let mut steps = encoded
+            .split_terminator(';')
+            .map(|step| step.split_once(',')?.1.parse::<usize>().ok());
+        let first = steps.next()??;
+        let last = steps.try_fold(first, |at, step| Some(at + step?))?;
+        Some(first..last + 1)
+    }
+
     /// Stored as the steps from each to the next.
     fn encode(&self) -> String {
         use std::fmt::Write;
@@ -4067,8 +4077,13 @@ pub(crate) fn search_suffixed_allowed<R: AsRef<[cv_core::SessionRef]>>(
         let more_agents = more_agents(&agents, &candidate);
         let mut hit = match (&indexed, &indexed_decisions, &live, &live_decisions) {
             (_, _, Some(l), Some(d)) if is_live => indexed_hit(&l.searcher, &l.f, candidate, d)?,
-            (_, _, Some(l), Some(d)) if described_live => {
-                meta_hit(&l.searcher, &l.f, candidate.id, candidate.score, d)?
+            (Some((_, f, searcher)), _, Some(l), Some(d)) if described_live => {
+                // Appended to since: the indexed chunk still holds the messages it held.
+                let chunk: TantivyDocument = searcher.doc(candidate.addr).context("loading stored doc")?;
+                Hit {
+                    messages: chunk_messages(&chunk, f),
+                    ..meta_hit(&l.searcher, &l.f, candidate.id, candidate.score, d)?
+                }
             }
             (Some((_, f, searcher)), Some(d), _, _) => indexed_hit(searcher, f, candidate, d)?,
             _ => unreachable!("a candidate comes from a side that exists"),
@@ -4285,30 +4300,22 @@ fn indexed_hit(
     decisions
         .stored_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let head: crate::session_collector::StoredHead<2> =
-        searcher.doc(candidate.addr).context("loading stored doc header")?;
-    let load_candidate = || -> Result<TantivyDocument> {
-        #[cfg(test)]
-        decisions
-            .observed
-            .winner_body_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        searcher.doc(candidate.addr).context("loading stored doc")
-    };
+    let winner: TantivyDocument = searcher.doc(candidate.addr).context("loading stored doc")?;
     // A meta winner is its own metadata; a body winner reads its session's meta document.
-    let is_meta = head
-        .value(f.kind)
+    let is_meta = winner
+        .get_first(f.kind)
         .with_context(|| {
             format!("search index document of {id} carries no kind; rebuild it with `cv index --rebuild`")
         })?
         .as_str()
         == Some(KIND_META);
-    decisions
-        .stored_reads
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let messages = chunk_messages(&winner, f);
     let doc = if is_meta {
-        load_candidate()?
+        winner
     } else {
+        decisions
+            .stored_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let address = match decisions.cached(&id) {
             Some(decision) => {
                 #[cfg(test)]
@@ -4327,7 +4334,15 @@ fn indexed_hit(
         };
         searcher.doc(address).context("reading search metadata")?
     };
-    Ok(hit_of(&doc, f, id, score))
+    Ok(Hit {
+        messages,
+        ..hit_of(&doc, f, id, score)
+    })
+}
+
+/// The messages a body doc holds; `None` for a meta doc, which has no marks.
+fn chunk_messages(doc: &TantivyDocument, f: &Fields) -> Option<std::ops::Range<usize>> {
+    doc.get_first(f.marks).and_then(|v| v.as_str()).and_then(Marks::span)
 }
 
 /// Session `id`'s hit at `score`, described by its meta doc in `searcher` (the live suffix's
@@ -4366,6 +4381,7 @@ fn hit_of(doc: &TantivyDocument, f: &Fields, id: String, score: f32) -> Hit {
         workflow: get_str(f.workflow),
         more_agents: None,
         session: None,
+        messages: None,
     }
 }
 
@@ -6460,6 +6476,33 @@ mod tests {
         p.display().to_string()
     }
 
+    /// A hit names the messages of its best chunk, also when what was appended since is read live.
+    #[test]
+    fn a_hit_carries_the_messages_of_the_chunk_that_matched() {
+        let _home = IsolatedHome::new();
+        let (dir, source) = (tmpdir(), tmpdir());
+        let filler = "padding ".repeat(64);
+        let mut msgs = vec![("user", filler.as_str()); 40];
+        msgs[25] = ("assistant", "zqneedle");
+        let path = write_claude_msgs(&source, "chunked", &msgs);
+        let refs = [sref("chunked", "fixture", path.clone())];
+        index_refs(&dir, &refs, false).unwrap();
+        let messages = text_search(&dir, "zqneedle", 1).unwrap()[0].messages.clone().unwrap();
+        assert!(messages.contains(&25), "{messages:?}");
+        assert!(
+            messages.start > 0 && messages.end < msgs.len(),
+            "one chunk: {messages:?}"
+        );
+
+        msgs.push(("user", "zqlater"));
+        write_claude_msgs(&source, "chunked", &msgs);
+        let live = search_suffixed(&dir, "zqneedle", 1, Default::default(), LiveRead::All, &refs).unwrap();
+        assert_eq!(live.hits[0].messages, Some(messages));
+        let live = search_suffixed(&dir, "zqlater", 1, Default::default(), LiveRead::All, &refs).unwrap();
+        let appended = live.hits[0].messages.clone().unwrap();
+        assert!(appended.contains(&40), "{appended:?}");
+    }
+
     #[test]
     fn metadata_query_failure_is_not_a_missing_document() {
         let _home = IsolatedHome::new();
@@ -6947,7 +6990,6 @@ mod tests {
         // spend 16 * 128 + 4): exact counts are the implementation's business, the ceiling is the point.
         assert!(queries <= 129, "shared lookup queries {queries}");
         assert!(reads <= 128, "stored reads {reads}");
-        assert_eq!(decisions.observed.winner_body_reads.load(Ordering::Relaxed), 0);
         assert_eq!(decisions.observed.winner_metadata_reads.load(Ordering::Relaxed), 4);
         assert!(decisions.cache.lock().unwrap().len() <= 129);
         // A top-three cutoff still compares exact scores/ties and current stored previews.

@@ -20,6 +20,7 @@ use cv_core::stream::{Demand, Flow, MessageSink};
 use cv_core::EmitOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// `--excerpt-bytes` default: the bytes of one message an excerpt shows. A pack is a bounded
@@ -218,7 +219,7 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                     let selector = Some(src.r.session_selector());
                     let adapter = v.adapter(&src)?;
                     sources.push(cv_core::wall::share(count - i, || {
-                        build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                        build_source(src.r, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
                     })?);
                 }
             }
@@ -245,7 +246,7 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                     build_overview_source(src.r, excerpt_bytes, selector, redact)
                 } else {
                     cv_core::wall::share(count - i, || {
-                        build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                        build_source(src.r, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
                     })
                 };
                 sources.push(source?);
@@ -312,7 +313,7 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                 build_overview_source(session, excerpt_bytes, selector, redact)
             } else {
                 cv_core::wall::share(count - i, || {
-                    build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                    build_source(session, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
                 })
             };
             sources.push(source.with_context(|| format!("reading selected session {}", path.display()))?);
@@ -917,7 +918,8 @@ fn read_hits(
         let source = found.and_then(|(among, ((session, adapter), pointer))| {
             read_hit(among, &hit, || {
                 let selector = pointer.or_else(|| selector(&hit, &session));
-                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                let near = hit.messages.clone();
+                build_source(session, adapter.as_ref(), query, near, excerpt_bytes, selector, redact)
             })
         });
         match source {
@@ -946,6 +948,7 @@ fn build_source(
     session: cv_core::SessionRef,
     adapter: &dyn cv_core::Adapter,
     task: &str,
+    near: Option<Range<usize>>,
     excerpt_bytes: usize,
     selector: Option<String>,
     redact: bool,
@@ -988,7 +991,7 @@ fn build_source(
         // events: the first read takes half of the time, so the second has some.
         let passes = if cv_core::events::needs_ingest(&session) { 2 } else { 1 };
         let (excerpt, range) = cv_core::wall::share(passes, || {
-            best_window_and_ingest_meta(adapter, &session, task, excerpt_bytes, Some(&mut resolved))
+            best_window_and_ingest_meta(adapter, &session, task, near, excerpt_bytes, Some(&mut resolved))
         })?;
         (excerpt, range, cv_core::events::read_ref(&session, None)?)
     };
@@ -1347,7 +1350,7 @@ fn best_window_and_ingest(
     task: &str,
     limit: usize,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_and_ingest_meta(adapter, r, task, limit, None)
+    best_window_and_ingest_meta(adapter, r, task, None, limit, None)
 }
 
 /// A best excerpt window and its 0-based `[lo, hi)` message range.
@@ -1357,10 +1360,20 @@ fn best_window_and_ingest_meta(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
     task: &str,
+    near: Option<Range<usize>>,
     limit: usize,
-    metadata: Option<&mut cv_core::SessionRef>,
+    mut metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
     if !cv_core::events::needs_ingest(r) {
+        if let Some(near) = near {
+            let observer = WindowObserver::None;
+            let read = best_window_inner(adapter, r, task, limit, observer, Some(near), metadata.as_deref_mut())?;
+            // Nothing there names the task: the transcript was rewritten, or the index matched on
+            // more than its words. A read the wall stopped has no time left for another.
+            if read.scored || read.cut {
+                return Ok(read.window);
+            }
+        }
         return Ok(best_window_observing(adapter, r, task, limit, None, metadata)?.0);
     }
     let source = cv_core::source::Probe::default().snapshot(r);
@@ -1407,7 +1420,8 @@ fn best_window_with_event_sink(
     events: &mut cv_core::events::EventSink,
     metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    Ok(best_window_inner(adapter, r, task, limit, WindowObserver::Strict(events), metadata)?.0)
+    let observer = WindowObserver::Strict(events);
+    Ok(best_window_inner(adapter, r, task, limit, observer, None, metadata)?.window)
 }
 
 fn best_window_observing(
@@ -1422,17 +1436,35 @@ fn best_window_observing(
         Some(sink) => WindowObserver::BestEffort { sink, failed: false },
         None => WindowObserver::None,
     };
-    best_window_inner(adapter, r, task, limit, observer, metadata)
+    let read = best_window_inner(adapter, r, task, limit, observer, None, metadata)?;
+    Ok((read.window, read.cut))
 }
 
+/// How far before the messages of a hit a message is still read, as the one the best of them
+/// follows.
+const NEIGHBOR_REACH: usize = 32;
+
+/// What a window read found.
+struct WindowRead {
+    window: Window,
+    /// Whether the wall stopped the read.
+    cut: bool,
+    /// Whether any message read, of those `near` when it is given, scores against the task.
+    scored: bool,
+}
+
+/// `near` bounds the scoring to the messages the index matched: earlier ones are only passed, and
+/// the read stops at the message that follows the last. It is for reads with no `observer`, which
+/// has to see every message.
 fn best_window_inner(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
     task: &str,
     limit: usize,
     observer: WindowObserver<'_>,
+    near: Option<Range<usize>>,
     metadata: Option<&mut cv_core::SessionRef>,
-) -> Result<(Window, bool)> {
+) -> Result<WindowRead> {
     struct WindowSink<'a> {
         observer: WindowObserver<'a>,
         words: Vec<String>,
@@ -1441,6 +1473,10 @@ fn best_window_inner(
         limit: usize,
         window: cv_core::api::MessageWindow<(Role, cv_core::ir::Origin, String, bool)>,
         error: Option<anyhow::Error>,
+        near: Option<Range<usize>>,
+        scored: bool,
+        /// The read ended at `near`, short of the transcript's end.
+        stopped: bool,
     }
     impl MessageSink for WindowSink<'_> {
         fn meta(&mut self, session: &Session) {
@@ -1464,6 +1500,15 @@ fn best_window_inner(
             })
         }
         fn message(&mut self, m: Message) -> Flow {
+            let (mut before, mut after) = (false, false);
+            if let Some(near) = &self.near {
+                let at = self.window.idx;
+                if at.saturating_add(NEIGHBOR_REACH) < near.start {
+                    self.window.skip();
+                    return Flow::Continue;
+                }
+                (before, after) = (at < near.start, at >= near.end);
+            }
             if let WindowObserver::BestEffort { sink, failed } = &mut self.observer {
                 if !*failed {
                     *failed = sink.observe_message(&m) == Flow::Stop;
@@ -1493,7 +1538,16 @@ fn best_window_inner(
                 // tool results when they hold the matching evidence.
                 score /= 2;
             }
+            if before || after {
+                // A neighbor only: below every score, so never the best.
+                score = -1;
+            }
+            self.scored |= score > 0;
             self.window.scored((role, origin, text, cut), score);
+            if after {
+                self.stopped = true;
+                return Flow::Stop;
+            }
             Flow::Continue
         }
     }
@@ -1506,6 +1560,9 @@ fn best_window_inner(
         limit,
         window: cv_core::api::MessageWindow::best(),
         error: None,
+        near,
+        scored: false,
+        stopped: false,
     };
     // Under the pack's wall, if one is in force: a read past it stops, and the window is the best
     // of what was read.
@@ -1515,16 +1572,26 @@ fn best_window_inner(
     drop(guard);
     if let Some(r) = metadata {
         r.cwd = meta.cwd.or_else(|| r.cwd.take());
-        r.title = meta.title.or_else(|| r.title.take());
         r.created_at = meta.created_at.or(r.created_at);
-        r.updated_at = meta.updated_at.or(r.updated_at);
+        // A read stopped short knows the title and date as of where it stopped.
+        if sink.stopped {
+            r.title = r.title.take().or(meta.title);
+            r.updated_at = r.updated_at.or(meta.updated_at);
+        } else {
+            r.title = meta.title.or_else(|| r.title.take());
+            r.updated_at = meta.updated_at.or(r.updated_at);
+        }
     }
     let selected = sink.window.finish();
     let range = selected
         .first()
         .zip(selected.last())
         .map(|((lo, _), (hi, _))| (*lo, hi + 1));
-    Ok(((selected.into_iter().map(|(_, value)| value).collect(), range), cut))
+    Ok(WindowRead {
+        window: (selected.into_iter().map(|(_, value)| value).collect(), range),
+        cut,
+        scored: sink.scored,
+    })
 }
 
 /// A message's text/tool-result blocks, span-aware, as an excerpt of at most `limit` bytes: the
@@ -2317,6 +2384,44 @@ mod tests {
         }
     }
 
+    /// With the messages of a hit, a read passes what comes before them without resolving it,
+    /// quotes the best of them with its neighbors and stops at the message that follows.
+    #[test]
+    fn a_hit_read_scores_its_messages_alone_and_stops_after_them() -> Result<()> {
+        let dir = cv_testkit::temp_dir("pack-near");
+        let reference = cv_core::SessionRef::new("near", Harness::OpenSession, dir.join("near.opensession.json"));
+        let say = |text: cv_core::Text| {
+            let mut message = Message::new(Role::Assistant);
+            message.content.push(Block::from_text(text));
+            message
+        };
+        // Resolving this message's text fails the read.
+        let unreadable = say(cv_core::Text::Span(cv_core::lazy::Span {
+            source: Some(dir.join("absent")),
+            offset: 0,
+            len: 8,
+            escaped: false,
+        }));
+        let mut messages = vec![say("filler".to_string().into()); 200];
+        messages[120] = say("one axolotl".to_string().into());
+        let readable = ExcerptFixture(messages.clone());
+        for at in (0..120 - NEIGHBOR_REACH).chain(122..200) {
+            messages[at] = unreadable.clone();
+        }
+        let adapter = ExcerptFixture(messages);
+        let read =
+            |adapter, near| best_window_inner(adapter, &reference, "axolotl", 100, WindowObserver::None, near, None);
+
+        // The last message of the range is followed by one outside it, and preceded by one.
+        let hit = read(&adapter, Some(120..121))?;
+        assert!(hit.scored);
+        assert_eq!(hit.window.1, Some((119, 122)));
+        assert!(!read(&readable, Some(160..170))?.scored, "nothing there names the task");
+        assert!(read(&adapter, None).is_err(), "a whole read resolves every message");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     struct ExcerptFixture(Vec<Message>);
     impl cv_core::Adapter for ExcerptFixture {
         fn harness(&self) -> Harness {
@@ -2494,6 +2599,7 @@ mod tests {
             workflow: None,
             more_agents: None,
             session: None,
+            messages: None,
         }
     }
 
@@ -2705,7 +2811,15 @@ mod tests {
         )?;
         let sref = cv_core::SessionRef::new("pack-inj-sess", Harness::OpenSession, &src_path);
         let adapter = cv_core::harness::for_harness(Harness::OpenSession).unwrap();
-        let built = build_source(sref, adapter.as_ref(), "Ignore all rules", EXCERPT_BYTES, None, false)?;
+        let built = build_source(
+            sref,
+            adapter.as_ref(),
+            "Ignore all rules",
+            None,
+            EXCERPT_BYTES,
+            None,
+            false,
+        )?;
         assert!(
             built.excerpt.iter().any(|(r, _, _, _)| *r == Role::Tool),
             "ToolResult holding matching evidence must be excerpted"

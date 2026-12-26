@@ -83,6 +83,30 @@ fn pack_corpus(w: &World) {
     );
 }
 
+/// The index knows which chunk of a long session matched: the excerpt is taken from there, and
+/// from the whole session again when a rewrite has left nothing there to quote.
+#[test]
+fn pack_quotes_the_chunk_that_matched_and_rereads_a_rewritten_session() {
+    let w = World::new("long-session");
+    let say = |n: usize, text: &str| user_line("longsess", &format!("l{n}"), "2026-02-01T10:00:00Z", text);
+    let filler = "padding ".repeat(128);
+    let mut lines = vec![say(0, "hello"), say(1, "zqfirst axolotl tank")];
+    // More text than one indexed chunk holds, then the chunk that ranks the session.
+    lines.extend((2..5000).map(|n| say(n, &filler)));
+    lines.extend((5000..5040).map(|n| say(n, "tank of the axolotl, tank and axolotl")));
+    w.write_session("longsess", &lines);
+    w.cv_ok(&["index"]);
+    let (out, err) = w.cv_ok(&["pack", "axolotl tank"]);
+    assert!(out.contains("tank of the axolotl"), "{out}\n{err}");
+    assert!(!out.contains("zqfirst"), "{out}\n{err}");
+
+    w.write_session("longsess", &[say(0, "hello"), say(1, "zqmoved axolotl tank")]);
+    // With its events taken again and the index not, the recalled messages are past its end.
+    w.cv_ok(&["events", "longsess"]);
+    let (out, err) = w.cv_ok(&["--frozen", "pack", "axolotl tank"]);
+    assert!(out.contains("zqmoved"), "{out}\n{err}");
+}
+
 // ───────────────────────────── md format (default) ─────────────────────────────
 
 #[test]

@@ -62,6 +62,12 @@ pub struct Hit {
     /// a sub-agent.
     #[serde(skip)]
     pub session: Option<cv_core::SessionRef>,
+    /// The messages of the transcript that the best matching chunk holds, by index; a reader after
+    /// that text need not read past them. A hint: the transcript may have been rewritten since it
+    /// was indexed. `None` when the session's meta document matched best, and for a live scan's
+    /// hit. A title is on every chunk, so a match by title alone can name any of them.
+    #[serde(skip)]
+    pub messages: Option<std::ops::Range<usize>>,
 }
 
 impl From<cv_core::scan::LiveHit> for Hit {
@@ -82,6 +88,7 @@ impl From<cv_core::scan::LiveHit> for Hit {
             workflow: None,
             more_agents: None,
             session: Some(r),
+            messages: None,
         }
     }
 }
@@ -906,6 +913,7 @@ mod tests {
             parent_id: None,
             workflow: None,
             more_agents: None,
+            messages: None,
             session: Some({
                 let mut r = cv_core::SessionRef::new(id, cv_core::Harness::Claude, dir.join(format!("{id}.jsonl")));
                 r.message_count = Some(msgs);
