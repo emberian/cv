@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A resumed agent stays active when its parent transcript gets a new timestamp without changing length or sampled contents.
+- A failed transcript scan no longer stops the recorder from processing subsequent hook observations.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.

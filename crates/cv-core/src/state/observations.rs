@@ -293,7 +293,11 @@ impl HookReceiver {
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
-                    compact(&store, obs);
+                    // A fault in one transcript must not end the only worker.
+                    let _ = crate::contained::contained(|| {
+                        compact(&store, obs);
+                        Ok(())
+                    });
                 }
             }));
         let mut poll = libc::pollfd {
@@ -306,10 +310,12 @@ impl HookReceiver {
                 continue;
             }
             if let Ok(obs) = self.receive() {
-                let _ = consume(&self.store, obs, |obs| {
-                    // The transport is best effort. Claims and baggage have already settled.
-                    let _ = tx.try_send(obs);
-                    Ok(())
+                let _ = crate::contained::contained(|| {
+                    consume(&self.store, obs, |obs| {
+                        // The transport is best effort. Claims and baggage have already settled.
+                        let _ = tx.try_send(obs);
+                        Ok(())
+                    })
                 });
             }
         }
@@ -742,16 +748,22 @@ fn a_blocked_compaction_does_not_hold_up_lane_datagrams() {
     let (entered, started) = channel();
     let (release, blocked) = channel();
     let worker = std::thread::spawn(crate::env::carry(move || {
-        receiver.run_with(stopping, move |_, _| {
+        receiver.run_with(stopping, move |_, obs| {
+            if obs.session == "bad" {
+                panic!("one transcript failed");
+            }
             entered.send(()).unwrap();
             blocked.recv().unwrap();
         });
     }));
-    observe(
-        "compact",
-        Harness::Claude,
-        &serde_json::json!({"session_id":"s", "transcript_path":"s.jsonl"}),
-    );
+    // A panic on the first scan must leave the worker available for the second.
+    for session in ["bad", "s"] {
+        observe(
+            "compact",
+            Harness::Claude,
+            &serde_json::json!({"session_id":session, "transcript_path":"s.jsonl"}),
+        );
+    }
     let scanning = started.recv_timeout(Duration::from_secs(5)).is_ok();
     observe(
         "lane",
