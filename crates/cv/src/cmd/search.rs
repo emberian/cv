@@ -58,7 +58,7 @@ fn resolve_allowed_ids(
             return Ok(Some(out));
         }
     }
-    let mut candidates = cv_core::try_sessions_for(want)?;
+    let mut candidates = cv_core::try_index_sessions_for(want)?;
     if let Some(needle) = cwd {
         candidates.retain(|r| r.cwd.as_ref().is_some_and(|p| p.to_string_lossy().contains(needle)));
     }
