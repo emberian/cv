@@ -161,7 +161,7 @@ pub(super) fn selected(
     // captured, so growth is admitted and only a rewrite of that prefix refuses.
     let appendable = adapter.append_only(reference) && primary == reference.path;
     if appendable {
-        reads.record_append_only(&primary);
+        reads.record_own_append_only(&primary);
     } else {
         reads.record(&primary);
     }

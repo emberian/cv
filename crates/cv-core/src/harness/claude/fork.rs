@@ -22,13 +22,16 @@
 
 use super::record::Facts;
 use crate::harness::store::jsonl;
+use crate::source::{FileId, Prefix};
 use crate::stream::Flow;
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// How far a head read goes before giving up on finding the first `uuid` record.
 const HEAD_LINES: usize = 64;
@@ -55,6 +58,8 @@ struct Head {
 thread_local! {
     /// Heads this thread read from disk.
     static HEAD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes this thread searched siblings for a boundary over.
+    static SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`read_head`], kept while the file stats as it did when it was read. Fork inference reads the
@@ -62,9 +67,7 @@ thread_local! {
 /// directory of n copied-looking heads read n² heads: `cv index` over 322 such sessions (when a
 /// SessionStart hook's record made a head look copied) opened each transcript ~660 times.
 fn head(path: &Path) -> Option<Head> {
-    use crate::source::FileId;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::OnceLock;
     type Memo = HashMap<PathBuf, (FileId, Option<Head>)>;
     static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
@@ -154,8 +157,56 @@ fn read_head(path: &Path) -> Option<Head> {
 
 use crate::harness::file_mtime as modified;
 
-/// Whether `path` holds `needle` anywhere, over bounded windows that keep the needle's length
-/// minus one byte between reads.
+/// What searches of one sibling for copied boundaries found. A transcript is append-only and a
+/// source wrote the boundary before the fork copied it, so "these bytes hold it" stays true, and
+/// "their first n bytes do not" stays true of those bytes: what was appended since is all that is
+/// left to search. Same-length reuse requires the searched file's identity. Only growth trusts
+/// the sampled prefix, which cannot detect an edit between its ends followed by an append.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Searched {
+    marks: Vec<Mark>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Mark {
+    uuid: String,
+    state: FileId,
+    over: Prefix,
+    found: bool,
+}
+
+impl crate::source::Payload for Searched {
+    const TAG: &'static str = "fork-boundary";
+}
+
+/// Boundaries remembered for one sibling, newest last: one per compaction it was forked at.
+const MAX_MARKS: usize = 64;
+
+static SEARCHED: LazyLock<Mutex<HashMap<PathBuf, Searched>>> = LazyLock::new(Default::default);
+
+fn searched(path: &Path) -> Searched {
+    let memo = || SEARCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = memo().get(path) {
+        return known.clone();
+    }
+    let known: Searched = super::chain::recall(path).unwrap_or_default();
+    memo().entry(path.to_path_buf()).or_insert(known).clone()
+}
+
+fn remember(path: &Path, mark: Mark) {
+    let all = {
+        let mut memo = SEARCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = memo.entry(path.to_path_buf()).or_default();
+        all.marks.retain(|old| old.uuid != mark.uuid);
+        all.marks.push(mark);
+        let extra = all.marks.len().saturating_sub(MAX_MARKS);
+        all.marks.drain(..extra);
+        all.clone()
+    };
+    super::chain::keep(path, &all);
+}
+
+/// Whether `path` holds `needle` anywhere, reading only what no kept answer covers.
 fn holds(path: &Path, needle: &str) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
@@ -163,18 +214,64 @@ fn holds(path: &Path, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let Some(state) = FileId::of(&meta) else {
+        return search(file, 0..meta.len(), needle).unwrap_or(false);
+    };
+    // Check the sample on this handle, not a second open of a possibly replaced path.
+    let known = searched(path)
+        .marks
+        .into_iter()
+        .find(|mark| mark.uuid == needle)
+        .filter(|mark| state == mark.state || mark.over.len < state.len)
+        .filter(|mark| Prefix::of(&file, mark.over.len) == Some(mark.over));
+    let from = match &known {
+        Some(mark) if mark.state == state => return mark.found,
+        // A needle may straddle the old end.
+        Some(mark) => mark.over.len.saturating_sub(needle.len() as u64 - 1),
+        None => 0,
+    };
+    let over = Prefix::of(&file, state.len);
+    // Advance positive marks too, so a later same-length rewrite is not mistaken for growth.
+    let found = match known {
+        Some(mark) if mark.found => true,
+        _ => match search(file, from..state.len, needle) {
+            Some(found) => found,
+            None => return false,
+        },
+    };
+    if let Some(over) = over.filter(|_| FileId::at(path) == Some(state)) {
+        remember(
+            path,
+            Mark {
+                uuid: needle.to_owned(),
+                state,
+                over,
+                found,
+            },
+        );
+    }
+    found
+}
+
+/// Whether `file` holds `needle` in `range`, over bounded windows
+/// that keep the needle's length minus one byte between reads; `None` when it cannot be read.
+fn search(mut file: fs::File, range: std::ops::Range<u64>, needle: &str) -> Option<bool> {
+    file.seek(SeekFrom::Start(range.start)).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(range.end - range.start));
     let mut window = Vec::new();
     loop {
-        let Ok(bytes) = reader.fill_buf() else {
-            return false;
-        };
+        let bytes = reader.fill_buf().ok()?;
         if bytes.is_empty() {
-            return false;
+            return Some(false);
         }
+        #[cfg(test)]
+        SEARCH_BYTES.with(|n| n.set(n.get() + bytes.len()));
         window.extend_from_slice(bytes);
         if memchr::memmem::find(&window, needle.as_bytes()).is_some() {
-            return true;
+            return Some(true);
         }
         let n = bytes.len();
         reader.consume(n);
@@ -202,11 +299,10 @@ pub(super) fn source(path: &Path) -> Option<String> {
 /// was live at the copied record's time, and (a boundary match) whether it holds the boundary.
 /// A transcript is append-only: a head that holds a `uuid` record never changes, and a source
 /// wrote the boundary before the fork copied it, so bytes appended since cannot make a sibling
-/// the source. Every sibling is therefore an append-only dependency (its growth leaves the
-/// answer; a rewrite of its sampled bytes does not), except a live one without a `uuid` head yet
-/// (an append can give it one) or a candidate whose head has not reached its first prompt (an
-/// append can make it copied); the directory is exact (a new or removed sibling). An append to a
-/// sibling rereads no fork of the directory.
+/// the source. Live siblings are append-only dependencies except those without a `uuid` head
+/// (an append can give them one) or candidates whose head has not reached its first prompt (an
+/// append can make them copied). The directory and siblings skipped by time are exact: a new
+/// entry or a later time can change which sources are eligible.
 pub(super) fn source_tracked(
     path: &Path,
     sink: &mut dyn crate::MessageSink,
@@ -233,7 +329,7 @@ pub(super) fn source_tracked(
         }
         // Live at the copied record's time: written since.
         if !modified(&p).is_some_and(|m| m >= at) {
-            sink.append_only_dependency(&p);
+            sink.dependency(&p);
             continue;
         }
         let Some(h) = head(&p) else {
@@ -465,5 +561,107 @@ mod tests {
         }
         assert_eq!(reads() - after, 1, "the appended transcript's head alone is reread");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A same-length rewrite can reverse both answers without changing either sample.
+    #[test]
+    fn boundary_in_the_middle_is_rechecked_after_a_rewrite() {
+        let world = crate::test_world("fork-rewritten-middle");
+        let path = world.base.join("src.jsonl");
+        let pad = " ".repeat(8192);
+        let write = |uuid: &str| fs::write(&path, format!("{pad}{{\"uuid\":\"{uuid}\"}}{pad}\n")).unwrap();
+        let answers = || (holds(&path, "old-mark"), holds(&path, "new-mark"));
+        write("old-mark");
+        assert_eq!(answers(), (true, false));
+        let then = fs::metadata(&path).unwrap().modified().unwrap();
+        write("new-mark");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(then + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(answers(), (false, true));
+    }
+
+    /// A retimed sibling can cross the copied record's time without changing any bytes.
+    #[test]
+    fn retiming_changes_a_forks_source() {
+        let world = crate::test_world("fork-retimed-source");
+        let dir = world.base.join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let at = "2026-10-11T09:00:00Z";
+        let src = write(&dir, "src.jsonl", &[rec("shared", None, at)]);
+        let fork = write(
+            &dir,
+            "fork.jsonl",
+            &[queued("2026-10-11T10:00:00Z"), rec("shared", None, at)],
+        );
+        let time = std::time::SystemTime::from(at.parse::<DateTime<Utc>>().unwrap());
+        let file = fs::File::options().write(true).open(&src).unwrap();
+        let second = std::time::Duration::from_secs(1);
+        let mut skipped = crate::events::EventSink::new(None);
+        file.set_modified(time - second).unwrap();
+        assert_eq!(source_tracked(&fork, &mut skipped), None);
+        file.set_modified(time).unwrap();
+        let mut live = crate::events::EventSink::new(None);
+        let (id, _) = source_tracked(&fork, &mut live).unwrap();
+        assert_eq!(id, "src");
+        assert!(!skipped.dependencies().fresh(&mut crate::source::Probe::default()));
+        file.set_modified(time + second).unwrap();
+        assert!(live.dependencies().fresh(&mut crate::source::Probe::default()));
+        file.set_modified(time - second).unwrap();
+        assert!(!live.dependencies().fresh(&mut crate::source::Probe::default()));
+        assert_eq!(source(&fork), None);
+    }
+
+    /// A fork at a boundary searches its older siblings for it. The answer is kept: the next
+    /// process searches nothing while they stand, and after an append only what was appended.
+    #[test]
+    fn a_boundary_search_is_answered_once() {
+        let world = crate::test_world("claude-fork-boundary-kept");
+        let dir = world.base.join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let boundary = |ts: &str| {
+            json!({"type": "system", "subtype": "compact_boundary", "uuid": "the-mark",
+                   "parentUuid": null, "timestamp": ts})
+        };
+        let filler: Vec<Value> = (0..400)
+            .map(|i| rec(&format!("x{i}"), None, "2026-10-11T08:00:00Z"))
+            .collect();
+        let other = write(&dir, "other.jsonl", &filler);
+        let src = write(
+            &dir,
+            "src.jsonl",
+            &[
+                rec("s0", None, "2026-10-11T09:00:00Z"),
+                boundary("2026-10-11T10:00:00Z"),
+            ],
+        );
+        let fork = write(&dir, "fork.jsonl", &[boundary("2026-10-11T10:00:00Z")]);
+        let searched = || SEARCH_BYTES.with(std::cell::Cell::get);
+        let ask = || {
+            // Only the catalog's answer is left, as for the next process.
+            SEARCHED.lock().unwrap().clear();
+            let before = searched();
+            assert_eq!(source(&fork).as_deref(), Some("src"));
+            searched() - before
+        };
+        let size = |p: &Path| fs::metadata(p).unwrap().len() as usize;
+        assert!(ask() >= size(&other), "the first search reads the siblings");
+        assert_eq!(ask(), 0, "unchanged siblings are not searched again");
+        let old = size(&other);
+        for p in [&other, &src] {
+            let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
+            std::io::Write::write_all(&mut f, b"{\"type\":\"user\"}\n").unwrap();
+        }
+        let tail = ask();
+        assert!(
+            tail <= size(&other) - old + "the-mark".len(),
+            "only the append is searched: {tail}"
+        );
+        // A rewrite of the searched bytes forgets the answer.
+        fs::write(&other, fs::read_to_string(&other).unwrap().replace("x399", "y399")).unwrap();
+        assert!(ask() >= old, "a rewritten sibling is searched whole");
     }
 }
