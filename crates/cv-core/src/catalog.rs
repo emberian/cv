@@ -1803,6 +1803,14 @@ mod imp {
         }
     }
 
+    /// When the last recorded index pass began (epoch seconds): what an answer from the index is as of.
+    pub fn last_index_pass() -> Option<i64> {
+        let value: String = open()?
+            .query_row("SELECT value FROM catalog_meta WHERE key='last_index_pass'", [], |r| r.get(0))
+            .ok()?;
+        value.parse().ok()
+    }
+
     fn finish_pass_in(conn: &Connection) -> rusqlite::Result<()> {
         if crate::env::frozen() || conn.is_readonly(rusqlite::MAIN_DB)? {
             return Ok(());
@@ -3952,7 +3960,7 @@ pub(crate) use imp::{all_sessions, db_path, open_at, open_db, watches_for};
 
 #[cfg(feature = "sqlite")]
 pub use imp::{
-    events_codec_version, finish_pass, harness_codec_version, lookup, lookup_exact_authoritative,
+    events_codec_version, finish_pass, harness_codec_version, last_index_pass, lookup, lookup_exact_authoritative,
     note_affordances_with_source, record_index_pass, session_indexed_fields, skipped_sources, sync, writer_versions,
     AffordanceTable,
 };
@@ -3976,6 +3984,10 @@ pub(crate) fn last_full_sync() -> Option<i64> {
 pub fn sync(_refs: &[SessionRef]) {}
 #[cfg(not(feature = "sqlite"))]
 pub fn record_index_pass() {}
+#[cfg(not(feature = "sqlite"))]
+pub fn last_index_pass() -> Option<i64> {
+    None
+}
 #[cfg(not(feature = "sqlite"))]
 pub fn finish_pass() {}
 #[cfg(not(feature = "sqlite"))]

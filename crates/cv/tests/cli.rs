@@ -2224,9 +2224,23 @@ fn events_and_touched() {
     assert!(out.contains("alphases"), "{out}");
     assert!(out.contains("edit(s)"), "{out}");
 
+    // Several paths: each is answered, the empty one too.
+    let (out, _) = w.cv_ok(&["touched", "src/widget.rs", "src/nonexistent.rs"]);
+    assert!(out.contains("1 session(s) touched \"src/widget.rs\""), "{out}");
+    assert!(out.contains("no sessions touched \"src/nonexistent.rs\""), "{out}");
+    let (out, _) = w.cv_ok(&["touched", "src/widget.rs", "src/nonexistent.rs", "--json"]);
+    let both: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(both["src/widget.rs"].as_array().map(Vec::len), Some(1), "{out}");
+    assert_eq!(both["src/nonexistent.rs"].as_array().map(Vec::len), Some(0), "{out}");
+
     // An untouched path: explicit empty-result hint, exit 0.
     let (out, _) = w.cv_ok(&["touched", "src/nonexistent.rs"]);
     assert!(out.contains("no sessions touched"), "{out}");
+    assert!(out.contains("no index pass on record"), "{out}");
+
+    // The same file in another checkout: named, not an empty history.
+    let (out, _) = w.cv_ok(&["touched", "/other/clone/src/widget.rs"]);
+    assert!(out.contains("under other folders: `cv touched src/widget.rs`"), "{out}");
 
     // Unknown session id is a real error.
     let (_, err) = w.cv_fails(&["events", "bogus-id"]);
