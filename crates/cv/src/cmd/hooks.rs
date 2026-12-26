@@ -788,6 +788,21 @@ fn ours(handler: &Value) -> Option<HookName> {
     // The program alone, as one shell word. `notify.sh; /opt/cv hook lane` and `X=1 /opt/cv hook
     // lane` are the user's own lines: stripping them would delete what else they do.
     let prog = prog.trim();
+    // cv 0.17 wrote `CV_HOOK_HARNESS=codex <cv> hook <name>`. Only cv sets that variable, and an
+    // install has to replace those entries, or both sets run.
+    let prog = match prog.strip_prefix("CV_HOOK_HARNESS=") {
+        Some(old) => {
+            let (harness, prog) = old.split_once(' ')?;
+            if !harness
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
+            prog.trim_start()
+        }
+        None => prog,
+    };
     let prog = match prog.chars().next()? {
         q @ ('\'' | '"') => {
             let inner = prog.get(1..)?.strip_suffix(q)?;
@@ -2875,7 +2890,18 @@ mod tests {
                 Some(HookName::Lane)
             );
         }
+        for old in [
+            "CV_HOOK_HARNESS=codex /opt/cv hook lane",
+            "CV_HOOK_HARNESS=claude '/Applications/My Tools/cv' hook lane",
+        ] {
+            assert_eq!(ours(&json!({"command": old})), Some(HookName::Lane), "{old}");
+            let before = json!({"hooks": {"SubagentStart": [{"hooks": [{"type": "command", "command": old}]}]}});
+            let after = with_ours(Harness::Codex, before, "/opt/new/cv").to_string();
+            assert!(!after.contains("CV_HOOK_HARNESS"), "an install replaces it: {after}");
+        }
         for theirs in [
+            "CV_HOOK_HARNESS=$(id) /opt/cv hook lane",
+            "CV_HOOK_HARNESS=codex notify.sh; /opt/cv hook lane",
             "~/bin/notify.sh; /opt/cv hook lane",
             "~/bin/notify.sh && /opt/cv hook lane --harness claude",
             "CV_BAGGAGE=x /opt/cv hook lane",
