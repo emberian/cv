@@ -88,8 +88,8 @@ Bare terms search the title, the exchange and cwd, and all must match. tantivy s
 - **Booleans**: `lean AND proof`, `rust OR zig`.
 
 A query that is not valid syntax is read as words where its punctuation is prose or code
-(`can't`, `argv[0]`, `std::io::Error`, `--flag`). An unclosed quote or parenthesis, or an operator with
-nothing beside it, is an error.
+(`can't`, `argv[0]`, `std::io::Error`, `--flag`). With an unclosed quote or parenthesis, or an operator with
+nothing beside it, `cv search` looks for the words alone and says so on stderr.
 
 `--limit` caps rows (default **20**); `--harness` filters before ranking, in both modes.
 

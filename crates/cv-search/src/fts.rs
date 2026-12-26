@@ -3526,6 +3526,23 @@ fn widen_hashes(query: Box<dyn tantivy::query::Query>) -> Box<dyn tantivy::query
     ))
 }
 
+/// Whether an apostrophe outside quotes ends or sits in a word (`agent's`, `agents'`). The grammar opens
+/// a quoted string there, so two of them in one sentence parse as a phrase nobody wrote.
+fn has_prose_apostrophe(query: &str) -> bool {
+    let (mut quote, mut before) = (None, ' ');
+    for ch in query.chars() {
+        match quote {
+            Some(open) if open == ch => quote = None,
+            Some(_) => {}
+            None if ch == '\'' && before.is_alphanumeric() => return true,
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None => {}
+        }
+        before = ch;
+    }
+    false
+}
+
 fn parse_text_query(
     index: &Index,
     f: &Fields,
@@ -3540,6 +3557,11 @@ fn parse_text_query(
     let mut parser = QueryParser::for_index(index, fields);
     parser.set_conjunction_by_default();
     parser.set_field_boost(f.facets, FACET_BOOST);
+    if has_prose_apostrophe(query) {
+        if let Some(Ok(parsed)) = sanitize_natural_query(query).map(|words| parser.parse_query(&words)) {
+            return Ok(widen_hashes(parsed));
+        }
+    }
     match parser.parse_query(query) {
         Ok(parsed) => Ok(widen_hashes(parsed)),
         Err(first_err) => {
@@ -6776,6 +6798,8 @@ mod tests {
         for q in [
             "it can't start",
             "agent's build",
+            "agent's build can't start",
+            "'build make'",
             "argv[0]",
             "Vec<u8> start",
             "`make`",
@@ -6790,6 +6814,8 @@ mod tests {
             let ids: Vec<_> = hits.iter().map(|h| h.id.as_str()).collect();
             assert_eq!(ids, ["s-prose"], "query {q:?}");
         }
+        // A quoted phrase stays one.
+        assert!(text_search_indexed(&dir, "'make build'", 10).unwrap().is_empty());
         for q in ["(can't", "\"can't", "can't AND"] {
             assert!(text_search_indexed(&dir, q, 10).is_err(), "query {q:?} is unfinished");
         }

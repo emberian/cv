@@ -10,6 +10,7 @@
 - `cv serve` resumes lane task enrichment from saved task checkpoints.
 - Offline bus appends check for duplicate operations without scanning the queue.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- A query that does not parse is searched by its words, with a note; two apostrophes in a sentence are not a phrase.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
