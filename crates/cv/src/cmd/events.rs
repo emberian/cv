@@ -377,6 +377,9 @@ pub(crate) fn cmd_touched(
                     .collect(),
             ),
         };
+        for (path, _) in answers.iter().filter(|(_, rows)| rows.is_empty()) {
+            eprintln!("{}", untouched(path, edits_only, &authority, auth_envelope.as_ref())?);
+        }
         if let Some(env) = auth_envelope {
             println!(
                 "{}",
@@ -394,9 +397,47 @@ pub(crate) fn cmd_touched(
         if i > 0 {
             println!();
         }
-        print_touched(path, edits_only, rows);
+        if rows.is_empty() {
+            println!("{}", untouched(path, edits_only, &authority, auth_envelope.as_ref())?);
+        } else {
+            print_touched(path, rows);
+        }
     }
     Ok(())
+}
+
+/// The answer when nothing touched `path`: how old the index is, and for an absolute path
+/// whether the index knows the same file under another folder (another checkout, a worktree).
+fn untouched(
+    path: &str,
+    edits_only: bool,
+    authority: &crate::AuthorityArgs,
+    auth_envelope: Option<&cv_core::state::hub::AuthorityEnvelope>,
+) -> Result<String> {
+    let did = if edits_only { "edited" } else { "touched" };
+    let as_of = match cv_core::catalog::last_index_pass().and_then(|s| crate::util::fmt_local_ts(s, "%Y-%m-%d %H:%M")) {
+        Some(at) => format!("index as of {at}"),
+        None => "no index pass on record: run `cv index`".into(),
+    };
+    let mut elsewhere = path.strip_prefix('/').unwrap_or_default();
+    while let Some((_, rest)) = elsewhere.split_once('/') {
+        // One bare file name says too little to be called the same file.
+        if !rest.contains('/') {
+            break;
+        }
+        let rows = touched_rows(rest, edits_only, authority, auth_envelope)?;
+        if !rows.is_empty() {
+            return Ok(format!(
+                "no sessions {did} {path:?} itself ({as_of}), but {} {did} {rest:?} under other folders: `cv touched {rest}`",
+                rows.len()
+            ));
+        }
+        elsewhere = rest;
+    }
+    Ok(format!(
+        "no sessions {did} {path:?} ({as_of}). This looks up file paths only, whole or by their end; \
+         for a word or a name use `cv search`"
+    ))
 }
 
 fn touched_rows(
@@ -428,15 +469,7 @@ fn touched_rows(
     Ok(rows)
 }
 
-fn print_touched(path: &str, edits_only: bool, rows: &[cv_core::events::TouchedSession]) {
-    if rows.is_empty() {
-        println!(
-            "no sessions {} {path:?} in what `cv index` has read. This looks up file paths only, whole or by their end; \
-             for a word or a name use `cv search`",
-            if edits_only { "edited" } else { "touched" }
-        );
-        return;
-    }
+fn print_touched(path: &str, rows: &[cv_core::events::TouchedSession]) {
     println!("{} session(s) touched {path:?}:\n", rows.len());
     for t in rows {
         let date = t

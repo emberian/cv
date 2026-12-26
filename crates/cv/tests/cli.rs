@@ -2236,6 +2236,11 @@ fn events_and_touched() {
     // An untouched path: explicit empty-result hint, exit 0.
     let (out, _) = w.cv_ok(&["touched", "src/nonexistent.rs"]);
     assert!(out.contains("no sessions touched"), "{out}");
+    assert!(out.contains("no index pass on record"), "{out}");
+
+    // The same file in another checkout: named, not an empty history.
+    let (out, _) = w.cv_ok(&["touched", "/other/clone/src/widget.rs"]);
+    assert!(out.contains("under other folders: `cv touched src/widget.rs`"), "{out}");
 
     // Unknown session id is a real error.
     let (_, err) = w.cv_fails(&["events", "bogus-id"]);
