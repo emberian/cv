@@ -8841,6 +8841,66 @@ mod tests {
         assert_eq!((changed.changed, changed.unchanged), (1, 1));
     }
 
+    /// Sub-agents spill into the directory their session shares: a file there rereads the agent
+    /// naming it, whenever it appears, changes or goes, and no sibling.
+    #[test]
+    fn a_spilled_output_rereads_only_the_sub_agents_naming_it() {
+        use std::io::Write as _;
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let pp = write_claude(&sdir, "spill-parent", "parent body");
+        let spilled = sdir.join("spill-parent/tool-results");
+        std::fs::create_dir_all(&spilled).unwrap();
+        let naming = |file: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"user","uuid":file,"sessionId":"spill-parent","message":{"role":"user",
+                "content":[{"type":"tool_result","tool_use_id":file,"content":format!(
+                    "<persisted-output>\nFull output saved to: {}\n\nPreview (first 2KB):\nhead\n</persisted-output>",
+                    spilled.join(file).display())}]}})
+            )
+        };
+        let quiet = write_subagent(&pp, "quiet", "names no output");
+        let early = write_subagent(&pp, "early", "names an output already there");
+        std::fs::write(&early, naming("early.txt")).unwrap();
+        // A workflow agent, a tier deeper, whose output is not there yet.
+        let run = quiet.parent().unwrap().join("workflows/wf_1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("agent-late.jsonl"), naming("late.txt")).unwrap();
+        std::fs::write(spilled.join("early.txt"), "zqfirstword").unwrap();
+
+        let parent = sref("spill-parent", "parent session", pp);
+        let refresh = || {
+            let swept = sweep(&dir, vec![parent.clone()], false).unwrap();
+            assert_eq!(swept.errors, 0);
+            (swept.changed, swept.unchanged)
+        };
+        let found = |word| text_search(&dir, word, 10).unwrap().len();
+        assert_eq!(refresh(), (4, 0));
+        assert_eq!(refresh(), (0, 4));
+
+        // The parent inventories its own directory, so it is reread each time beside the agents.
+        std::fs::write(spilled.join("sibling.txt"), "nobody here names it").unwrap();
+        assert_eq!(refresh(), (1, 3), "no agent names the new file");
+        std::fs::write(spilled.join("late.txt"), "zqlateword").unwrap();
+        assert_eq!(refresh(), (2, 2), "the agent naming it");
+        assert_eq!(found("zqlateword"), 1);
+        std::fs::write(spilled.join("early.txt"), "zqothertext").unwrap();
+        assert_eq!(refresh(), (2, 2), "rewritten in place, same length");
+        assert_eq!((found("zqfirstword"), found("zqothertext")), (0, 1));
+        // The directory made anew, with one of the two outputs.
+        std::fs::remove_dir_all(&spilled).unwrap();
+        std::fs::create_dir(&spilled).unwrap();
+        std::fs::write(spilled.join("early.txt"), "zqothertext").unwrap();
+        assert_eq!(refresh(), (3, 1), "both agents naming an output");
+        assert_eq!((found("zqothertext"), found("zqlateword")), (1, 0));
+        // An agent's own transcript.
+        let mut own = std::fs::OpenOptions::new().append(true).open(&quiet).unwrap();
+        own.write_all(naming("early.txt").as_bytes()).unwrap();
+        assert_eq!(refresh(), (1, 3));
+        assert_eq!(refresh(), (0, 4));
+    }
+
     /// A string living only inside a sub-agent transcript is found once the sub-agents are
     /// indexed, tagged with its parent and agent ids, and before that by the live read.
     #[test]
