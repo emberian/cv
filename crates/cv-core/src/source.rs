@@ -2500,10 +2500,10 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_agents_stamp_declares_the_parents_tool_results_by_identity() {
-        // From akapug's PR #25: one agent row carried 2,198 of its parent's spilled files while its
-        // parse had read 25. The agent declares the directory once; the files it read are in its
-        // read set.
+    fn a_folded_agents_stamp_leaves_out_the_parents_tool_results() {
+        // One agent row once carried 2,198 of its parent's spilled files while its parse had read
+        // 25; then the directory's own identity, which every sibling's spill moves. The files an
+        // agent read are in its read set.
         let world = crate::test_world("folded-agent-tool-results");
         let project = world.base.join("claude").join("projects").join("-slug");
         let session = project.join("sess");
@@ -2528,29 +2528,30 @@ mod tests {
             "the parent still inventories its own tool-results: {parent_entries:?}"
         );
         assert!(
-            agent_entries.iter().any(|e| e.path == spilled),
-            "the agent declares the parent's tool-results directory: {agent_entries:?}"
-        );
-        assert!(
-            !agent_entries
-                .iter()
-                .any(|e| e.path.starts_with(&spilled) && e.path != spilled),
-            "the agent must not copy the parent's file inventory: {agent_entries:?}"
+            !agent_entries.iter().any(|e| e.path.starts_with(&spilled)),
+            "the agent declares nothing of the parent's directory: {agent_entries:?}"
         );
 
-        // A file appearing there still invalidates the agent: the directory's own identity moves.
-        let before = Probe::default().snapshot(&agent).with_reads(&ReadSet::default());
-        std::fs::write(spilled.join("new.txt"), "later output").unwrap();
-        assert!(!unchanged(&agent, &before), "a new spilled file invalidates the agent");
-        std::fs::remove_file(spilled.join("new.txt")).unwrap();
-
-        // A rewrite of a file the agent read invalidates it too, carried by the read set.
         let mut reads = ReadSet::default();
         reads.record(&spilled.join("x.txt"));
-        let read_before = Probe::default().snapshot(&agent).with_reads(&reads);
+        reads.record(&spilled.join("late.txt"));
+        let before = Probe::default().snapshot(&agent).with_reads(&reads);
+        std::fs::write(spilled.join("new.txt"), "a sibling's output").unwrap();
+        assert!(
+            unchanged(&agent, &before),
+            "a file the agent never named is not its input"
+        );
+
+        std::fs::write(spilled.join("late.txt"), "named before it was written").unwrap();
+        assert!(
+            !unchanged(&agent, &before),
+            "a named file that appears invalidates the agent"
+        );
+        std::fs::remove_file(spilled.join("late.txt")).unwrap();
+        assert!(unchanged(&agent, &before));
         std::fs::write(spilled.join("x.txt"), "rewritten tool output").unwrap();
         assert!(
-            !unchanged(&agent, &read_before),
+            !unchanged(&agent, &before),
             "a read file's rewrite invalidates the agent"
         );
     }
