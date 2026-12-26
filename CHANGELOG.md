@@ -6,6 +6,8 @@
 - A failed transcript scan no longer stops the recorder from processing subsequent hook observations.
 - A delayed stop hook leaves a newer run of the same agent active.
 - Web stream followers see lane and task changes even when a bus update reaches the server first.
+- Hook installation and removal preserve compound commands and environment assignments that invoke cv.
+
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.

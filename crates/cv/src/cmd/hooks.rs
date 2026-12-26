@@ -785,7 +785,21 @@ fn ours(handler: &Value) -> Option<HookName> {
         (None, ..) | (Some("--harness"), Some(_), None) => {}
         _ => return None,
     }
-    let prog = prog.trim().trim_matches(|c| c == '\'' || c == '"');
+    // The program alone, as one shell word. `notify.sh; /opt/cv hook lane` and `X=1 /opt/cv hook
+    // lane` are the user's own lines: stripping them would delete what else they do.
+    let prog = prog.trim();
+    let prog = match prog.chars().next()? {
+        q @ ('\'' | '"') => {
+            let inner = prog.get(1..)?.strip_suffix(q)?;
+            // `shell_quote` writes a quote inside the path as `'\''`.
+            if inner.replace("'\\''", "").contains(q) {
+                return None;
+            }
+            inner
+        }
+        _ if prog.contains(|c: char| c.is_whitespace() || ";&|<>()`".contains(c)) => return None,
+        _ => prog,
+    };
     let base = Path::new(prog).file_name()?.to_str()?;
     (base == "cv" || base == "cv.exe").then_some(name)
 }
@@ -2855,6 +2869,20 @@ mod tests {
         assert_eq!(ours(&json!({"command": "/opt/cv hook nope"})), None);
         assert_eq!(ours(&json!({"command": "/opt/other hook compact"})), None);
         assert_eq!(ours(&json!({"command": "cv-mcp"})), None);
+        for ours_path in ["$HOME/.cargo/bin/cv", "${HOME}/bin/cv", "'/Applications/My Tools/cv'"] {
+            assert_eq!(
+                ours(&json!({"command": format!("{ours_path} hook lane")})),
+                Some(HookName::Lane)
+            );
+        }
+        for theirs in [
+            "~/bin/notify.sh; /opt/cv hook lane",
+            "~/bin/notify.sh && /opt/cv hook lane --harness claude",
+            "CV_BAGGAGE=x /opt/cv hook lane",
+            "'/opt/notify' && '/opt/cv' hook lane",
+        ] {
+            assert_eq!(ours(&json!({"command": theirs})), None, "{theirs}");
+        }
         assert_eq!(
             ours(&json!({"command": "/opt/cv hook edit --harness codex"})),
             Some(HookName::Edit)
