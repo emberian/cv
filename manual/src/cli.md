@@ -421,6 +421,7 @@ Every session that touched a file.
 ```sh
 cv touched crates/cv-core/src/ir.rs       # matched absolutely and by suffix
 cv touched src/ir.rs --edits-only         # only sessions that *wrote* it
+cv touched src/ir.rs src/lib.rs           # several files, each answered in turn
 cv touched src/ir.rs --json
 ```
 

@@ -169,6 +169,28 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     if harness.is_some_and(|h| crate::workflow_store(h).is_none()) {
         return Ok(None);
     }
+    // A profile-qualified `agent-…@<hash>` (the key the search index names a session by) is the
+    // one copy of that agent whose transcript carries the selector.
+    let mut agent = agent;
+    if let Some((native, _)) = crate::SessionKey::split_selector(agent) {
+        let mut parents = crate::find_subagent_parents(native);
+        parents.retain(|p| harness.is_none_or(|h| p.harness == h));
+        for parent in parents {
+            let forest = crate::subagent_tree_filtered_of(&parent, SubagentDemand::Rich, None, |id, _| {
+                agent_match(id, native) == Some(true)
+            })?;
+            if let Some(found) = forest.into_iter().find(|s| s.session.session_selector() == agent) {
+                return Ok(Some(FleetAgent {
+                    parent,
+                    agent: found,
+                    holders: 1,
+                }));
+            }
+        }
+        // The hash covers the profile's path, and one store can be reached by several (a symlinked
+        // home), so the index's spelling may not be today's: the native id then names the agent.
+        agent = native;
+    }
     let mut parents = crate::find_subagent_parents(agent);
     parents.retain(|p| harness.is_none_or(|h| p.harness == h));
     // Copies of one agent across sessions read through the newest parent's copy; one agent split

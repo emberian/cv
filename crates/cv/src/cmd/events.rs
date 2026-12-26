@@ -349,17 +349,68 @@ fn print_event_row(
     }
 }
 
-pub(crate) fn cmd_touched(path: &str, edits_only: bool, json: bool, authority: crate::AuthorityArgs) -> Result<()> {
+/// `--json` for one path is that path's rows; for several, an object of rows by path.
+pub(crate) fn cmd_touched(
+    paths: &[String],
+    edits_only: bool,
+    json: bool,
+    authority: crate::AuthorityArgs,
+) -> Result<()> {
     let auth_envelope = crate::cmd::place::evaluate_cli_authority(&authority, None, None, false, false)?;
+    let mut answers = Vec::with_capacity(paths.len());
+    for path in paths {
+        answers.push((
+            path,
+            touched_rows(path, edits_only, &authority, auth_envelope.as_ref())?,
+        ));
+    }
+    if json {
+        // `rows::touched_row`: the same row `/api/touched` serves.
+        let json_rows = |rows: &[cv_core::events::TouchedSession]| {
+            serde_json::Value::Array(rows.iter().map(cv_core::rows::touched_row).collect())
+        };
+        let out = match answers.as_slice() {
+            [(_, rows)] => json_rows(rows),
+            many => serde_json::Value::Object(
+                many.iter()
+                    .map(|(path, rows)| ((*path).clone(), json_rows(rows)))
+                    .collect(),
+            ),
+        };
+        if let Some(env) = auth_envelope {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "touched": out,
+                    "authority": env,
+                }))?
+            );
+        } else {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        return Ok(());
+    }
+    for (i, (path, rows)) in answers.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        print_touched(path, edits_only, rows);
+    }
+    Ok(())
+}
+
+fn touched_rows(
+    path: &str,
+    edits_only: bool,
+    authority: &crate::AuthorityArgs,
+    auth_envelope: Option<&cv_core::state::hub::AuthorityEnvelope>,
+) -> Result<Vec<cv_core::events::TouchedSession>> {
     let mut rows = if let Some(gen) = authority.as_of {
-        cv_core::api::touched_at_generation(gen, path, edits_only, auth_envelope.as_ref().expect("pinned scope"))?
+        cv_core::api::touched_at_generation(gen, path, edits_only, auth_envelope.expect("pinned scope"))?
     } else {
         cv_core::events::sessions_touching(path, edits_only)?
     };
-    if let Some(scope) = auth_envelope
-        .as_ref()
-        .filter(|_| authority.place.is_some() && authority.as_of.is_none())
-    {
+    if let Some(scope) = auth_envelope.filter(|_| authority.place.is_some() && authority.as_of.is_none()) {
         let hub_opt = cv_core::state::hub::HubStore::default_hub().ok();
         rows.retain(|t| {
             let p = if cv_core::SessionKey::split_selector(&t.session_id).is_none() {
@@ -374,31 +425,19 @@ pub(crate) fn cmd_touched(path: &str, edits_only: bool, json: bool, authority: c
             scope.includes(&p)
         });
     }
-    if json {
-        // `rows::touched_row`: the same row `/api/touched` serves.
-        let out: Vec<serde_json::Value> = rows.iter().map(cv_core::rows::touched_row).collect();
-        if let Some(env) = auth_envelope {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "touched": out,
-                    "authority": env,
-                }))?
-            );
-        } else {
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        }
-        return Ok(());
-    }
+    Ok(rows)
+}
+
+fn print_touched(path: &str, edits_only: bool, rows: &[cv_core::events::TouchedSession]) {
     if rows.is_empty() {
         println!(
             "no sessions {} {path:?} — events are ingested by `cv index` (run it first?)",
             if edits_only { "edited" } else { "touched" }
         );
-        return Ok(());
+        return;
     }
     println!("{} session(s) touched {path:?}:\n", rows.len());
-    for t in &rows {
+    for t in rows {
         let date = t
             .last_ts
             .and_then(|s| crate::util::fmt_local_ts(s, "%Y-%m-%d"))
@@ -428,7 +467,6 @@ pub(crate) fn cmd_touched(path: &str, edits_only: bool, json: bool, authority: c
             );
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
