@@ -346,6 +346,34 @@ pub struct Stamp {
     entries: Box<serde_json::value::RawValue>,
     #[serde(default)]
     reads: Option<Box<serde_json::value::RawValue>>,
+    /// The [`Members`] of its [`Dependencies::members`] files. Beside `entries`, whose text two
+    /// stamps of one inventory share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    members: Option<Box<serde_json::value::RawValue>>,
+}
+
+/// What a read takes of one JSON file its harness rewrites while the session is live: the hash of
+/// the top-level members `names`.
+#[derive(Debug, Serialize, Deserialize)]
+struct Members {
+    path: PathBuf,
+    names: Vec<String>,
+    hash: u64,
+}
+
+impl Members {
+    fn of(path: PathBuf, names: Vec<String>) -> Option<Self> {
+        let object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        let taken: Vec<_> = names.iter().map(|name| object.get(name)).collect();
+        let hash = fnv1a(Rows::SEED, &serde_json::to_vec(&taken).ok()?);
+        Some(Self { path, names, hash })
+    }
+
+    /// The file says now what it said then.
+    fn hold(&self) -> bool {
+        Self::of(self.path.clone(), self.names.clone()).is_some_and(|now| now.hash == self.hash)
+    }
 }
 
 impl PartialEq for Stamp {
@@ -366,7 +394,30 @@ impl Stamp {
                 Some(reads) => Some(raw(reads)?),
                 None => None,
             },
+            members: None,
         })
+    }
+
+    /// The captured inventory beside `now`: a file whose [`Members`] hold is as it is in `now`,
+    /// whatever else was written to it.
+    fn entries_beside(&self, now: &[Entry]) -> Option<Vec<Entry>> {
+        let mut entries = self.entries()?;
+        let members: Vec<Members> = match &self.members {
+            Some(members) => serde_json::from_str(members.get()).ok()?,
+            None => return Some(entries),
+        };
+        for members in members {
+            let find = |entry: &&Entry| entry.path == members.path;
+            let Some(now) = now.iter().find(find).filter(|now| now.state.is_some()) else {
+                continue;
+            };
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.path == members.path) {
+                if entry.state != now.state && members.hold() {
+                    entry.state = now.state;
+                }
+            }
+        }
+        Some(entries)
     }
 
     fn entries(&self) -> Option<Vec<Entry>> {
@@ -385,10 +436,9 @@ impl Stamp {
     /// not, as an inventory taken before it was declared resumable) as paths and identities.
     fn same_entries(&self, current: &Stamp) -> bool {
         self.entries.get() == current.entries.get()
-            || self
+            || current
                 .entries()
-                .zip(current.entries())
-                .is_some_and(|(old, now)| old == now)
+                .is_some_and(|now| self.entries_beside(&now).is_some_and(|old| old == now))
     }
 
     /// [`Self::matches`], except that a declared [`Dependencies::resumable`] file may have grown
@@ -396,10 +446,13 @@ impl Stamp {
     /// revises), and a [`Dependencies::growing`] directory may have gained files.
     fn matches_grown(&self, current: &Stamp, probe: &mut Probe) -> bool {
         if self.entries.get() != current.entries.get() {
-            let (Some(old), Some(now)) = (self.entries(), current.entries()) else {
+            let Some(now) = current.entries() else {
                 return false;
             };
-            if !entries_grown(&old, &now, true) {
+            if !self
+                .entries_beside(&now)
+                .is_some_and(|old| entries_grown(&old, &now, true))
+            {
                 return false;
             }
         }
@@ -867,7 +920,10 @@ impl Baseline {
             let stamp = self.stamp.as_ref()?;
             let entries = stamp.entries()?;
             let reads: Vec<Entry> = reads.entries.values().cloned().collect();
-            Stamp::new(&entries, Some(&reads))
+            Some(Stamp {
+                members: stamp.members.clone(),
+                ..Stamp::new(&entries, Some(&reads))?
+            })
         })();
         Self {
             primary: self.primary,
@@ -978,6 +1034,9 @@ impl<T: Payload> Record<T> {
 #[derive(Default)]
 pub struct Dependencies {
     pub files: Vec<PathBuf>,
+    /// JSON files recorded like `files`, of which the read takes only the named top-level members:
+    /// one the harness rewrites for its other members changes nothing.
+    pub members: Vec<(PathBuf, &'static [&'static str])>,
     pub directories: Vec<PathBuf>,
     /// Append-only files the read consults whole, whose growth can revise what it emitted before:
     /// recorded like `files`, with a [`Prefix`] sample, so their growth keeps a resume mark usable
@@ -1207,11 +1266,13 @@ impl Probe {
         self.adapters.insert(r.harness, adapter);
         declared?;
         let Dependencies {
-            files,
+            mut files,
+            members,
             mut directories,
             resumable,
             growing,
         } = deps;
+        files.extend(members.into_iter().map(|(file, _)| file));
         let gains: Vec<PathBuf> = growing.iter().filter_map(|dir| absolute(dir)).collect();
         directories.extend(growing);
         let mut entries = BTreeMap::new();
@@ -1272,10 +1333,31 @@ impl Probe {
     /// come first: opening a database may touch its sidecars.
     pub fn snapshot_with_rows(&mut self, r: &SessionRef) -> Baseline {
         let rows = self.rows(r);
-        Baseline {
-            rows,
-            ..self.snapshot(r)
+        let mut before = self.snapshot(r);
+        if let Some(stamp) = &mut before.stamp {
+            stamp.members = self.members(r);
         }
+        Baseline { rows, ..before }
+    }
+
+    /// The [`Members`] of `r`'s declared files. Taken for a session that is read, not for each one
+    /// that is judged: it opens them.
+    fn members(&mut self, r: &SessionRef) -> Option<Box<serde_json::value::RawValue>> {
+        let mut deps = Dependencies::default();
+        let adapter = self.adapters.remove(&r.harness).flatten()?;
+        let declared = adapter.dependencies(r, self, &mut deps);
+        self.adapters.insert(r.harness, Some(adapter));
+        declared?;
+        let members: Vec<_> = deps
+            .members
+            .into_iter()
+            .filter_map(|(file, names)| {
+                Members::of(absolute(&file)?, names.iter().map(|name| (*name).to_owned()).collect())
+            })
+            .collect();
+        (!members.is_empty())
+            .then(|| serde_json::value::to_raw_value(&members).ok())
+            .flatten()
     }
 
     /// Capture the concrete adapter's append source while retaining its logical session key
@@ -1548,7 +1630,7 @@ fn admitted_with(
     // Directory enumeration is complete. Only metadata probes are needed for dynamic reads;
     // release path lists before parsing the captured inventory's owned paths.
     probe.directories.clear();
-    let (entries, reads) = (stamp.entries()?, stamp.reads()?);
+    let (entries, reads) = (stamp.entries_beside(&current)?, stamp.reads()?);
     let deps_ok = if grows.is_some() {
         entries_grown(&entries, &current, false)
     } else {
