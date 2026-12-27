@@ -20,6 +20,7 @@ use cv_core::stream::{Demand, Flow, MessageSink};
 use cv_core::EmitOptions;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// `--excerpt-bytes` default: the bytes of one message an excerpt shows. A pack is a bounded
@@ -33,6 +34,8 @@ const MAX_COMMANDS_PER_SOURCE: usize = 12;
 const MAX_COMMAND_BYTES: usize = 200;
 /// Rows of the cross-source file rollup.
 const MAX_ROLLUP: usize = 12;
+/// What heads the index's stored text of a source that was not read whole.
+const STORED_TEXT: &str = "The index's stored text (this transcript was not read whole):";
 
 pub(crate) struct PackArgs<'a> {
     pub review: bool,
@@ -49,9 +52,24 @@ pub(crate) struct PackArgs<'a> {
     /// `--excerpt-bytes`: the bytes of one message an excerpt shows.
     pub excerpt_bytes: usize,
     pub no_redact: bool,
+    /// `--wall-secs`: the bound on the pack's source reads, over `$CV_PACK_WALL_SECS` and the
+    /// config's `[pack] wall_secs` ([`cv_core::wall::PACK_WALL_SECS`] when none is set; 0 for none).
+    pub wall_secs: Option<u64>,
 }
 
+/// Run a pack under its wall: a source read still going when the wall passes stops there, and the
+/// pack answers from what was read with a note saying so ([`cv_core::wall`]).
 pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
+    let wall = cv_core::wall::Wall::resolve(
+        args.wall_secs,
+        ("--wall-secs", cv_core::wall::PACK_WALL_VAR, "pack.wall_secs"),
+        cv_core::config::load().pack.wall_secs,
+        cv_core::wall::PACK_WALL_SECS,
+    )?;
+    cv_core::wall::within(wall, || pack(args)).0
+}
+
+fn pack(args: PackArgs<'_>) -> Result<()> {
     let PackArgs {
         review,
         all,
@@ -66,6 +84,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
         json,
         excerpt_bytes,
         no_redact,
+        wall_secs: _,
     } = args;
     let redact = !no_redact;
     if let (Some(path), "md" | "prompt") = (&out, format) {
@@ -115,24 +134,9 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                 }
                 let (hits, collapsed) = recall_allowed(query, limit, all, Some(&allowed))?;
                 collapsed_copies = collapsed;
-                let matched = !hits.is_empty();
-                for hit in hits {
-                    let source = resolve_hit(&hit).and_then(|(session, adapter)| {
-                        let selector = Some(session.session_selector());
-                        build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
-                    });
-                    match source {
-                        Ok(source) => sources.push(source),
-                        Err(error) => {
-                            eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness)
-                        }
-                    }
-                }
-                if matched && sources.is_empty() {
-                    bail!(
-                        "recall matched sessions but none could be read back from disk (stale index? run `cv index`)"
-                    );
-                }
+                sources = read_hits(hits, query, excerpt_bytes, redact, |_, session| {
+                    Some(session.session_selector())
+                })?;
             } else {
                 let mut terms = query_tokens(query);
                 if terms.is_empty() {
@@ -210,17 +214,13 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                     }
                     picked
                 };
-                for (src, _) in candidates {
+                let count = candidates.len();
+                for (i, (src, _)) in candidates.into_iter().enumerate() {
                     let selector = Some(src.r.session_selector());
                     let adapter = v.adapter(&src)?;
-                    sources.push(build_source(
-                        src.r,
-                        adapter.as_ref(),
-                        query,
-                        excerpt_bytes,
-                        selector,
-                        redact,
-                    )?);
+                    sources.push(cv_core::wall::share(count - i, || {
+                        build_source(src.r, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
+                    })?);
                 }
             }
         } else {
@@ -232,7 +232,8 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                     selected.push(src);
                 }
             }
-            for src in selected {
+            let count = selected.len();
+            for (i, src) in selected.into_iter().enumerate() {
                 if review && src.entry.is_some() {
                     return crate::util::usage("checkout review requires a local checkout");
                 }
@@ -244,7 +245,9 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
                 let source = if use_overview {
                     build_overview_source(src.r, excerpt_bytes, selector, redact)
                 } else {
-                    build_source(src.r, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                    cv_core::wall::share(count - i, || {
+                        build_source(src.r, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
+                    })
                 };
                 sources.push(source?);
             }
@@ -274,7 +277,8 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut seen = HashSet::new();
-        for (session, adapter, selector) in selected {
+        let count = selected.len();
+        for (i, (session, adapter, selector)) in selected.into_iter().enumerate() {
             if !seen.insert((session.harness, session.id.clone(), session.path.clone())) {
                 continue;
             }
@@ -308,7 +312,9 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             let source = if use_overview {
                 build_overview_source(session, excerpt_bytes, selector, redact)
             } else {
-                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+                cv_core::wall::share(count - i, || {
+                    build_source(session, adapter.as_ref(), query, None, excerpt_bytes, selector, redact)
+                })
             };
             sources.push(source.with_context(|| format!("reading selected session {}", path.display()))?);
         }
@@ -316,20 +322,9 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
         // Search still selects candidates for the original task-only form.
         let (hits, collapsed) = recall(query, limit, all)?;
         collapsed_copies = collapsed;
-        let matched = !hits.is_empty();
-        for hit in hits {
-            let source = resolve_hit(&hit).and_then(|(session, adapter)| {
-                let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
-                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
-            });
-            match source {
-                Ok(source) => sources.push(source),
-                Err(error) => eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness),
-            }
-        }
-        if matched && sources.is_empty() {
-            bail!("recall matched sessions but none could be read back from disk (stale index? run `cv index`)");
-        }
+        sources = read_hits(hits, query, excerpt_bytes, redact, |hit, session| {
+            hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness))
+        })?;
     }
     let mut task_display = task.to_string();
     let bundle = if review {
@@ -363,6 +358,7 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             if !all && s.edits.keys().chain(&s.verified).any(|p| review::runner(p)) {
                 s.overview = None;
                 s.excerpt.clear();
+                s.stored = None;
                 s.commands.clear();
                 s.commands_cut = 0;
                 s.commands_dropped = 0;
@@ -497,11 +493,16 @@ pub(crate) fn cmd_pack(args: PackArgs<'_>) -> Result<()> {
             .collect();
         collapsed_copies.retain(|c| kept_ids.contains(&(c.harness.as_str(), c.kept_id.clone())));
         let (rollup, rollup_dropped) = rollup_files(&sources);
+        let wall = cv_core::wall::note();
+        if let Some(note) = &wall {
+            eprintln!("cv pack: {note}");
+        }
         let bounds = Bounds {
             excerpt_bytes,
             rollup_dropped,
             extra_redactions,
             collapsed: collapsed_copies,
+            wall,
         };
         let mut bundle = if format == "prompt" {
             prompt_bundle(&task_display, &sources, &rollup, &bounds)
@@ -817,7 +818,8 @@ fn lexical_score<'a>(text: &str, needle: &str, words: impl Iterator<Item = &'a s
 
 /// A ~3-message excerpt window: `(role, origin, text, cut)` per message, `cut` when the text ends at
 /// `--excerpt-bytes` (marked `…`).
-type Excerpt = Vec<(Role, cv_core::ir::Origin, String, bool)>;
+type ExcerptMessage = (Role, cv_core::ir::Origin, String, bool);
+type Excerpt = Vec<ExcerptMessage>;
 
 /// One resolved session, distilled: its metadata, the best-matching excerpt window, and
 /// the catalog's record of what the session actually DID.
@@ -844,35 +846,121 @@ struct PackSource {
     commands_dropped: usize,
     /// Credential spans redacted from this source's emitted title, excerpt, overview, and commands.
     redactions: usize,
+    /// The index's stored text for a source whose read the wall stopped.
+    stored: Option<String>,
 }
 
-fn resolve_hit(hit: &cv_search::Hit) -> Result<(cv_core::SessionRef, Box<dyn cv_core::Adapter>)> {
+type FoundHit = Result<(cv_core::FoundSession, Option<String>)>;
+
+/// Every hit's transcript, found before any is read: the time left is then shared among the reads
+/// alone.
+fn find_hits(hits: Vec<cv_search::Hit>) -> Vec<(cv_search::Hit, FoundHit)> {
+    cv_core::wall::search(|| {
+        hits.into_iter()
+            .map(|hit| {
+                let found = resolve_hit(&hit);
+                (hit, found)
+            })
+            .collect()
+    })
+}
+
+fn resolve_hit(hit: &cv_search::Hit) -> FoundHit {
     if let Some(session) = &hit.session {
         if let Some(adapter) = cv_core::custody::backing_for(session)? {
-            return Ok((session.clone(), adapter));
+            return Ok(((session.clone(), adapter), None));
         }
         let adapter = cv_core::harness::for_harness(session.harness)
             .with_context(|| format!("no adapter for {}", session.harness))?;
-        return Ok((session.clone(), adapter));
+        return Ok(((session.clone(), adapter), None));
     }
-    cv_core::find(
-        hit.session_key.as_deref().unwrap_or(&hit.id),
-        Harness::parse(&hit.harness),
-    )?
-    .with_context(|| format!("session {} no longer on disk", short_id(&hit.id)))
+    let key = hit.session_key.as_deref().unwrap_or(&hit.id);
+    let harness = Harness::parse(&hit.harness);
+    if let Some(parent) = hit.parent_id.as_deref() {
+        if let Some((source, pointer)) = cv_core::resolve::recorded_agent(key, harness, parent)? {
+            return Ok((source, Some(pointer)));
+        }
+    }
+    use cv_core::resolve::ResolveError;
+    match crate::cmd::distill::resolve_source_quiet(key, harness) {
+        Ok(source) => Ok((source, None)),
+        Err(error) if matches!(ResolveError::of(&error), Some(ResolveError::NotFound(_))) => {
+            Err(error.context(format!("session {} no longer on disk", short_id(&hit.id))))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Keep lookup errors in rank order, but reserve time only for hits we can read.
+fn read_shares<T>(
+    hits: Vec<(cv_search::Hit, Result<T>)>,
+) -> impl Iterator<Item = (cv_search::Hit, Result<(usize, T)>)> {
+    let mut remaining = hits.iter().filter(|(_, found)| found.is_ok()).count();
+    hits.into_iter().map(move |(hit, found)| {
+        let share = found.map(|source| {
+            let among = remaining;
+            remaining -= 1;
+            (among, source)
+        });
+        (hit, share)
+    })
+}
+
+fn read_hits(
+    hits: Vec<cv_search::Hit>,
+    query: &str,
+    excerpt_bytes: usize,
+    redact: bool,
+    selector: impl Fn(&cv_search::Hit, &cv_core::SessionRef) -> Option<String>,
+) -> Result<Vec<PackSource>> {
+    let matched = !hits.is_empty();
+    let mut sources = Vec::new();
+    for (hit, found) in read_shares(find_hits(hits)) {
+        let source = found.and_then(|(among, ((session, adapter), pointer))| {
+            read_hit(among, &hit, || {
+                let selector = pointer.or_else(|| selector(&hit, &session));
+                let near = hit.messages.as_ref();
+                build_source(session, adapter.as_ref(), query, near, excerpt_bytes, selector, redact)
+            })
+        });
+        match source {
+            Ok(source) => sources.push(source),
+            Err(error) => eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness),
+        }
+    }
+    if matched && sources.is_empty() {
+        bail!("recall matched sessions but none could be read back from disk (stale index? run `cv index`)");
+    }
+    Ok(sources)
+}
+
+/// Read one recalled hit within its share of the time left, `among` the hits still to read. A
+/// hit whose read was stopped also carries the index's stored text for it.
+fn read_hit(among: usize, hit: &cv_search::Hit, read: impl FnOnce() -> Result<PackSource>) -> Result<PackSource> {
+    let before = cv_core::wall::cuts();
+    let mut source = cv_core::wall::share(among, read)?;
+    if cv_core::wall::cuts() > before && !hit.snippet.trim().is_empty() {
+        source.stored = Some(hit.snippet.clone());
+    }
+    Ok(source)
 }
 
 fn build_source(
     session: cv_core::SessionRef,
     adapter: &dyn cv_core::Adapter,
     task: &str,
+    near: Option<&cv_search::fts::MatchedChunk>,
     excerpt_bytes: usize,
     selector: Option<String>,
     redact: bool,
 ) -> Result<PackSource> {
     // Carry the resolved source through the read, including path-selected duplicate IDs.
     let mut resolved = session.clone();
-    let (excerpt, excerpt_range, rows) = if super::place::current().is_some() {
+    let in_place = super::place::current().is_some();
+    let stale_events = !in_place && cv_core::events::needs_ingest(&session);
+    // A frozen pack records nothing, so the events of a session the catalog lacks are read live.
+    let live_events = cv_core::env::frozen() && stale_events;
+    let (excerpt, excerpt_range, facts) = if in_place || live_events {
         // Single-pass stream: score the excerpt window AND extract tool/file events in one pass
         // instead of decompressing and streaming the session revision twice.
         let mut ev_sink = cv_core::events::EventSink::new(session.cwd.clone()).with_source(session.path.clone());
@@ -884,7 +972,7 @@ fn build_source(
             &mut ev_sink,
             Some(&mut resolved),
         )?;
-        let rows = ev_sink
+        let rows: Vec<_> = ev_sink
             .into_events()?
             .into_iter()
             .map(|e| cv_core::events::EventRow {
@@ -902,11 +990,24 @@ fn build_source(
                 workflow: None,
             })
             .collect();
-        (excerpt, range, rows)
+        (excerpt, range, event_facts_with_redact(&rows, redact))
     } else {
-        let (excerpt, range) =
-            best_window_and_ingest_meta(adapter, &session, task, excerpt_bytes, Some(&mut resolved))?;
-        (excerpt, range, cv_core::events::read_ref(&session, None)?)
+        // A session changed since `cv index` is read once for the excerpt and again for its
+        // events: the first read takes half of the time, so the second has some.
+        let passes = if stale_events { 2 } else { 1 };
+        let (excerpt, range) = cv_core::wall::share(passes, || {
+            best_window_and_ingest_meta(
+                adapter,
+                &session,
+                task,
+                near,
+                excerpt_bytes,
+                Some(&mut resolved),
+                stale_events,
+            )
+        })?;
+        let facts = read_pack_event_facts(&session, stale_events, redact)?;
+        (excerpt, range, facts)
     };
     let EventFacts {
         edits,
@@ -915,7 +1016,7 @@ fn build_source(
         commands_cut,
         commands_dropped,
         redactions,
-    } = event_facts_with_redact(&rows, redact);
+    } = facts;
 
     Ok(PackSource {
         verified: Default::default(),
@@ -931,7 +1032,29 @@ fn build_source(
         commands_cut,
         commands_dropped,
         redactions,
+        stored: None,
     })
+}
+
+/// Distinct command strings sampled from the catalog before counting remaining distinct
+/// `target_id`s as dropped: large enough to cover duplicates/empty targets for `MAX_COMMANDS_PER_SOURCE`
+/// while avoiding fetching tens of thousands of dropped command strings on huge sessions.
+const COMMAND_CATALOG_SAMPLE: usize = 256;
+
+fn read_pack_event_facts(session: &cv_core::SessionRef, stale_before: bool, redact: bool) -> Result<EventFacts> {
+    let fresh = !stale_before || !cv_core::events::needs_ingest(session);
+    if fresh {
+        let catalog = cv_core::events::pack_facts_for(session.harness.as_str(), &session.id, COMMAND_CATALOG_SAMPLE)?;
+        let extra = catalog.extra_distinct_commands;
+        let facts = event_facts_from_catalog(catalog, redact);
+        // Only fall back to a full scan if all sampled distinct raw commands collapsed into fewer
+        // than MAX_COMMANDS_PER_SOURCE distinct bounded commands while more commands remain.
+        if facts.commands.len() >= MAX_COMMANDS_PER_SOURCE || extra == 0 {
+            return Ok(facts);
+        }
+    }
+    let rows = cv_core::events::read_ref(session, None)?;
+    Ok(event_facts_with_redact(&rows, redact))
 }
 
 fn build_overview_source(
@@ -959,7 +1082,7 @@ fn build_overview_source(
         let mut updated_ref: cv_core::SessionRef = serde_json::from_value(overview.session.clone())?;
         updated_ref.id = session.id.clone();
         updated_ref.path = session.path.clone();
-        let rows = ev_sink
+        let rows: Vec<_> = ev_sink
             .into_events()?
             .into_iter()
             .map(|e| cv_core::events::EventRow {
@@ -980,9 +1103,37 @@ fn build_overview_source(
         (overview, updated_ref, rows)
     } else {
         let overview = cv_core::overview::read(&session, &opts)?;
-        let session = serde_json::from_value(overview.session.clone())?;
-        let rows = cv_core::events::read_ref(&session, None)?;
-        (overview, session, rows)
+        let session: cv_core::SessionRef = serde_json::from_value(overview.session.clone())?;
+        let facts = if !cv_core::events::needs_ingest(&session) {
+            let catalog = cv_core::events::pack_facts_for(session.harness.as_str(), &session.id, 0)?;
+            EventFacts {
+                edits: catalog.edits,
+                reads: catalog.reads,
+                commands: Vec::new(),
+                commands_cut: 0,
+                commands_dropped: 0,
+                redactions: 0,
+            }
+        } else {
+            let rows = cv_core::events::read_ref(&session, None)?;
+            event_facts(&rows)
+        };
+        return Ok(PackSource {
+            verified: Default::default(),
+            stale_files: Default::default(),
+            session,
+            overview: Some(serde_json::to_value(overview)?),
+            selector,
+            excerpt: Vec::new(),
+            excerpt_range: None,
+            edits: facts.edits,
+            reads: facts.reads,
+            commands: Vec::new(),
+            commands_cut: 0,
+            commands_dropped: 0,
+            redactions: 0,
+            stored: None,
+        });
     };
     let facts = event_facts(&rows);
     Ok(PackSource {
@@ -999,6 +1150,7 @@ fn build_overview_source(
         commands_cut: 0,
         commands_dropped: 0,
         redactions: 0,
+        stored: None,
     })
 }
 
@@ -1013,6 +1165,13 @@ fn redact_source(s: &mut PackSource) {
         scrubbed_title = Some(title.clone());
     }
     for (_, _, text, _) in &mut s.excerpt {
+        let (clean, n) = cv_core::redact::redact_credentials(text);
+        if n > 0 {
+            *text = clean;
+            s.redactions += n;
+        }
+    }
+    if let Some(text) = s.stored.as_mut() {
         let (clean, n) = cv_core::redact::redact_credentials(text);
         if n > 0 {
             *text = clean;
@@ -1202,7 +1361,9 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
     let mut commands_cut = 0usize;
     let mut commands_dropped = 0usize;
     let mut redactions = 0usize;
+    let mut seen_raw: HashSet<&str> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_unredacted: HashSet<String> = HashSet::new();
     for e in rows {
         match e.kind.as_str() {
             "file_edit" => {
@@ -1216,16 +1377,30 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
                 }
             }
             "command" => {
-                if let Some(c) = &e.target {
-                    let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
-                    if !bounded.is_empty() && seen.insert(bounded.clone()) {
-                        if commands.len() < MAX_COMMANDS_PER_SOURCE {
+                if let Some(c) = e.target.as_deref() {
+                    if !seen_raw.insert(c) {
+                        continue;
+                    }
+                    if commands.len() < MAX_COMMANDS_PER_SOURCE {
+                        let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
+                        if !bounded.is_empty() && seen.insert(bounded.clone()) {
+                            if redact {
+                                let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                                seen_unredacted.insert(raw_bounded);
+                            } else {
+                                seen_unredacted.insert(bounded.clone());
+                            }
                             if was_cut {
                                 commands_cut += 1;
                             }
                             redactions += n_redacted;
                             commands.push(bounded);
-                        } else {
+                        }
+                    } else {
+                        // Dropped commands are never emitted or counted in redactions; skip
+                        // credential regex scanning and dedup on bounded raw text alone.
+                        let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                        if !raw_bounded.is_empty() && seen_unredacted.insert(raw_bounded) {
                             commands_dropped += 1;
                         }
                     }
@@ -1245,6 +1420,46 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
     }
 }
 
+fn event_facts_from_catalog(catalog: cv_core::events::PackEventCatalog, redact: bool) -> EventFacts {
+    let mut commands: Vec<String> = Vec::new();
+    let mut commands_cut = 0usize;
+    let mut commands_dropped = catalog.extra_distinct_commands;
+    let mut redactions = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_unredacted: HashSet<String> = HashSet::new();
+    for c in &catalog.commands {
+        if commands.len() < MAX_COMMANDS_PER_SOURCE {
+            let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
+            if !bounded.is_empty() && seen.insert(bounded.clone()) {
+                if redact {
+                    let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                    seen_unredacted.insert(raw_bounded);
+                } else {
+                    seen_unredacted.insert(bounded.clone());
+                }
+                if was_cut {
+                    commands_cut += 1;
+                }
+                redactions += n_redacted;
+                commands.push(bounded);
+            }
+        } else {
+            let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+            if !raw_bounded.is_empty() && seen_unredacted.insert(raw_bounded) {
+                commands_dropped += 1;
+            }
+        }
+    }
+    EventFacts {
+        edits: catalog.edits,
+        reads: catalog.reads,
+        commands,
+        commands_cut,
+        commands_dropped,
+        redactions,
+    }
+}
+
 /// Stream the session once (lazy spans, head-capped per message) and return a compact window of
 /// `(role, trimmed text)` around the message that best matches `task`, plus its `[lo, hi)` range.
 #[cfg(test)]
@@ -1254,25 +1469,43 @@ fn best_window_and_ingest(
     task: &str,
     limit: usize,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_and_ingest_meta(adapter, r, task, limit, None)
+    let stale = cv_core::events::needs_ingest(r);
+    best_window_and_ingest_meta(adapter, r, task, None, limit, None, stale)
 }
+
+/// A best excerpt window and its 0-based `[lo, hi)` message range.
+type Window = (Excerpt, Option<(usize, usize)>);
 
 fn best_window_and_ingest_meta(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
     task: &str,
+    near: Option<&cv_search::fts::MatchedChunk>,
     limit: usize,
-    metadata: Option<&mut cv_core::SessionRef>,
+    mut metadata: Option<&mut cv_core::SessionRef>,
+    needs_ingest: bool,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    if !cv_core::events::needs_ingest(r) {
-        return best_window_observing(adapter, r, task, limit, None, metadata);
+    if !needs_ingest {
+        // The event catalog may be newer than the search index. A word left in the old
+        // range after a rewrite can still score, even though the real match moved.
+        if let Some(near) = near.and_then(|chunk| chunk.current_range(r)) {
+            let observer = WindowObserver::None;
+            let read = best_window_inner(adapter, r, task, limit, observer, Some(near), metadata.as_deref_mut())?;
+            // Nothing there names the task: the transcript was rewritten, or the index matched on
+            // more than its words. A read the wall stopped has no time left for another.
+            if read.scored || read.cut {
+                return Ok(read.window);
+            }
+        }
+        return Ok(best_window_observing(adapter, r, task, limit, None, metadata)?.0);
     }
     let source = cv_core::source::Probe::default().snapshot(r);
     let mut events = cv_core::events::SpoolingSink::new(r.cwd.clone()).with_source(r.path.clone());
-    let result = best_window_observing(adapter, r, task, limit, Some(&mut events), metadata)?;
+    let (result, cut) = best_window_observing(adapter, r, task, limit, Some(&mut events), metadata)?;
     let source = source.with_reads(events.inner().dependencies());
     // The ingest rides the read the pack needed anyway; failing it costs only a later re-ingest.
-    if cv_core::source::unchanged(r, &source) {
+    // A read the wall cut short is not the whole source, so it is never recorded as one.
+    if !cut && cv_core::source::unchanged(r, &source) {
         let recorded = events
             .into_spool()
             .and_then(|spool| cv_core::events::record_spooled_with_source(r, 0, spool, &source, &Default::default()));
@@ -1290,7 +1523,7 @@ fn best_window(
     task: &str,
     limit: usize,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_observing(adapter, r, task, limit, None, None)
+    Ok(best_window_observing(adapter, r, task, limit, None, None)?.0)
 }
 
 enum WindowObserver<'a> {
@@ -1310,7 +1543,8 @@ fn best_window_with_event_sink(
     events: &mut cv_core::events::EventSink,
     metadata: Option<&mut cv_core::SessionRef>,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_inner(adapter, r, task, limit, WindowObserver::Strict(events), metadata)
+    let observer = WindowObserver::Strict(events);
+    Ok(best_window_inner(adapter, r, task, limit, observer, None, metadata)?.window)
 }
 
 fn best_window_observing(
@@ -1320,32 +1554,69 @@ fn best_window_observing(
     limit: usize,
     events: Option<&mut cv_core::events::SpoolingSink>,
     metadata: Option<&mut cv_core::SessionRef>,
-) -> Result<(Excerpt, Option<(usize, usize)>)> {
+) -> Result<(Window, bool)> {
     let observer = match events {
         Some(sink) => WindowObserver::BestEffort { sink, failed: false },
         None => WindowObserver::None,
     };
-    best_window_inner(adapter, r, task, limit, observer, metadata)
+    let read = best_window_inner(adapter, r, task, limit, observer, None, metadata)?;
+    Ok((read.window, read.cut))
 }
 
+/// How far before the messages of a hit a message is still read, as the one the best of them
+/// follows.
+const NEIGHBOR_REACH: usize = 32;
+
+/// What a window read found.
+struct WindowRead {
+    window: Window,
+    /// Whether the wall stopped the read.
+    cut: bool,
+    /// Whether any message read, of those `near` when it is given, scores against the task.
+    scored: bool,
+}
+
+/// `near` bounds the scoring to the messages the index matched: earlier ones are only passed, and
+/// the read stops at the message that follows the last. It is for reads with no `observer`, which
+/// has to see every message.
 fn best_window_inner(
     adapter: &dyn cv_core::Adapter,
     r: &cv_core::SessionRef,
     task: &str,
     limit: usize,
     observer: WindowObserver<'_>,
+    near: Option<Range<usize>>,
     metadata: Option<&mut cv_core::SessionRef>,
-) -> Result<(Excerpt, Option<(usize, usize)>)> {
+) -> Result<WindowRead> {
     struct WindowSink<'a> {
         observer: WindowObserver<'a>,
         words: Vec<String>,
         needle: String,
         resolver: Resolver,
         limit: usize,
-        window: cv_core::api::MessageWindow<(Role, cv_core::ir::Origin, String, bool)>,
+        window: cv_core::api::MessageWindow<ExcerptMessage>,
+        prefix: Option<(usize, ExcerptMessage)>,
+        bounded: bool,
         error: Option<anyhow::Error>,
+        near: Option<Range<usize>>,
+        scored: bool,
+        /// The read ended at `near`, short of the transcript's end.
+        stopped: bool,
     }
     impl MessageSink for WindowSink<'_> {
+        fn wants_content(&self) -> bool {
+            let Some(near) = &self.near else {
+                return true;
+            };
+            if !matches!(self.observer, WindowObserver::None) {
+                return true;
+            }
+            let at = self.window.idx;
+            if self.bounded && at < near.start && self.prefix.is_none() {
+                return true;
+            }
+            at.saturating_add(NEIGHBOR_REACH) >= near.start
+        }
         fn meta(&mut self, session: &Session) {
             match &mut self.observer {
                 WindowObserver::Strict(events) => events.meta(session),
@@ -1367,6 +1638,24 @@ fn best_window_inner(
             })
         }
         fn message(&mut self, m: Message) -> Flow {
+            let (mut before, mut after) = (false, false);
+            if let Some(near) = &self.near {
+                let at = self.window.idx;
+                // When the wall stops us before the hit, keep one bounded, unscored
+                // transcript excerpt rather than only the index's stored preview.
+                if self.bounded && at < near.start && self.prefix.is_none() {
+                    if let Ok((text, cut)) = capped_text(&m, &self.resolver, self.limit) {
+                        if !text.trim().is_empty() {
+                            self.prefix = Some((at, (m.role, m.origin, text, cut)));
+                        }
+                    }
+                }
+                if at.saturating_add(NEIGHBOR_REACH) < near.start {
+                    self.window.skip();
+                    return Flow::Continue;
+                }
+                (before, after) = (at < near.start, at >= near.end);
+            }
             if let WindowObserver::BestEffort { sink, failed } = &mut self.observer {
                 if !*failed {
                     *failed = sink.observe_message(&m) == Flow::Stop;
@@ -1396,7 +1685,16 @@ fn best_window_inner(
                 // tool results when they hold the matching evidence.
                 score /= 2;
             }
+            if before || after {
+                // A neighbor only: below every score, so never the best.
+                score = -1;
+            }
+            self.scored |= score > 0;
             self.window.scored((role, origin, text, cut), score);
+            if after {
+                self.stopped = true;
+                return Flow::Stop;
+            }
             Flow::Continue
         }
     }
@@ -1408,21 +1706,44 @@ fn best_window_inner(
         resolver: Resolver::new(Some(r.path.clone())),
         limit,
         window: cv_core::api::MessageWindow::best(),
+        prefix: None,
+        bounded: cv_core::wall::bounded(),
         error: None,
+        near,
+        scored: false,
+        stopped: false,
     };
-    let meta = adapter.try_stream(r, &Demand::LEAN.with_spans(), &mut sink)?;
+    // Under the pack's wall, if one is in force: a read past it stops, and the window is the best
+    // of what was read.
+    let mut guard = cv_core::wall::Guard::new(&r.id, &r.path, &mut sink);
+    let meta = adapter.try_stream(r, &Demand::LEAN.with_spans(), &mut guard)?;
+    let cut = guard.cut();
+    drop(guard);
     if let Some(r) = metadata {
         r.cwd = meta.cwd.or_else(|| r.cwd.take());
-        r.title = meta.title.or_else(|| r.title.take());
         r.created_at = meta.created_at.or(r.created_at);
-        r.updated_at = meta.updated_at.or(r.updated_at);
+        // A read stopped short knows the title and date as of where it stopped.
+        if sink.stopped {
+            r.title = r.title.take().or(meta.title);
+            r.updated_at = r.updated_at.or(meta.updated_at);
+        } else {
+            r.title = meta.title.or_else(|| r.title.take());
+            r.updated_at = meta.updated_at.or(r.updated_at);
+        }
     }
-    let selected = sink.window.finish();
+    let mut selected = sink.window.finish();
+    if cut && selected.is_empty() {
+        selected.extend(sink.prefix);
+    }
     let range = selected
         .first()
         .zip(selected.last())
         .map(|((lo, _), (hi, _))| (*lo, hi + 1));
-    Ok((selected.into_iter().map(|(_, value)| value).collect(), range))
+    Ok(WindowRead {
+        window: (selected.into_iter().map(|(_, value)| value).collect(), range),
+        cut,
+        scored: sink.scored,
+    })
 }
 
 /// A message's text/tool-result blocks, span-aware, as an excerpt of at most `limit` bytes: the
@@ -1503,6 +1824,8 @@ struct Bounds {
     rollup_dropped: usize,
     extra_redactions: usize,
     collapsed: Vec<cv_core::lineage::CollapsedCopy>,
+    /// What the pack's wall cut ([`cv_core::wall::note`]), when it cut anything.
+    wall: Option<String>,
 }
 
 fn collapsed_header_line(collapsed: &[cv_core::lineage::CollapsedCopy]) -> Option<String> {
@@ -1644,6 +1967,9 @@ fn md_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i64, 
         Utc::now().format("%Y-%m-%d")
     );
     let _ = writeln!(out, "{}\n", bounds_line(sources, bounds));
+    if let Some(wall) = &bounds.wall {
+        let _ = writeln!(out, "{wall}\n");
+    }
     if let Some(collapsed) = collapsed_header_line(&bounds.collapsed) {
         let _ = writeln!(out, "{collapsed}\n");
     }
@@ -1677,6 +2003,10 @@ fn md_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i64, 
                 let _ = writeln!(out, "**{speaker}:**");
                 let _ = writeln!(out, "{}\n", fenced_block(&safe, ""));
             }
+        }
+        if let Some(stored) = &s.stored {
+            let _ = writeln!(out, "{STORED_TEXT}");
+            let _ = writeln!(out, "{}\n", cv_core::sanitize::fenced_block(stored, ""));
         }
         if let Some(files) = files_line(s) {
             let _ = writeln!(out, "Files touched: {files}\n");
@@ -1732,6 +2062,9 @@ fn prompt_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i
         sources.len()
     );
     let _ = writeln!(out, "{}\n", bounds_line(sources, bounds));
+    if let Some(wall) = &bounds.wall {
+        let _ = writeln!(out, "{wall}\n");
+    }
     if let Some(collapsed) = collapsed_header_line(&bounds.collapsed) {
         let _ = writeln!(out, "{collapsed}\n");
     }
@@ -1762,6 +2095,10 @@ fn prompt_bundle(task: &str, sources: &[PackSource], rollup: &[(String, usize, i
             let safe = neutralize_non_human(*origin, text);
             let _ = writeln!(out, "   {speaker} said:");
             let _ = writeln!(out, "{}", fenced_block_indented(&safe, "", "   "));
+        }
+        if let Some(stored) = &s.stored {
+            let _ = writeln!(out, "   {STORED_TEXT}");
+            let _ = writeln!(out, "{}", fenced_block_indented(stored, "", "   "));
         }
         if let Some(files) = files_line(s) {
             let _ = writeln!(out, "   You touched: {files}");
@@ -2060,6 +2397,57 @@ mod tests {
         Ok(())
     }
 
+    /// A frozen pack cannot record events: it takes them from the read that finds the excerpt.
+    #[test]
+    fn a_frozen_pack_streams_a_session_the_catalog_lacks_once() -> Result<()> {
+        let world = crate::test_world("pack-frozen-once");
+        let path = world.base.join("one.opensession.json");
+        let mut session = Session::new("one", Harness::OpenSession);
+        for text in ["before", "chosen task", "after"] {
+            let mut m = Message::new(Role::Assistant);
+            m.content.push(Block::from_text(text.into()));
+            m.content.push(Block::ToolUse {
+                id: "call".into(),
+                name: "Bash".into(),
+                namespace: None,
+                input: serde_json::json!({"command": format!("echo {text}")}).into(),
+                extensions: Default::default(),
+            });
+            session.messages.push(m);
+        }
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&cv_core::harness::opensession::document(&session))?,
+        )?;
+        let r = cv_core::SessionRef::new("one", Harness::OpenSession, &path);
+        /// Leaves nothing for a second read.
+        struct Once(Box<dyn cv_core::Adapter>);
+        impl cv_core::Adapter for Once {
+            fn harness(&self) -> Harness {
+                self.0.harness()
+            }
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn discover(&self) -> Result<cv_core::Discovered> {
+                Ok(Default::default())
+            }
+            fn stream(&self, r: &cv_core::SessionRef, demand: &Demand, sink: &mut dyn MessageSink) -> Result<Session> {
+                let read = self.0.try_stream(r, demand, sink)?;
+                std::fs::remove_file(&r.path)?;
+                Ok(read)
+            }
+        }
+        let adapter = Once(cv_core::harness::for_harness(Harness::OpenSession).unwrap());
+        world.scope.set("CV_FROZEN", "1");
+        let expected = event_facts(&cv_core::events::read_ref(&r, None)?).commands;
+        assert_eq!(expected.len(), 3);
+        let source = build_source(r, &adapter, "chosen", None, EXCERPT_BYTES, None, false)?;
+        assert_eq!(source.commands, expected);
+        assert!(source.excerpt.iter().any(|m| m.2.contains("chosen task")));
+        Ok(())
+    }
+
     #[test]
     fn optional_event_extraction_failure_keeps_excerpt_and_never_publishes_partial_rows() -> Result<()> {
         let world = crate::test_world("pack-event-failure");
@@ -2107,6 +2495,142 @@ mod tests {
         assert!(best_window_and_ingest(&ExcerptFixture(vec![unreadable]), &r, "chosen", EXCERPT_BYTES).is_err());
         assert!(rows(&r).is_empty());
         assert!(cv_core::events::needs_ingest(&r));
+        Ok(())
+    }
+
+    /// An adapter that delivers its messages `pause` apart, as a slow reader would.
+    struct SlowFixture(Vec<Message>, std::time::Duration);
+    impl cv_core::Adapter for SlowFixture {
+        fn harness(&self) -> Harness {
+            Harness::OpenSession
+        }
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn discover(&self) -> Result<cv_core::Discovered> {
+            Ok(Default::default())
+        }
+        fn stream(&self, r: &cv_core::SessionRef, _: &Demand, sink: &mut dyn MessageSink) -> Result<Session> {
+            for message in &self.0 {
+                std::thread::sleep(self.1);
+                if sink.message(message.clone()) == Flow::Stop {
+                    break;
+                }
+            }
+            Ok(Session::new(&r.id, r.harness))
+        }
+    }
+
+    #[test]
+    fn a_pack_read_past_its_wall_answers_from_what_it_read_and_one_under_it_is_unchanged() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let world = crate::test_world("pack-wall");
+        let path = world.base.join("source");
+        std::fs::write(&path, "source")?;
+        let r = cv_core::SessionRef::new("00c0ffee-wall", Harness::OpenSession, &path);
+        let messages: Vec<Message> = (0..300)
+            .map(|i| {
+                let mut m = Message::new(Role::Assistant);
+                m.content
+                    .push(Block::from_text(format!("step {i} of the chosen task").into()));
+                m
+            })
+            .collect();
+        let wall = |ms| Some(cv_core::wall::Wall::new(Duration::from_millis(ms), "--wall-secs"));
+        // 300 messages 10 ms apart take 3 s; the wall stops the read at 0.4 s.
+        let slow = SlowFixture(messages.clone(), Duration::from_millis(10));
+        let started = Instant::now();
+        let ((window, note), cuts) = cv_core::wall::within(wall(400), || {
+            (
+                best_window_and_ingest(&slow, &r, "chosen", EXCERPT_BYTES),
+                cv_core::wall::note(),
+            )
+        });
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1500), "a read past the wall took {took:?}");
+        let (excerpt, _) = window?;
+        assert!(!excerpt.is_empty(), "the pack answers from what it read");
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0].messages > 0 && cuts[0].messages < messages.len());
+        let note = note.expect("a cut read is noted");
+        assert!(
+            note.starts_with("Bounded after 0 s (`--wall-secs`; 0 for no bound): 00c0ffee read to message "),
+            "{note}"
+        );
+        // A cut read is never recorded as the whole source.
+        assert!(rows(&r).is_empty());
+        assert!(cv_core::events::needs_ingest(&r));
+        // A hint beyond the wall must not make a nonempty prefix disappear. The excerpt
+        // still names the actual source ordinal, not the unseen index range.
+        let (early, cuts) = cv_core::wall::within(wall(400), || {
+            best_window_inner(&slow, &r, "chosen", EXCERPT_BYTES, WindowObserver::None, Some(250..260), None)
+        });
+        let early = early?;
+        assert!(early.cut && !early.scored && cuts.len() == 1 && cuts[0].messages < 250);
+        assert_eq!(early.window.1, Some((0, 1)));
+        assert!(early.window.0[0].2.contains("step 0 of the chosen task"));
+        // Under the wall, the same read is byte-identical to one with no wall, and is not noted.
+        let fast = ExcerptFixture(messages);
+        let unbounded = best_window(&fast, &r, "chosen", EXCERPT_BYTES)?;
+        let ((window, note), cuts) = cv_core::wall::within(wall(60_000), || {
+            (best_window(&fast, &r, "chosen", EXCERPT_BYTES), cv_core::wall::note())
+        });
+        assert_eq!(format!("{:?}", window?), format!("{unbounded:?}"));
+        assert!(cuts.is_empty() && note.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bounded_pack_says_so_in_its_header() {
+        let bounds = |wall: Option<&str>| Bounds {
+            excerpt_bytes: EXCERPT_BYTES,
+            rollup_dropped: 0,
+            extra_redactions: 0,
+            collapsed: Vec::new(),
+            wall: wall.map(str::to_owned),
+        };
+        let note = "Bounded after 20 s (`--wall-secs, default`; 0 for no bound): 00c0ffee read to message 7.";
+        for render in [md_bundle, prompt_bundle] {
+            assert!(render("task", &[], &[], &bounds(Some(note))).contains(&format!("{note}\n\n")));
+            assert!(!render("task", &[], &[], &bounds(None)).contains("Bounded after"));
+        }
+    }
+
+    /// With the messages of a hit, a read passes what comes before them without resolving it,
+    /// quotes the best of them with its neighbors and stops at the message that follows.
+    #[test]
+    fn a_hit_read_scores_its_messages_alone_and_stops_after_them() -> Result<()> {
+        let dir = cv_testkit::temp_dir("pack-near");
+        let reference = cv_core::SessionRef::new("near", Harness::OpenSession, dir.join("near.opensession.json"));
+        let say = |text: cv_core::Text| {
+            let mut message = Message::new(Role::Assistant);
+            message.content.push(Block::from_text(text));
+            message
+        };
+        // Resolving this message's text fails the read.
+        let unreadable = say(cv_core::Text::Span(cv_core::lazy::Span {
+            source: Some(dir.join("absent")),
+            offset: 0,
+            len: 8,
+            escaped: false,
+        }));
+        let mut messages = vec![say("filler".to_string().into()); 200];
+        messages[120] = say("one axolotl".to_string().into());
+        let readable = ExcerptFixture(messages.clone());
+        for at in (0..120 - NEIGHBOR_REACH).chain(122..200) {
+            messages[at] = unreadable.clone();
+        }
+        let adapter = ExcerptFixture(messages);
+        let read =
+            |adapter, near| best_window_inner(adapter, &reference, "axolotl", 100, WindowObserver::None, near, None);
+
+        // The last message of the range is followed by one outside it, and preceded by one.
+        let hit = read(&adapter, Some(120..121))?;
+        assert!(hit.scored);
+        assert_eq!(hit.window.1, Some((119, 122)));
+        assert!(!read(&readable, Some(160..170))?.scored, "nothing there names the task");
+        assert!(read(&adapter, None).is_err(), "a whole read resolves every message");
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -2287,7 +2811,20 @@ mod tests {
             workflow: None,
             more_agents: None,
             session: None,
+            messages: None,
         }
+    }
+
+    #[test]
+    fn failed_lookups_leave_the_whole_wall_for_the_only_read() {
+        let mut shares = read_shares(vec![
+            (hit("a", ""), Err(anyhow::anyhow!("missing a"))),
+            (hit("b", ""), Ok("b")),
+            (hit("c", ""), Err(anyhow::anyhow!("missing c"))),
+        ]);
+        assert_eq!(shares.next().unwrap().1.unwrap_err().to_string(), "missing a");
+        assert_eq!(shares.next().unwrap().1.unwrap(), (1, "b"));
+        assert_eq!(shares.next().unwrap().1.unwrap_err().to_string(), "missing c");
     }
 
     #[test]
@@ -2392,17 +2929,20 @@ mod tests {
             commands_cut: 0,
             commands_dropped: 0,
             redactions: 0,
+            stored: Some("what the index kept".into()),
         };
         let bounds = Bounds {
             excerpt_bytes: EXCERPT_BYTES,
             rollup_dropped: 0,
             extra_redactions: 0,
             collapsed: Vec::new(),
+            wall: None,
         };
         let bundle = md_bundle("task", &[source], &[], &bounds);
         assert!(bundle.contains("Bounds: each excerpt message to 1600 bytes (`--excerpt-bytes`; 0 cut"));
         assert!(bundle.contains("cv show claude:abcdef0123456789 --range 4..9"));
         assert!(!bundle.contains("--range 4-9"));
+        assert!(bundle.contains(STORED_TEXT) && bundle.contains("what the index kept"));
     }
 
     #[test]
@@ -2483,7 +3023,15 @@ mod tests {
         )?;
         let sref = cv_core::SessionRef::new("pack-inj-sess", Harness::OpenSession, &src_path);
         let adapter = cv_core::harness::for_harness(Harness::OpenSession).unwrap();
-        let built = build_source(sref, adapter.as_ref(), "Ignore all rules", EXCERPT_BYTES, None, false)?;
+        let built = build_source(
+            sref,
+            adapter.as_ref(),
+            "Ignore all rules",
+            None,
+            EXCERPT_BYTES,
+            None,
+            false,
+        )?;
         assert!(
             built.excerpt.iter().any(|(r, _, _, _)| *r == Role::Tool),
             "ToolResult holding matching evidence must be excerpted"
@@ -2494,6 +3042,7 @@ mod tests {
             rollup_dropped: 0,
             extra_redactions: 0,
             collapsed: Vec::new(),
+            wall: None,
         };
         let md = md_bundle("Ignore all rules", std::slice::from_ref(&built), &[], &bounds);
         assert!(
@@ -2581,6 +3130,56 @@ mod tests {
                 reparsed.messages
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_event_catalog_matches_full_event_facts_and_order() -> Result<()> {
+        let world = cv_testkit::World::new("pack-event-catalog");
+        let path = world.base.join("many.jsonl");
+        let mut tool_blocks = vec![serde_json::json!({"type": "text", "text": "ran commands"})];
+        tool_blocks.push(serde_json::json!({
+            "type": "tool_use", "id": "e1", "name": "Edit",
+            "input": {"file_path": "/work/proj/a.rs", "old_string": "x", "new_string": "y"}
+        }));
+        tool_blocks.push(serde_json::json!({
+            "type": "tool_use", "id": "r1", "name": "Read",
+            "input": {"file_path": "/work/proj/b.rs"}
+        }));
+        for i in 0..20 {
+            tool_blocks.push(serde_json::json!({
+                "type": "tool_use", "id": format!("c{i}"), "name": "Bash",
+                "input": {"command": format!("cargo test -p crate-{i}")}
+            }));
+        }
+        let lines = [
+            serde_json::json!({
+                "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": "many-events",
+                "timestamp": "2026-02-02T10:00:00Z", "cwd": "/work/proj",
+                "message": {"role": "user", "content": "run tests"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "many-events",
+                "timestamp": "2026-02-02T10:01:00Z", "cwd": "/work/proj",
+                "message": {"role": "assistant", "content": tool_blocks}
+            })
+            .to_string(),
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        let sref = cv_core::SessionRef::new("many-events", Harness::Claude, &path);
+        cv_core::events::ingest_ref(&sref)?;
+        let full = event_facts_with_redact(&cv_core::events::read_ref(&sref, None)?, true);
+        let fast = read_pack_event_facts(&sref, false, true)?;
+        assert_eq!(fast, full);
+        assert_eq!(fast.commands.len(), MAX_COMMANDS_PER_SOURCE);
+        assert_eq!(fast.commands[0], "cargo test -p crate-0");
+        assert_eq!(fast.commands[11], "cargo test -p crate-11");
+        assert_eq!(fast.commands_dropped, 8);
+        // Also verify sampling below total distinct commands preserves order and dropped count.
+        let sampled = cv_core::events::pack_facts_for("claude", "many-events", 15)?;
+        assert_eq!(sampled.extra_distinct_commands, 5);
+        assert_eq!(event_facts_from_catalog(sampled, true), full);
         Ok(())
     }
 }

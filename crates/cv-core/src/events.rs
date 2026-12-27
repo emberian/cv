@@ -680,18 +680,41 @@ pub fn read_ref(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventRo
     Ok(rows)
 }
 
+/// Stream `r` once, whole, into an event `sink` that keeps no mark: through
+/// [`crate::stream::stream_counted`], which takes no checkpoint unless its pass asks. An event sink
+/// says yes to every [`MessageSink::wants_checkpoint`] (it *can* put its state in one), so as the
+/// outermost sink of a bare `try_stream` it had the adapter serialize its whole state after every
+/// record: O(records x state). A 456 MB Claude transcript with a large skipped-parent map read at
+/// about 3 MB/s and took over 20 minutes.
+pub(crate) fn stream_whole(adapter: &dyn crate::Adapter, r: &SessionRef, sink: &mut dyn MessageSink) -> Result<()> {
+    crate::stream::stream_counted(
+        adapter,
+        r,
+        &crate::Demand::LEAN.with_spans(),
+        sink,
+        crate::stream::Pass::default(),
+    )?;
+    Ok(())
+}
+
 fn read_ref_rows(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventRow>> {
     #[cfg(feature = "sqlite")]
     let backing = crate::custody::backing_for(r)?;
     #[cfg(not(feature = "sqlite"))]
     let backing: Option<Box<dyn crate::Adapter>> = None;
     if needs_ingest(r) {
-        if crate::env::frozen() {
+        // A frozen command may not write the catalog, and a read under a wall may be cut short,
+        // so it must not be recorded as the whole source: both read live and keep nothing.
+        if crate::env::frozen() || crate::wall::bounded() {
             let adapter = backing
                 .or_else(|| crate::harness::for_harness(r.harness))
                 .ok_or_else(|| anyhow::anyhow!("no adapter for {}", r.harness))?;
             let mut sink = EventSink::new(r.cwd.clone()).with_source(r.path.clone());
-            adapter.try_stream(r, &crate::Demand::LEAN.with_spans(), &mut sink)?;
+            stream_whole(
+                adapter.as_ref(),
+                r,
+                &mut crate::wall::Guard::new(&r.id, &r.path, &mut sink),
+            )?;
             let mut events = sink.into_events()?;
             // Match catalog order.
             events.sort_by_key(|e| (e.msg_idx, e.kind));
@@ -717,6 +740,19 @@ fn read_ref_rows(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventR
         ingest_ref(r)?;
     }
     events_for(r.harness.as_str(), &r.id, kind)
+}
+
+/// Compact file-touch counts and first distinct command targets for `cv pack`, avoiding
+/// materializing full [`EventRow`]s (`detail`, `tool`, `ts`, `baggage`) and tens of thousands of
+/// dropped command strings on huge sessions.
+#[derive(Debug, Default, Clone)]
+pub struct PackEventCatalog {
+    pub edits: std::collections::BTreeMap<String, i64>,
+    pub reads: std::collections::BTreeMap<String, i64>,
+    /// Distinct raw command targets in transcript order, up to the requested sample size.
+    pub commands: Vec<String>,
+    /// Distinct raw command `target_id`s beyond `commands.len()` that were not fetched.
+    pub extra_distinct_commands: usize,
 }
 
 /// One persisted event row, as read back from the catalog.
@@ -972,10 +1008,14 @@ mod db {
     }
 
     /// The `WHERE` term naming one session by `?2`: a native id (every profile's copy) or a
-    /// selector (exactly one), or on an older catalog the native id alone.
+    /// selector (exactly one), or on an older catalog the native id alone. Using `UNION` over the
+    /// two indexed columns avoids a full scan of `event_sessions` for the harness on SQLite.
     fn session_named(conn: &Connection) -> &'static str {
         match has_selector(conn) {
-            true => "es.harness=?1 AND (es.session_id=?2 OR es.selector=?2)",
+            true => {
+                "es.id IN (SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2 \
+                 UNION SELECT id FROM event_sessions WHERE harness=?1 AND selector=?2)"
+            }
             false => "es.harness=?1 AND es.session_id=?2",
         }
     }
@@ -1252,7 +1292,7 @@ mod db {
             .ok_or_else(|| anyhow::anyhow!("no adapter for {}", r.harness))?;
         let source = crate::source::Probe::default().snapshot(r);
         let mut sink = SpoolingSink::new(r.cwd.clone()).with_source(r.path.clone());
-        adapter.try_stream(r, &crate::stream::Demand::LEAN.with_spans(), &mut sink)?;
+        stream_whole(adapter.as_ref(), r, &mut sink)?;
         let source = source.with_reads(sink.inner().dependencies());
         let events = sink.into_spool()?;
         let len = events.len();
@@ -1365,6 +1405,103 @@ mod db {
         let mut refs: Vec<_> = copies.into_values().collect();
         refs.sort_by(|(a, _), (b, _)| a.harness.as_str().cmp(b.harness.as_str()).then_with(|| a.id.cmp(&b.id)));
         refs
+    }
+
+    /// Compact file-touch counts and first distinct command targets for one session in transcript
+    /// order, fetching at most `command_sample` distinct command strings from `event_targets`.
+    pub fn pack_facts_for(harness: &str, session_id: &str, command_sample: usize) -> Result<PackEventCatalog> {
+        use std::collections::{BTreeMap, HashMap};
+        let conn = open().context("the event catalog cannot be opened")?;
+        let sids: Vec<i64> = if has_selector(&conn) {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2
+                 UNION
+                 SELECT id FROM event_sessions WHERE harness=?1 AND selector=?2
+                 ORDER BY id",
+            )?;
+            let ids = stmt
+                .query_map(params![harness, session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2 ORDER BY id")?;
+            let ids = stmt
+                .query_map(params![harness, session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        };
+        if sids.is_empty() {
+            return Ok(PackEventCatalog::default());
+        }
+        let mut edit_ids: HashMap<i64, i64> = HashMap::new();
+        let mut read_ids: HashMap<i64, i64> = HashMap::new();
+        let mut cmd_first: HashMap<i64, (usize, i64, i64)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT e.msg_idx, e.rowid, e.kind, e.target_id
+                 FROM events e
+                 WHERE e.session=?1 AND e.target_id IS NOT NULL
+                   AND e.kind IN ('file_edit', 'file_read', 'command')",
+            )?;
+            for (sid_ord, &sid) in sids.iter().enumerate() {
+                let mut rows = stmt.query(params![sid])?;
+                while let Some(row) = rows.next()? {
+                    let msg_idx: i64 = row.get(0)?;
+                    let rowid: i64 = row.get(1)?;
+                    let kind: rusqlite::types::ValueRef<'_> = row.get_ref(2)?;
+                    let tid: i64 = row.get(3)?;
+                    match kind.as_str().unwrap_or("") {
+                        "file_edit" => *edit_ids.entry(tid).or_insert(0) += 1,
+                        "file_read" => *read_ids.entry(tid).or_insert(0) += 1,
+                        "command" if command_sample > 0 => {
+                            let pos = (sid_ord, msg_idx, rowid);
+                            cmd_first
+                                .entry(tid)
+                                .and_modify(|cur| {
+                                    if pos < *cur {
+                                        *cur = pos;
+                                    }
+                                })
+                                .or_insert(pos);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut lookup = conn.prepare("SELECT target FROM event_targets WHERE id=?1")?;
+        let mut edits: BTreeMap<String, i64> = BTreeMap::new();
+        for (tid, count) in edit_ids {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                *edits.entry(target).or_insert(0) += count;
+            }
+        }
+        let mut reads: BTreeMap<String, i64> = BTreeMap::new();
+        for (tid, count) in read_ids {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                *reads.entry(target).or_insert(0) += count;
+            }
+        }
+        let total_distinct = cmd_first.len();
+        let mut ordered: Vec<((usize, i64, i64), i64)> = cmd_first.into_iter().map(|(tid, pos)| (pos, tid)).collect();
+        if ordered.len() > command_sample {
+            ordered.select_nth_unstable_by_key(command_sample, |&(pos, _)| pos);
+            ordered.truncate(command_sample);
+        }
+        ordered.sort_unstable_by_key(|&(pos, _)| pos);
+        let mut commands = Vec::with_capacity(ordered.len());
+        for (_, tid) in &ordered {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                commands.push(target);
+            }
+        }
+        Ok(PackEventCatalog {
+            edits,
+            reads,
+            commands,
+            extra_distinct_commands: total_distinct.saturating_sub(ordered.len()),
+        })
     }
 
     /// All persisted events of one session in transcript order, optionally filtered by kind.
@@ -1881,8 +2018,8 @@ mod db {
 #[cfg(feature = "sqlite")]
 pub use db::{
     catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    ingest_ref, ingest_subagent, needs_ingest, pack_facts_for, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 /// No-op fallbacks without sqlite: extraction still works (the sink is pure), persistence and
@@ -2021,6 +2158,9 @@ mod db_stub {
     pub fn events_for(_harness: &str, _session_id: &str, _kind: Option<&str>) -> Result<Vec<EventRow>> {
         Ok(Vec::new())
     }
+    pub fn pack_facts_for(_harness: &str, _session_id: &str, _command_sample: usize) -> Result<PackEventCatalog> {
+        Ok(PackEventCatalog::default())
+    }
     pub fn sessions_touching(_path: &str, _edits_only: bool) -> Result<Vec<TouchedSession>> {
         Ok(Vec::new())
     }
@@ -2043,8 +2183,8 @@ mod db_stub {
 #[cfg(not(feature = "sqlite"))]
 pub use db_stub::{
     catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    ingest_ref, ingest_subagent, needs_ingest, pack_facts_for, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 #[cfg(test)]
@@ -2052,6 +2192,81 @@ mod tests {
     use super::*;
     use crate::ir::{Message, Role};
     use serde_json::json;
+
+    /// A sink that can put its state in a checkpoint, like [`EventSink`], counting the ones taken.
+    struct Marks(usize);
+    impl MessageSink for Marks {
+        fn message(&mut self, _: Message) -> Flow {
+            Flow::Continue
+        }
+        fn wants_checkpoint(&mut self, _: u64) -> bool {
+            true
+        }
+        fn checkpoint(&mut self, _: &mut Checkpoint) {
+            self.0 += 1;
+        }
+    }
+
+    /// A Claude session of 100 records, each a `Read` of its own file.
+    fn reads_a_hundred_files(dir: &std::path::Path) -> SessionRef {
+        let records: String = (0..100)
+            .map(|i| {
+                let parent = (i > 0).then(|| format!("u{}", i - 1));
+                let record = json!({
+                    "type": "assistant", "uuid": format!("u{i}"), "parentUuid": parent, "sessionId": "00c0ffee",
+                    "timestamp": "2026-10-11T08:00:00Z",
+                    "message": {"id": format!("m{i}"), "role": "assistant", "model": "claude-test-1", "content": [
+                        {"type": "tool_use", "id": format!("t{i}"), "name": "Read",
+                         "input": {"file_path": format!("src/{i}.rs")}}]},
+                });
+                format!("{record}\n")
+            })
+            .collect();
+        let path = dir.join("00c0ffee.jsonl");
+        std::fs::write(&path, records).unwrap();
+        SessionRef::new("00c0ffee", crate::Harness::Claude, path)
+    }
+
+    #[test]
+    fn an_event_read_under_a_passed_wall_stops_and_records_nothing() {
+        let world = crate::test_world("events-wall");
+        let r = reads_a_hundred_files(&world.base);
+        let open = Some(crate::wall::Wall::new(
+            std::time::Duration::from_secs(600),
+            "--wall-secs",
+        ));
+        let (whole, cuts) = crate::wall::within(open, || read_ref(&r, None));
+        let whole = whole.unwrap();
+        assert!(!whole.is_empty() && cuts.is_empty());
+        assert!(needs_ingest(&r), "a bounded read recorded the source");
+        let passed = Some(crate::wall::Wall::new(std::time::Duration::ZERO, "--wall-secs"));
+        let (rows, cuts) = crate::wall::within(passed, || read_ref(&r, None));
+        assert!(rows.unwrap().len() < whole.len());
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].session, "00c0ffee");
+        // A read the wall may cut keeps nothing, so the next unbounded read still ingests it whole.
+        assert!(needs_ingest(&r), "a cut read recorded the source");
+        let again = crate::wall::within(None, || read_ref(&r, None)).0.unwrap();
+        assert_eq!(again.len(), whole.len());
+        assert!(!needs_ingest(&r));
+    }
+
+    #[test]
+    fn a_whole_event_read_takes_no_checkpoint_per_record() {
+        let world = crate::test_world("events-whole-read");
+        let r = reads_a_hundred_files(&world.base);
+        let adapter = crate::harness::for_harness(crate::Harness::Claude).unwrap();
+        // Not vacuous: as the outermost sink of a bare stream, it is asked at every record.
+        let mut bare = Marks(0);
+        adapter
+            .try_stream(&r, &crate::Demand::LEAN.with_spans(), &mut bare)
+            .unwrap();
+        assert!(bare.0 > 50, "a bare stream checkpointed {} times", bare.0);
+        // Each of those serialized the adapter's whole state: an event read keeps no mark.
+        let mut whole = Marks(0);
+        stream_whole(adapter.as_ref(), &r, &mut whole).unwrap();
+        assert_eq!(whole.0, 0, "an event read that keeps no mark took checkpoints");
+    }
 
     #[test]
     fn native_codex_patch_facts_deduplicate_by_exact_call_identity_across_checkpoints() {
