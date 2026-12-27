@@ -229,6 +229,11 @@ impl MessageSink for SpoolingSink {
             self.inner.append_only_dependency(path);
         }
     }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if !self.latch.failed() {
+            self.inner.dependency_set(reads);
+        }
+    }
 
     fn meta(&mut self, session: &Session) {
         if !self.latch.failed() {

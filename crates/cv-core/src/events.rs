@@ -199,6 +199,11 @@ impl MessageSink for EventSink {
             self.dependencies.record_append_only(path);
         }
     }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if !self.latch.failed() {
+            self.dependencies.merge(reads);
+        }
+    }
     fn meta(&mut self, s: &Session) {
         if self.latch.failed() {
             return;

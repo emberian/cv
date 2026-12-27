@@ -216,6 +216,22 @@ impl FileId {
         self == later || later.ino == self.ino && later.len >= self.len && prefix.holds(path)
     }
 
+    /// `later` is this file with only its modification time set (`utimes`): same inode and length,
+    /// a later mtime in whole milliseconds, and a ctime within 10 ms of it but not equal. A write
+    /// stamps both times alike. False off Unix.
+    ///
+    /// Admitted only with the sample ([`Prefix::holds`]), as growth is; an edit outside the
+    /// samples followed by such a touch escapes (the limit [`crate::resume`] documents).
+    pub fn touched(&self, later: &FileId) -> bool {
+        later.ino != 0
+            && later.ino == self.ino
+            && later.len == self.len
+            && later.mtime_ns > self.mtime_ns
+            && later.mtime_ns.is_multiple_of(1_000_000)
+            && i128::from(later.ctime_ns) != i128::from(later.mtime_ns)
+            && (i128::from(later.ctime_ns) - i128::from(later.mtime_ns)).abs() < 10_000_000
+    }
+
     /// [`Self::admits`] for a pass that stopped at this captured length: growth past it
     /// (`later.len > self.len`) is admitted by content ([`Prefix::holds`]), while a `later` of
     /// the same length must be this file unchanged (`self == later`), so an in-place rewrite
@@ -275,6 +291,10 @@ struct Entry {
     /// its growth keeps the entry fresh while this sample still holds ([`FileId::admits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grows: Option<Prefix>,
+    /// This sibling was live at the copied record's time. Older `sibling` records included
+    /// skipped files, so they must not authorize same-length retimes.
+    #[serde(default, rename = "live_sibling", skip_serializing_if = "std::ops::Not::not")]
+    sibling: bool,
     /// A declared [`Dependencies::resumable`] file: its growth (this sample still holding)
     /// leaves a mark resumable ([`Baseline::dependencies_fresh`]) but never admits a record as it
     /// stands ([`Baseline::fresh`]).
@@ -286,10 +306,57 @@ struct Entry {
     /// inode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gains: bool,
+    /// Read only for a search whose answer is kept ([`ReadSet::answered`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search: Option<Search>,
+}
+
+/// The part of one fork search an [`Entry`] is: a file of the directory it went over, or that
+/// directory, which carries the answer. Such an entry may move as long as the answer stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Search {
+    Input,
+    /// `of` was copied from the session `found`.
+    Answer {
+        of: PathBuf,
+        found: Option<String>,
+    },
+}
+
+/// Every entry `holds`, but for those of a fork search that answers now as it did.
+fn all_hold<'a>(
+    reads: impl Iterator<Item = &'a Entry> + Clone,
+    probe: &mut Probe,
+    holds: impl Fn(&Entry, &mut Probe) -> bool,
+) -> bool {
+    let mut again: std::collections::BTreeSet<&Path> = Default::default();
+    for entry in reads.clone() {
+        if holds(entry, probe) {
+            continue;
+        }
+        let directory = match &entry.search {
+            None => return false,
+            Some(Search::Input) => entry.path.parent(),
+            Some(Search::Answer { .. }) => Some(entry.path.as_path()),
+        };
+        match directory {
+            Some(directory) => again.insert(directory),
+            None => return false,
+        };
+    }
+    again.into_iter().all(|directory| {
+        let answer = reads.clone().find(|entry| entry.path == directory);
+        match answer.and_then(|entry| entry.search.as_ref()) {
+            Some(Search::Answer { of, found }) => probe.forked_from(of) == *found,
+            _ => false,
+        }
+    })
 }
 
 impl Entry {
-    /// Still as recorded, or (an append-only entry) strictly grown, or a growing directory.
+    /// A live sibling can only stay live under a forward retime. As with growth, trusting its
+    /// immutable prefix misses in-place edits between the samples; a backward time can change
+    /// fork eligibility even without an edit.
     fn holds(&self, probe: &mut Probe) -> bool {
         let now = probe.entry(&self.path);
         now.as_ref() == Some(self)
@@ -297,8 +364,26 @@ impl Entry {
                 .grows
                 .zip(self.state)
                 .zip(now.as_ref().and_then(|now| now.state))
-                .is_some_and(|((sample, then), now)| then.grew_into(&sample, &now, &self.path))
+                .is_some_and(|((sample, then), now)| {
+                    if self.sibling {
+                        now.mtime_ns >= then.mtime_ns && then.admits(&sample, &now, &self.path)
+                    } else {
+                        then.grew_into(&sample, &now, &self.path)
+                    }
+                })
             || self.gains && now.is_some_and(|now| gains_holds(self.state, now.state))
+    }
+
+    /// The pass's own primary, captured as `primary`, only touched since ([`FileId::touched`]) and
+    /// sampling as it did. Never a neighbour: a later time alone can change what it answers.
+    fn touched_primary(&self, primary: Option<FileId>, probe: &mut Probe) -> bool {
+        !self.sibling
+            && self.state == primary
+            && self
+                .grows
+                .zip(self.state)
+                .zip(probe.entry(&self.path).and_then(|now| now.state))
+                .is_some_and(|((sample, then), now)| then.touched(&now) && sample.holds(&self.path))
     }
 }
 
@@ -393,8 +478,9 @@ impl Stamp {
 
     /// [`Self::matches`], except that a declared [`Dependencies::resumable`] file may have grown
     /// since this inventory sampled it (a resumed read decides from its mark what the growth
-    /// revises), and a [`Dependencies::growing`] directory may have gained files.
-    fn matches_grown(&self, current: &Stamp, probe: &mut Probe) -> bool {
+    /// revises), a [`Dependencies::growing`] directory may have gained files, and `primary` may have
+    /// been touched.
+    fn matches_grown(&self, current: &Stamp, primary: Option<FileId>, probe: &mut Probe) -> bool {
         if self.entries.get() != current.entries.get() {
             let (Some(old), Some(now)) = (self.entries(), current.entries()) else {
                 return false;
@@ -403,7 +489,10 @@ impl Stamp {
                 return false;
             }
         }
-        matches!(self.reads(), Some(Some(reads)) if reads.iter().all(|entry| entry.holds(probe)))
+        matches!(self.reads(), Some(Some(reads))
+        if all_hold(reads.iter(), probe, |entry, probe| {
+            entry.holds(probe) || entry.touched_primary(primary, probe)
+        }))
     }
 
     /// [`Self::matches`] with the files in `store` left out of both sides: a shared database's
@@ -417,14 +506,14 @@ impl Stamp {
         let Some(Some(reads)) = self.reads() else {
             return false;
         };
-        kept(old) == kept(now) && kept(reads).iter().all(|entry| entry.holds(probe))
+        kept(old) == kept(now) && all_hold(kept(reads).iter(), probe, Entry::holds)
     }
 
     /// The same inventory, and every recorded read still as recorded: the stamp of a pass whose
     /// read set is unrecorded never matches.
     fn matches(&self, current: &Stamp, probe: &mut Probe) -> bool {
         self.same_entries(current)
-            && matches!(self.reads(), Some(Some(reads)) if reads.iter().all(|entry| entry.holds(probe)))
+            && matches!(self.reads(), Some(Some(reads)) if all_hold(reads.iter(), probe, Entry::holds))
     }
 }
 
@@ -581,10 +670,18 @@ impl ReadSet {
                 }) {
                     self.known = false;
                 }
-                self.entries.entry(path).or_insert(entry);
+                if !self.read_again(&path) {
+                    self.entries.insert(path, entry);
+                }
             }
             None => self.known = false,
         }
+    }
+
+    /// `path` is recorded already; from now on not for a search alone.
+    fn read_again(&mut self, path: &Path) -> bool {
+        let kept = self.entries.get_mut(path);
+        kept.map(|entry| entry.search = None).is_some()
     }
 
     /// [`Self::record`]; for an `appendable` primary its first record also keeps its [`Prefix`],
@@ -594,6 +691,9 @@ impl ReadSet {
             self.known = false;
             return;
         };
+        if self.read_again(&path) {
+            return;
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(path) {
             match Probe::default().entry(slot.key()) {
                 Some(mut entry) => {
@@ -609,14 +709,26 @@ impl ReadSet {
         }
     }
 
-    /// [`Self::record`] of an append-only file whose head (and length so far) the reader
-    /// consulted, not its growth: an append keeps it fresh, a rewrite of its sampled bytes
-    /// ([`Prefix`]) does not.
+    /// Record a live sibling whose head the reader consulted. Growth or a later time keeps
+    /// it fresh if the sample holds. Use [`Self::record`] if a later time can change the answer.
     pub fn record_append_only(&mut self, path: &Path) {
+        self.record_consulted(path, true);
+    }
+
+    /// [`Self::record_append_only`] of the reader's own primary, which a new time at the same
+    /// length does change (it may be an edit outside the samples).
+    pub(crate) fn record_own_append_only(&mut self, path: &Path) {
+        self.record_consulted(path, false);
+    }
+
+    fn record_consulted(&mut self, path: &Path, sibling: bool) {
         let Some(path) = absolute(path) else {
             self.known = false;
             return;
         };
+        if self.read_again(&path) {
+            return;
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(path) {
             match Probe::default().entry(slot.key()) {
                 Some(mut entry) => {
@@ -624,6 +736,7 @@ impl ReadSet {
                         entry.grows = std::fs::File::open(&entry.path)
                             .ok()
                             .and_then(|file| Prefix::of(&file, state.len));
+                        entry.sibling = sibling;
                     }
                     slot.insert(entry);
                 }
@@ -644,12 +757,39 @@ impl ReadSet {
         self.entries.keys().map(PathBuf::as_path)
     }
 
-    /// Combine consumer reads, retaining the first metadata observed for each path.
+    /// Combine consumer reads, retaining the first metadata observed for each path. One read for
+    /// anything but the same search is no search's alone.
     pub fn merge(&mut self, other: &Self) {
         self.known &= other.known;
         for (path, entry) in &other.entries {
-            self.entries.entry(path.clone()).or_insert_with(|| entry.clone());
+            let kept = self.entries.entry(path.clone()).or_insert_with(|| entry.clone());
+            if kept.search != entry.search {
+                kept.search = None;
+            }
         }
+    }
+
+    /// These are all the reads of one search over `directory` for the session `of` was forked
+    /// from, and `found` is what it answered.
+    pub(crate) fn answered(mut self, directory: &Path, of: &Path, found: Option<&str>) -> Self {
+        let (Some(directory), Some(of)) = (absolute(directory), absolute(of)) else {
+            return self;
+        };
+        for entry in self.entries.values_mut() {
+            entry.search = Some(if entry.path == directory {
+                Search::Answer {
+                    of: of.clone(),
+                    found: found.map(str::to_owned),
+                }
+            } else {
+                Search::Input
+            });
+        }
+        self
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Captured reads may include auxiliary sources beyond a caller's primary baseline.
@@ -664,7 +804,7 @@ impl ReadSet {
 
     /// Revalidate exactly the paths captured by this consumer, including absence and identity.
     pub fn fresh(&self, probe: &mut Probe) -> bool {
-        self.known && self.entries.values().all(|entry| entry.holds(probe))
+        self.known && all_hold(self.entries.values(), probe, Entry::holds)
     }
 
     /// [`Self::fresh`], except that a primary recorded as appendable may also
@@ -672,7 +812,7 @@ impl ReadSet {
     /// describes that prefix.
     pub(crate) fn fresh_or_grown(&self, probe: &mut Probe) -> bool {
         self.known
-            && self.entries.values().all(|entry| {
+            && all_hold(self.entries.values(), probe, |entry, probe| {
                 entry.holds(probe)
                     || entry
                         .state
@@ -774,12 +914,20 @@ impl Baseline {
     }
 
     /// Auxiliary inventories and all recorded reads still match, independently of primary growth;
-    /// a [`Dependencies::resumable`] file may have grown, which only a resumed read may admit.
+    /// a [`Dependencies::resumable`] file may have grown, or the primary been touched
+    /// ([`FileId::touched`]), which only a resumed read may admit.
     pub fn dependencies_fresh(&self, current: &Self, probe: &mut Probe) -> bool {
         self.stamp
             .as_ref()
             .zip(current.stamp.as_ref())
-            .is_some_and(|(old, now)| old.matches_grown(now, probe))
+            .is_some_and(|(old, now)| old.matches_grown(now, self.primary, probe))
+    }
+
+    /// `current`'s primary is the one captured here with only its time set ([`FileId::touched`]).
+    pub fn primary_touched(&self, current: &Self) -> bool {
+        self.primary
+            .zip(current.primary)
+            .is_some_and(|(then, now)| then.touched(&now))
     }
 
     pub fn why(&self, current: &Self, probe: &mut Probe) -> String {
@@ -850,8 +998,10 @@ impl Baseline {
                     state: self.primary,
                     prefix: None,
                     grows: Some(sample),
+                    sibling: false,
                     resumes: None,
                     gains: false,
+                    search: None,
                 },
             );
         }
@@ -1029,6 +1179,8 @@ pub struct Probe {
     adapters: HashMap<Harness, Option<Box<dyn crate::harness::Adapter>>>,
     // Shared stores certified once per operation ([`Probe::rows`]).
     rows: HashMap<Store, Certified>,
+    // Fork searches asked again, once per operation ([`all_hold`]).
+    forks: HashMap<PathBuf, Option<String>>,
 }
 
 enum Observation {
@@ -1040,6 +1192,15 @@ enum Observation {
 }
 
 impl Probe {
+    fn forked_from(&mut self, path: &Path) -> Option<String> {
+        if let Some(known) = self.forks.get(path) {
+            return known.clone();
+        }
+        let found = crate::harness::claude::forked_from(path);
+        self.forks.insert(path.to_path_buf(), found.clone());
+        found
+    }
+
     fn observation(&mut self, path: &Path) -> &Observation {
         if !self.entries.contains_key(path) {
             let obs = match std::fs::metadata(path) {
@@ -1071,8 +1232,10 @@ impl Probe {
             state,
             prefix: None,
             grows: None,
+            sibling: false,
             resumes: None,
             gains: false,
+            search: None,
         })
     }
 
@@ -1253,10 +1416,12 @@ impl Probe {
                 Some(Entry {
                     resumes: samples.remove(&path).flatten(),
                     gains: gains.contains(&path),
+                    search: None,
                     path,
                     state,
                     prefix: None,
                     grows: None,
+                    sibling: false,
                 })
             })
             .collect()
@@ -1525,6 +1690,7 @@ pub(crate) fn unchanged_with(r: &SessionRef, primary: &Path, baseline: &Baseline
 /// under the captured length still sampling as `prefix` — or `baseline`'s own
 /// [`ReadSet::record_append_only`] entry for `primary` — did: [`FileId::grew_into`]), and any
 /// [`Dependencies::growing`] directory may have gained files; every other input is as captured.
+/// A primary only touched ([`FileId::touched`]) under that sample is admitted too.
 /// The primary's length now, when admitted.
 pub fn grown_from(r: &SessionRef, primary: &Path, baseline: &Baseline, prefix: Option<&Prefix>) -> Option<u64> {
     admitted_with(r, primary, baseline, Some(prefix), &mut Probe::default())
@@ -1570,11 +1736,14 @@ fn admitted_with(
                     .and_then(|entry| entry.grows)
             }),
         }?;
-        if !then.grew_into(&sample, &now, primary) {
+        if !(then.grew_into(&sample, &now, primary) || then.touched(&now) && sample.holds(primary)) {
             return None;
         }
     }
-    reads.iter().all(|entry| entry.holds(probe)).then_some(now.len)
+    all_hold(reads.iter(), probe, |entry, probe| {
+        entry.holds(probe) || primary_changed && entry.touched_primary(Some(then), probe)
+    })
+    .then_some(now.len)
 }
 
 type Key = (String, String, String);
@@ -2172,6 +2341,49 @@ mod tests {
         assert!(!super::unchanged_from(&r, &wire, &absent));
     }
 
+    /// A consulted sibling given a new time at the same length stands; the reader's own file in
+    /// that state does not, and nor does a sibling rewritten at the same length.
+    #[test]
+    fn a_new_time_alone_leaves_a_sibling_unchanged_and_not_the_own_file() {
+        let w = crate::test_world("source-retimed-sibling");
+        let (own, sibling) = (w.base.join("own.jsonl"), w.base.join("sibling.jsonl"));
+        std::fs::write(&own, "own\n").unwrap();
+        std::fs::write(&sibling, "sibling\n").unwrap();
+        let r = crate::SessionRef::new("own", crate::Harness::Codex, &own);
+        let now = || super::Probe::default().snapshot(&r);
+        let retime = |path: &std::path::Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let then = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(then + std::time::Duration::from_secs(3600)).unwrap();
+        };
+        let mut reads = super::ReadSet::default();
+        reads.record_append_only(&sibling);
+        let sample = super::Prefix::of(&std::fs::File::open(&own).unwrap(), 4).unwrap();
+        let resumed = now().with_reads_appended(&reads, &own, sample);
+        let stored: super::Baseline = serde_json::from_slice(&serde_json::to_vec(&resumed).unwrap()).unwrap();
+        let mut whole = super::ReadSet::default();
+        whole.record_own_append_only(&own);
+        retime(&sibling);
+        assert!(
+            stored.fresh(&now(), &mut super::Probe::default()),
+            "the sibling was only retimed"
+        );
+        assert!(stored.dependencies_fresh(&now(), &mut super::Probe::default()));
+        retime(&own);
+        assert!(
+            !stored.dependencies_fresh(&now(), &mut super::Probe::default()),
+            "its own file was retimed"
+        );
+        assert!(!whole.fresh(&mut super::Probe::default()));
+        let again = now().with_reads(&reads);
+        std::fs::write(&sibling, "SIBLING\n").unwrap();
+        retime(&sibling);
+        assert!(
+            !again.fresh(&now(), &mut super::Probe::default()),
+            "the sibling was rewritten"
+        );
+    }
+
     #[test]
     fn serialized_consumer_reads_survive_growth_and_reject_dependency_changes() {
         let w = crate::test_world("source-read-state");
@@ -2617,6 +2829,92 @@ mod tests {
             !unchanged(&agent, &read_before),
             "a read file's rewrite invalidates the agent"
         );
+    }
+
+    /// Set the modification time to now in whole milliseconds, without a write.
+    #[cfg(unix)]
+    fn touch(path: &std::path::Path) {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        std::thread::sleep(Duration::from_millis(20));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(now)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn touched_is_a_time_set_without_a_write() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let w = crate::test_world("file-touched");
+        let path = w.base.join("transcript");
+        std::fs::write(&path, "old body\n").unwrap();
+        let open = || std::fs::File::options().write(true).open(&path).unwrap();
+        let now = || FileId::at(&path).unwrap();
+        let before = now();
+        assert!(!before.touched(&before));
+        touch(&path);
+        let touched = now();
+        assert!(before.touched(&touched));
+
+        open().write_all_at(b"new body\n", 0).unwrap();
+        assert!(!touched.touched(&now()), "a rewrite in place");
+
+        let set = |time: SystemTime| open().set_modified(time).unwrap();
+        set(UNIX_EPOCH + Duration::from_secs(1));
+        assert!(!before.touched(&now()), "a time set back");
+        let later = Duration::from_millis(before.mtime_ns / 1_000_000 + 60_000);
+        set(UNIX_EPOCH + later);
+        assert!(!before.touched(&now()), "a time far from ctime");
+
+        assert!(!before.touched(&FileId {
+            ino: before.ino + 1,
+            ..touched
+        }));
+        assert!(!before.touched(&FileId {
+            len: before.len - 1,
+            ..touched
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_touched_primary_resumes_and_a_touched_neighbour_does_not() {
+        let w = crate::test_world("primary-touched");
+        let path = w.base.join("own.jsonl");
+        let neighbour = w.base.join("neighbour.jsonl");
+        std::fs::write(&path, "own body\n").unwrap();
+        std::fs::write(&neighbour, "neighbour body\n").unwrap();
+        let r = SessionRef::new("s", Harness::Claude, &path);
+        let captured = Probe::default().snapshot(&r);
+        let file = std::fs::File::open(&path).unwrap();
+        let sample = Prefix::of(&file, captured.primary_len()).unwrap();
+        let mut reads = ReadSet::default();
+        reads.record(&neighbour);
+        let before = captured.with_reads_appended(&reads, &path, sample);
+
+        touch(&path);
+        let now = Probe::default().snapshot(&r);
+        assert!(
+            !before.fresh(&now, &mut Probe::default()),
+            "the new time is published once"
+        );
+        assert!(before.dependencies_fresh(&now, &mut Probe::default()));
+        assert!(super::grown_from(&r, &path, &before, None).is_some());
+
+        touch(&neighbour);
+        assert!(!before.dependencies_fresh(&now, &mut Probe::default()));
+        assert!(super::grown_from(&r, &path, &before, None).is_none());
+
+        let before = now.with_reads_appended(&ReadSet::default(), &path, sample);
+        std::fs::write(&path, "new body\n").unwrap();
+        touch(&path);
+        let now = Probe::default().snapshot(&r);
+        assert!(
+            !before.dependencies_fresh(&now, &mut Probe::default()),
+            "the sample moved"
+        );
+        assert!(super::grown_from(&r, &path, &before, None).is_none());
     }
 
     #[test]

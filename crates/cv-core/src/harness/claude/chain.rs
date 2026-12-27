@@ -496,7 +496,7 @@ impl Joined {
         if known.is_some() {
             return known;
         }
-        let stored = Self::stored(&key).filter(|stored| stored.segments == segments);
+        let stored = recall::<Joined>(&key).filter(|stored| stored.segments == segments);
         let recalled = stored.is_some();
         let joined = Arc::new(match stored {
             Some(stored) => stored,
@@ -506,7 +506,7 @@ impl Joined {
             if identified()? != joined.segments {
                 return None;
             }
-            joined.store(&key);
+            keep(&key, joined.as_ref());
         }
         let mut memo = memo();
         if memo.len() >= MAX_JOINED && !memo.contains_key(&key) {
@@ -561,49 +561,47 @@ impl Joined {
         let at = self.segments.iter().position(|(name, _)| name == session)?;
         Some(project.join(&self.segments.get(*self.tips.get(at)?)?.0).join(below))
     }
-
-    #[cfg(feature = "sqlite")]
-    fn stored(key: &Path) -> Option<Joined> {
-        let conn = crate::catalog::open_db()?;
-        Some(crate::source::record_in::<Joined>(&conn, Self::CONSUMER, &Self::row(key)?)?.payload)
-    }
-
-    /// One statement, so a kill leaves the old answer or the new. A busy catalog is not waited
-    /// for: the next process decides again.
-    #[cfg(feature = "sqlite")]
-    fn store(&self, key: &Path) {
-        use crate::source::{Baseline, Record};
-        if crate::env::frozen() {
-            return;
-        }
-        let Some((conn, row)) = crate::catalog::open_db().zip(Self::row(key)) else {
-            return;
-        };
-        let none = Baseline {
-            primary: None,
-            stamp: None,
-            rows: None,
-        };
-        let _ = conn.busy_timeout(Duration::from_millis(100));
-        crate::source::replace_in(&conn, Self::CONSUMER, &row, &Record::new(none, self.clone()));
-    }
-
-    #[cfg(feature = "sqlite")]
-    const CONSUMER: &'static str = <Self as crate::source::Payload>::TAG;
-
-    #[cfg(feature = "sqlite")]
-    fn row(key: &Path) -> Option<SessionRef> {
-        key.to_str()?;
-        Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
-    }
-
-    #[cfg(not(feature = "sqlite"))]
-    fn stored(_key: &Path) -> Option<Joined> {
-        None
-    }
-    #[cfg(not(feature = "sqlite"))]
-    fn store(&self, _key: &Path) {}
 }
+
+/// The answer of type `T` kept in the catalog for `key`, under its tag.
+#[cfg(feature = "sqlite")]
+pub(super) fn recall<T: crate::source::Payload>(key: &Path) -> Option<T> {
+    let conn = crate::catalog::open_db()?;
+    Some(crate::source::record_in::<T>(&conn, T::TAG, &answer_row(key)?)?.payload)
+}
+
+/// Put `answer` in the catalog for `key`. One statement, so a kill leaves the old answer or the
+/// new. A busy catalog is not waited for: the next process decides again.
+#[cfg(feature = "sqlite")]
+pub(super) fn keep<T: crate::source::Payload + Clone>(key: &Path, answer: &T) {
+    use crate::source::{Baseline, Record};
+    if crate::env::frozen() {
+        return;
+    }
+    let Some((conn, row)) = crate::catalog::open_db().zip(answer_row(key)) else {
+        return;
+    };
+    let none = Baseline {
+        primary: None,
+        stamp: None,
+        rows: None,
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    crate::source::replace_in(&conn, T::TAG, &row, &Record::new(none, answer.clone()));
+}
+
+#[cfg(feature = "sqlite")]
+fn answer_row(key: &Path) -> Option<SessionRef> {
+    key.to_str()?;
+    Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
+}
+
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn recall<T: crate::source::Payload>(_key: &Path) -> Option<T> {
+    None
+}
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn keep<T: crate::source::Payload + Clone>(_key: &Path, _answer: &T) {}
 
 /// `path` alone, whole: no other session holds a segment of it.
 fn unsplit(path: &Path) -> Vec<RunSlice> {

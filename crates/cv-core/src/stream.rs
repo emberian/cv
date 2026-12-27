@@ -212,6 +212,15 @@ pub trait MessageSink {
         self.dependency(path);
     }
 
+    /// Several [`dependency`](MessageSink::dependency) notifications in one, each path captured
+    /// before it was read. Wrappers forward it; a recorder merges the set. Default:
+    /// [`dependency`](MessageSink::dependency) of each path.
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        for path in reads.paths() {
+            self.dependency(path);
+        }
+    }
+
     /// The adapter is between records, holding nothing back, `offset` bytes into the file: may it
     /// take a [`Checkpoint`] here? Only a sink that can put everything it holds into one says
     /// yes, so a pass through any other sink never takes one. Default: no.
@@ -403,6 +412,13 @@ impl MessageSink for Guard<'_> {
         if !self.latch.failed() {
             let started = self.start();
             self.inner.append_only_dependency(path);
+            self.after(started, false);
+        }
+    }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if !self.latch.failed() {
+            let started = self.start();
+            self.inner.dependency_set(reads);
             self.after(started, false);
         }
     }
@@ -606,6 +622,17 @@ impl MessageSink for TeeSink<'_> {
         self.capture();
         if !self.latch.failed() {
             self.b.append_only_dependency(path);
+            self.capture();
+        }
+    }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if self.latch.failed() {
+            return;
+        }
+        self.a.dependency_set(reads);
+        self.capture();
+        if !self.latch.failed() {
+            self.b.dependency_set(reads);
             self.capture();
         }
     }
@@ -1109,6 +1136,16 @@ impl MessageSink for Counting<'_> {
             guard.reads.record_append_only(path);
         }
         self.inner.append_only_dependency(path);
+    }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if self.latch.failed() {
+            return;
+        }
+        self.dependencies.merge(reads);
+        if let Some(guard) = &mut self.guard {
+            guard.reads.merge(reads);
+        }
+        self.inner.dependency_set(reads);
     }
     fn meta(&mut self, s: &Session) {
         if self.latch.failed() {
