@@ -324,6 +324,7 @@ impl Report {
             startup: None,
             compactions: CompactionSink::new(false),
             msg_facts: Vec::new(),
+            boundary_at: None,
             latch: Default::default(),
             trajectory: Default::default(),
             laundering: Default::default(),
@@ -505,6 +506,9 @@ struct MsgFact {
     visible: bool,
     inactive_branch: bool,
     sidechain: bool,
+    /// Written after a compaction boundary but older than it: a kept message the harness wrote
+    /// again. Its usage is of the prompt before, and its parent may be a record from before.
+    copied: bool,
     prompt_tokens: Option<u64>,
     compaction_summary: u64,
     counts: TokenCounts,
@@ -544,6 +548,8 @@ pub struct SessionPass<'a> {
     startup: Option<u64>,
     compactions: CompactionSink,
     msg_facts: Vec<MsgFact>,
+    /// When the last compaction boundary was written.
+    boundary_at: Option<chrono::DateTime<chrono::Utc>>,
     latch: crate::stream::Latch,
     trajectory: trajectory::Trajectory,
     laundering: integrity::Laundering,
@@ -708,6 +714,13 @@ impl SessionPass<'_> {
             self.startup.get_or_insert(total);
         }
 
+        if m.kind == MessageKind::CompactionBoundary && !sidechain {
+            self.boundary_at = m.timestamp;
+        }
+        let copied = m
+            .timestamp
+            .zip(self.boundary_at)
+            .is_some_and(|(at, boundary)| at < boundary);
         let mut fact = MsgFact {
             id: m.id.clone(),
             parent_id: m.parent_id.clone(),
@@ -717,7 +730,8 @@ impl SessionPass<'_> {
             visible: m.is_model_visible(),
             inactive_branch,
             sidechain,
-            prompt_tokens,
+            copied,
+            prompt_tokens: prompt_tokens.filter(|_| !copied),
             compaction_summary: 0,
             counts: TokenCounts::default(),
             by_attachment: Vec::new(),
@@ -975,13 +989,31 @@ fn slice_active_branch(facts: &[MsgFact]) -> Vec<&MsgFact> {
         return eligible;
     }
 
+    // The compactions before each record. A copy whose parent lies before the last of them follows
+    // the record written before it: the chain would otherwise lead past the boundary.
+    let epochs: Vec<usize> = eligible
+        .iter()
+        .scan(0, |n, m| {
+            *n += usize::from(m.kind == MessageKind::CompactionBoundary);
+            Some(*n)
+        })
+        .collect();
+    let parent = |i: usize| {
+        let pid = eligible[i].parent_id.as_deref()?;
+        let named = index.get(pid);
+        if eligible[i].copied && named.is_none_or(|p| epochs[p] != epochs[i]) {
+            return (0..i).rev().find(|&p| eligible[p].id.is_some());
+        }
+        named
+    };
+
     // Detect whether any parent in `index` has >= 2 non-injected children, OR >= 2 root
     // conversational messages (`id.is_some() && parent_id.is_none()`) appear in the same
     // compaction epoch (e.g. a Turn-1 rewind).
     let mut child_counts: HashMap<usize, usize> = HashMap::new();
     let mut epoch_root_conv_count = 0usize;
     let mut has_fork = false;
-    for m in &eligible {
+    for (i, m) in eligible.iter().enumerate() {
         if matches!(m.kind, MessageKind::CompactionBoundary | MessageKind::CompactionSummary) {
             epoch_root_conv_count = 0;
             continue;
@@ -989,8 +1021,8 @@ fn slice_active_branch(facts: &[MsgFact]) -> Vec<&MsgFact> {
         if m.kind == MessageKind::InjectedContext {
             continue;
         }
-        if let Some(pid) = m.parent_id.as_deref() {
-            if let Some(p_idx) = index.get(pid) {
+        if m.parent_id.is_some() {
+            if let Some(p_idx) = parent(i) {
                 let c = child_counts.entry(p_idx).or_insert(0);
                 *c += 1;
                 if *c >= 2 {
@@ -1016,22 +1048,19 @@ fn slice_active_branch(facts: &[MsgFact]) -> Vec<&MsgFact> {
         return eligible;
     };
 
-    let spine = index.spine_from(tip, |i| eligible[i].parent_id.as_deref());
+    let spine = index.spine_from(tip, |i| eligible[parent(i)?].id.as_deref());
     let first_spine_idx = spine.iter().copied().min().unwrap_or(tip);
 
     eligible
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter_map(|(idx, m)| {
+        .filter_map(|(idx, &m)| {
             if spine.contains(&idx) {
                 return Some(m);
             }
             // Retain leaf attachments / compaction summaries attached directly to an active-spine node.
             if matches!(m.kind, MessageKind::InjectedContext | MessageKind::CompactionSummary)
-                && m.parent_id
-                    .as_deref()
-                    .and_then(|pid| index.get(pid))
-                    .is_some_and(|p_idx| spine.contains(&p_idx))
+                && parent(idx).is_some_and(|p_idx| spine.contains(&p_idx))
             {
                 return Some(m);
             }
@@ -2014,6 +2043,50 @@ mod tests {
         assert_eq!(aw.turns, 2);
         // 2 distinct model calls (`23_000 - 20_000 = 3_000` across `1` step), NOT `3_000 / 5 = 600`!
         assert_eq!(aw.token_burn_per_turn, 3_000);
+    }
+
+    /// Claude Code writes the messages a compaction keeps again behind its boundary, with their old
+    /// times, and some still name a parent from before it.
+    #[test]
+    fn the_active_window_starts_at_the_boundary_though_a_kept_copy_names_an_older_parent() {
+        let mut rep = Report::default();
+        let mut pass = rep.session(None);
+        let msg = |role: Role, id: &str, parent: Option<&str>, second: i64, prompt: Option<u64>| {
+            let mut m = Message::new(role);
+            m.id = Some(id.into());
+            m.parent_id = parent.map(Into::into);
+            m.timestamp = chrono::DateTime::from_timestamp(second, 0);
+            m.usage = prompt.map(|tokens| crate::ir::Usage {
+                input_tokens: Some(tokens),
+                ..Default::default()
+            });
+            m.content.push(Block::from_text(format!("text of {id}").into()));
+            m
+        };
+        let mut old = msg(Role::User, "old", None, 1, None);
+        old.content.push(Block::from_text("X".repeat(40_000).into()));
+        let mut boundary = Message::of_kind(Role::System, MessageKind::CompactionBoundary, crate::Origin::Harness);
+        boundary.id = Some("boundary".into());
+        boundary.timestamp = chrono::DateTime::from_timestamp(10, 0);
+        for m in [
+            old,
+            msg(Role::Assistant, "reply", Some("old"), 2, Some(200_000)),
+            msg(Role::User, "ask", Some("reply"), 3, None),
+            boundary,
+            msg(Role::Assistant, "reply2", Some("boundary"), 2, Some(200_000)),
+            msg(Role::User, "ask2", Some("reply"), 3, None),
+            msg(Role::User, "next", Some("ask2"), 11, None),
+            msg(Role::Assistant, "answer", Some("next"), 12, Some(30_000)),
+        ] {
+            assert_eq!(pass.message(m), Flow::Continue);
+        }
+        pass.finish().unwrap();
+        let window = &rep.active_window;
+        assert!(window.from_compaction);
+        assert_eq!(window.messages, 4);
+        assert!(window.user_text < 100, "{}", window.user_text);
+        assert_eq!(window.first_prompt_tokens, Some(30_000));
+        assert_eq!(window.peak_context_tokens, 30_000);
     }
 
     #[test]
