@@ -86,10 +86,22 @@ fn read_side_proto(
     Ok(Some(Proto::read(&stage.file, at, byte_len)?))
 }
 
+/// A database whose write-ahead log is empty is opened without SQLite's snapshot, so a write under
+/// the read spoils it. The write leaves a log behind, which the next open pins: read again then.
 fn read(path: &Path, complete: bool, limit: i64) -> Result<jsonl::Read> {
-    let mut reads = ReadSet::default();
-    sqlite_files(path).for_each(|file| reads.record(&file));
-    let source = crate::json::JsonSource::capture_with_reads(path, &reads)?;
+    let mut retries = 2;
+    loop {
+        let mut reads = ReadSet::default();
+        sqlite_files(path).for_each(|file| reads.record(&file));
+        match read_once(path, complete, limit, &reads) {
+            Err(_) if retries > 0 && !reads.fresh(&mut Probe::default()) => retries -= 1,
+            read => return read,
+        }
+    }
+}
+
+fn read_once(path: &Path, complete: bool, limit: i64, reads: &ReadSet) -> Result<jsonl::Read> {
+    let source = crate::json::JsonSource::capture_with_reads(path, reads)?;
     let input = jsonl::Read::with(source)?;
     let output = Arc::new(ByteSource::arena()?);
     sqlite::open_ro(path)?.read_snapshot(|conn, _| project_rows(conn, complete, limit, &output))?;

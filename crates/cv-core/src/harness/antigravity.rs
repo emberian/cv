@@ -1512,7 +1512,8 @@ impl Adapter for Antigravity {
                             true,
                         ) {
                             Ok(verified) => adopt_verified(verified, &mut order, &mut codec, &mut native_only),
-                            Err(_) => {
+                            Err(error) => {
+                                eprintln!("cv: {} (antigravity) read without its native history: {error:#}", loc.id);
                                 order
                                     .coverage
                                     .limitations
