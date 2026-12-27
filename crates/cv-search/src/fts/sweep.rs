@@ -127,6 +127,21 @@ pub(super) fn source_bytes(job: &Job) -> u64 {
     }
 }
 
+/// The bytes before the mark a grown session goes on from. A mark this version cannot use saves
+/// nothing; one the source no longer fits is found out by the worker, which then reads it whole.
+fn already_read(job: &Job) -> u64 {
+    let Some(mark) = job
+        .mark
+        .as_ref()
+        .filter(|_| job.grew && job.dependencies_fresh)
+    else {
+        return 0;
+    };
+    cv_core::harness::for_harness(job.r.harness)
+        .filter(|adapter| mark.version == cv_core::resume::version(adapter.as_ref(), RESUME_TAG))
+        .map_or(0, |_| mark.offset())
+}
+
 pub(super) fn job_cost(group: &[Job]) -> u64 {
     group
         .iter()
@@ -139,7 +154,7 @@ pub(super) fn job_cost(group: &[Job]) -> u64 {
             None if j.r.path.extension().is_some_and(|ext| ext == "zst") => {
                 cv_core::codex_handoff::decoded_size_hint(&j.r.path).unwrap_or(IN_FLIGHT_BYTES)
             }
-            None => j.size.max(0) as u64,
+            None => (j.size.max(0) as u64).saturating_sub(already_read(j)),
         })
         .fold(0u64, u64::saturating_add)
         .min(IN_FLIGHT_BYTES)
