@@ -12,6 +12,7 @@ mod wire;
 use super::super::store::{bytes::ByteSource, sqlite};
 use super::*;
 use std::fs::File;
+use crate::source::{Baseline, FileId, Payload, Probe, Record};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use wire::Message as Proto;
@@ -249,6 +250,71 @@ fn step_has_content_or_render(file: &File, step: &Proto) -> Result<bool> {
     Ok(false)
 }
 
+/// What a whole scan of a parent's database found, kept in the catalog's `source_dependencies` so
+/// that the next process does not read an unchanged database again. The tag names what
+/// [`spawn_calls`] decides: a change to that changes it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct KeptCalls {
+    /// The database, its WAL and its journal when the scan began ([`identity`]).
+    files: Vec<Option<FileId>>,
+    pub(super) asked: HashSet<String>,
+    pub(super) calls: BTreeMap<String, String>,
+}
+
+impl Payload for KeptCalls {
+    const TAG: &'static str = "antigravity-spawn-calls";
+}
+
+/// The identities of `db` and its sidecars, an absent file as `None`; `None` when
+/// one of them cannot be identified, and so nothing about `db` may be kept.
+pub(super) fn identity(db: &Path) -> Option<Vec<Option<FileId>>> {
+    let mut probe = Probe::default();
+    std::iter::once(db.to_path_buf())
+        .chain(crate::source::sqlite_sidecars(db))
+        .map(|file| probe.file_id(&file))
+        .collect()
+}
+
+fn kept_row(db: &Path) -> crate::SessionRef {
+    crate::SessionRef::new(String::new(), Harness::Antigravity, db)
+}
+
+/// The kept scan of `db`, while its files are those it read.
+pub(super) fn kept_calls(db: &Path) -> Option<KeptCalls> {
+    let conn = crate::catalog::open_db()?;
+    let kept = crate::source::record_in::<KeptCalls>(&conn, KeptCalls::TAG, &kept_row(db))?.payload;
+    (identity(db)? == kept.files).then_some(kept)
+}
+
+/// Keep a whole scan of `db` that began at `files`, unless the database moved under it. A busy
+/// catalog is not waited for: the next process scans again.
+pub(super) fn keep_calls(
+    db: &Path,
+    files: Vec<Option<FileId>>,
+    asked: &HashSet<String>,
+    calls: &BTreeMap<String, String>,
+) {
+    if crate::env::frozen() || identity(db).as_ref() != Some(&files) {
+        return;
+    }
+    let Some(conn) = crate::catalog::open_db() else {
+        return;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    let kept = KeptCalls {
+        files,
+        asked: asked.clone(),
+        calls: calls.clone(),
+    };
+    // The payload names the files it was read from, so the record needs no baseline.
+    let none = Baseline {
+        primary: None,
+        stamp: None,
+        rows: None,
+    };
+    crate::source::replace_in(&conn, KeptCalls::TAG, &kept_row(db), &Record::new(none, kept));
+}
+
 /// The `invoke_subagent` or `swarm` (`action: "add"`) call that created each of `children`,
 /// from the result that names the conversation (`InvokeSubagent.results[].conversation_id`,
 /// direct `CortexStepInvokeSubagent` `step.last(143)`, or `swarm`'s `{"status":"added",...}` JSON).
@@ -263,21 +329,32 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
             return Ok(());
         }
         let has_metadata_col = sqlite::Select::of(conn, "steps").has("metadata");
-        // SQLite finds the rows that mention a child; only those are staged and decoded.
-        let mentions = vec!["instr(step_payload, CAST(? AS BLOB)) > 0"; children.len()].join(" OR ");
-        let sql = if has_metadata_col {
-            format!(
-                "SELECT rowid, COALESCE(length(metadata), 0) FROM steps WHERE step_payload IS NOT NULL AND ({mentions}) ORDER BY idx"
-            )
+        // Only rows that mention a child are staged and decoded. One pattern finds any of them in
+        // one pass of each payload: a test per child in SQL cost a swarm's children times its
+        // history, and SQLite refuses an expression past 1,000 of them.
+        let any = children.iter().map(|child| regex::escape(child)).collect::<Vec<_>>();
+        let mentions = regex::bytes::RegexBuilder::new(&any.join("|"))
+            .size_limit(64 << 20)
+            .build()?;
+        let metadata_len = if has_metadata_col {
+            "COALESCE(length(metadata), 0)"
         } else {
-            format!("SELECT rowid, 0 FROM steps WHERE step_payload IS NOT NULL AND ({mentions}) ORDER BY idx")
+            "0"
         };
-        let mut query = conn.prepare(&sql)?;
-        let rows: Vec<(i64, i64)> = query
-            .query_map(rusqlite::params_from_iter(children.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut query = conn.prepare(&format!(
+            "SELECT rowid, {metadata_len}, step_payload FROM steps WHERE step_payload IS NOT NULL ORDER BY idx"
+        ))?;
+        let mut steps = query.query([])?;
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        while let Some(step) = steps.next()? {
+            if step
+                .get_ref(2)?
+                .as_bytes()
+                .is_ok_and(|payload| mentions.is_match(payload))
+            {
+                rows.push((step.get(0)?, step.get(1)?));
+            }
+        }
         let stage = Stage::new()?;
         let file = &stage.file;
         let record_direct_invoke = |inv: &Proto, id: &str, calls: &mut BTreeMap<String, String>| -> Result<()> {
@@ -309,12 +386,7 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
                 Some(m) => Some(m),
                 None => read_side_proto(&stage, conn, "metadata", row, meta_len)?,
             };
-            let Some(call) = metadata
-                .as_ref()
-                .map(|m| inner(m, 4))
-                .transpose()?
-                .flatten()
-            else {
+            let Some(call) = metadata.as_ref().map(|m| inner(m, 4)).transpose()?.flatten() else {
                 continue;
             };
             let Some(id) = text(&call, 1).filter(|s| !s.is_empty()) else {
@@ -1765,7 +1837,8 @@ mod tests {
     #[test]
     fn sqlite_side_columns_recover_cleared_rows_and_direct_spawn_calls_match() {
         let world = crate::test_world("antigravity-side-columns");
-        let path = world.base.join("side.db");
+        std::fs::create_dir_all(world.base.join("conversations")).unwrap();
+        let path = world.base.join("conversations/p.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE steps (
@@ -1842,5 +1915,103 @@ mod tests {
 
         let found = spawn_calls(&path, &["child-143-uuid", "other"]).unwrap();
         assert_eq!(found.get("child-143-uuid").map(String::as_str), Some("call-direct-143"));
+        // A swarm larger than SQLite's expression depth still finds its spawn calls.
+        let mut swarm: Vec<String> = (0..1500).map(|i| format!("member-{i}")).collect();
+        swarm.push("child-143-uuid".into());
+        let swarm: Vec<&str> = swarm.iter().map(String::as_str).collect();
+        let found = spawn_calls(&path, &swarm).unwrap();
+        assert_eq!(found.get("child-143-uuid").map(String::as_str), Some("call-direct-143"));
+
+        // A sibling's truncated protobuf must not hide the requested child's spawn call.
+        let sub = world.base.join("brain/p/.system_generated/subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("other.json"), r#"{"conversationId":"other"}"#).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO steps(idx, step_payload) VALUES (2, ?1)",
+            rusqlite::params![b"\x0a\x7fother".as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+        let got = super::super::spawn_calls_in_session(&world.base, "p", None, &["child-143-uuid"]);
+        assert_eq!(got["child-143-uuid"], "call-direct-143");
+    }
+
+    #[test]
+    fn an_unchanged_parent_database_is_scanned_once_across_processes() {
+        let world = crate::test_world("antigravity-kept-spawn-calls");
+        std::fs::create_dir_all(world.base.join("conversations")).unwrap();
+        let path = world.base.join("conversations/p.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_payload BLOB);")
+            .unwrap();
+        let spawn = |conn: &rusqlite::Connection, idx: i64, call: &str, child: &str| {
+            let meta = bytes(4, &[bytes(1, call.as_bytes()), bytes(2, b"invoke_subagent")].concat());
+            let invoke = bytes(143, &bytes(10, &bytes(1, child.as_bytes())));
+            conn.execute(
+                "INSERT INTO steps(idx, metadata, step_payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![idx, meta, invoke],
+            )
+            .unwrap();
+        };
+        spawn(&conn, 0, "call-a", "child-a");
+        // Outside an operation nothing is shared in memory: each call is a new process's.
+        let read = |children: &[&str]| {
+            let before = super::super::SPAWN_SCANS.with(std::cell::Cell::get);
+            let found = super::super::spawn_calls_in_session(&world.base, "p", None, children);
+            (found, super::super::SPAWN_SCANS.with(std::cell::Cell::get) - before)
+        };
+        let a = BTreeMap::from([("child-a".to_owned(), "call-a".to_owned())]);
+        let catalog = || crate::catalog::open_db().unwrap();
+        let records = || -> i64 {
+            catalog()
+                .query_row(
+                    "SELECT count(*) FROM source_dependencies WHERE consumer=?1",
+                    [KeptCalls::TAG],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        {
+            let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
+            assert_eq!(read(&["child-a"]), (a.clone(), 1));
+        }
+        assert_eq!(records(), 0, "a frozen read writes nothing");
+        assert_eq!(read(&["child-a"]), (a.clone(), 1));
+        assert_eq!(read(&["child-a"]), (a.clone(), 0));
+        {
+            let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
+            assert_eq!(read(&["child-a"]), (a.clone(), 0));
+        }
+        // A child nobody asked about is a miss, and then an answer: no call made it.
+        assert_eq!(read(&["child-a", "child-b"]), (a.clone(), 1));
+        assert_eq!(read(&["child-a", "child-b"]), (a.clone(), 0));
+        spawn(&conn, 1, "call-b", "child-b");
+        let mut both = a.clone();
+        both.insert("child-b".into(), "call-b".into());
+        assert_eq!(read(&["child-a", "child-b"]), (both.clone(), 1));
+        assert_eq!(read(&["child-a", "child-b"]), (both.clone(), 0));
+        catalog()
+            .execute(
+                "UPDATE source_dependencies SET record=X'7B7D' WHERE consumer=?1",
+                [KeptCalls::TAG],
+            )
+            .unwrap();
+        assert_eq!(read(&["child-a"]), (a.clone(), 1));
+        // A scan that failed is not kept, nor is the narrower one that answers after it.
+        catalog().execute("DELETE FROM source_dependencies", []).unwrap();
+        conn.execute(
+            "INSERT INTO steps(idx, step_payload) VALUES (2, ?1)",
+            [b"\x0a\x7fchild-c".as_slice()],
+        )
+        .unwrap();
+        std::fs::create_dir_all(world.base.join("brain/p/.system_generated/subagents")).unwrap();
+        std::fs::write(
+            world.base.join("brain/p/.system_generated/subagents/child-c.json"),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(read(&["child-a"]), (a.clone(), 2));
+        assert_eq!(records(), 0);
     }
 }

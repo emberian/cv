@@ -1369,7 +1369,8 @@ impl PlanState {
         if let Some(m) = metadata.get(&r.session_selector()) { let now = DiscoveryMetadata::new(r, prov); eprintln!("DBG meta {} {:?} prov={}", r.id, m.session.changed_fields(&now.session).collect::<Vec<_>>(), (&m.parent_id,&m.agent_id,&m.workflow)==(&now.parent_id,&now.agent_id,&now.workflow)); }
         (
             fts_fresh,
-            (is_pack || cv_core::harness::for_harness(r.harness).is_some()).then_some(job),
+            // Only whether it is read: detecting the store here listed its roots once per session.
+            (is_pack || cv_core::harness::rootless(r.harness).is_some()).then_some(job),
         )
     }
 }
@@ -3226,7 +3227,7 @@ fn pass_needed_with_catalog(dir: &Path, refs: &[cv_core::SessionRef], check_cata
     let aliases = Default::default();
     for (r, prov) in preferred_index_candidates(candidates) {
         let is_pack = cv_core::custody::is_pack_ref(r);
-        if !is_pack && cv_core::harness::for_harness(r.harness).is_none() {
+        if !is_pack && cv_core::harness::rootless(r.harness).is_none() {
             continue;
         }
         let r = &*live::as_indexed(r, &metadata, &aliases);
