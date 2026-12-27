@@ -614,11 +614,21 @@ fn unsplit(path: &Path) -> Vec<RunSlice> {
     }]
 }
 
+/// Whether `session`'s segment of `below` has no other to be joined with: no other session holds
+/// one, or `session` only names a link to a file elsewhere. A link is no segment, so [`Joined`]
+/// never has its answer, and deciding it read every segment whole on each pass to say this.
+fn stands_alone(project: &ProjectAgents, session: &Path, below: &Path) -> bool {
+    let holders = project.holders(below);
+    holders.iter().all(|dir| dir == session)
+        || (!holders.iter().any(|dir| dir == session)
+            && fs::symlink_metadata(session.join(below)).is_ok_and(|md| md.file_type().is_symlink()))
+}
+
 fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
     let Some(((session, below), project)) = place(path).zip(project) else {
         return unsplit(path);
     };
-    if project.holders(below).iter().all(|dir| dir == session) {
+    if stands_alone(project, session, below) {
         return unsplit(path);
     }
     Joined::of(project, below)
@@ -880,8 +890,7 @@ impl Beside {
         let Some(project) = self.project.as_deref() else {
             return path.to_path_buf();
         };
-        let holders = project.holders(below);
-        if holders.iter().all(|dir| dir == session) {
+        if stands_alone(project, session, below) {
             return path.to_path_buf();
         }
 
@@ -1246,6 +1255,22 @@ mod tests {
         )
         .unwrap();
         check("the kept answer is damaged", 3, true);
+    }
+
+    /// A session that links another's agent has no segment of its own: nothing is read to say so.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_another_sessions_agent_stands_alone_without_a_read() {
+        let w = crate::test_world("claude-agent-linked-alone");
+        let project = w.base.join("projects").join("-p");
+        let agent = |s: &str| project.join(s).join("subagents").join("agent-a1.jsonl");
+        write(&agent("s1"), &[rec("x1", None, "one")]);
+        fs::create_dir_all(agent("s2").parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(agent("s1"), agent("s2")).unwrap();
+        SEGMENT_SCANS.with(|n| n.set(0));
+        assert_eq!(Beside::of(&project.join("s2.jsonl")).tip(&agent("s2")), agent("s2"));
+        assert_eq!(runs(&agent("s2")), unsplit(&agent("s2")));
+        assert_eq!(SEGMENT_SCANS.with(std::cell::Cell::get), 0);
     }
 
     /// Checking a project's directories costs a `stat` of each: one operation does it once, not
