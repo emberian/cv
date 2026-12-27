@@ -620,11 +620,12 @@ impl Adapter for Claude {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("agent-"))
         {
-            deps.files.push(r.path.with_extension("meta.json"));
+            // Claude Code rewrites it whenever the agent starts or ends.
+            deps.members.push((r.path.with_extension("meta.json"), META_MEMBERS));
             // A segment split off by an in-place resume is read with the ones it continues ([`chain`]).
             let before = chain::predecessors_with_probe(&r.path, Some(probe));
             if let Some(root) = before.first() {
-                deps.files.push(root.with_extension("meta.json"));
+                deps.members.push((root.with_extension("meta.json"), META_MEMBERS));
             }
             deps.files.extend(before);
         }
@@ -1588,9 +1589,13 @@ fn read_meta(path: &Path) -> Result<(Option<String>, Option<String>, Option<Stri
     #[cfg(test)]
     record_forest_read("metadata", path);
     let v = sidecar::read(path)?;
-    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    Ok((s("agentType"), s("description"), s("toolUseId")))
+    let [agent_type, description, tool_use_id] =
+        META_MEMBERS.map(|k| v.get(k).and_then(Value::as_str).map(str::to_string));
+    Ok((agent_type, description, tool_use_id))
 }
+
+/// All a read takes of an agent's `*.meta.json`.
+const META_MEMBERS: &[&str; 3] = &["agentType", "description", "toolUseId"];
 
 /// The sub-agent's final return value as text: the last assistant text turn in its transcript
 /// (what a `general-purpose`/`Explore` agent hands back to its parent, surfaced in the parent's

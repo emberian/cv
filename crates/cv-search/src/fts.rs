@@ -7910,6 +7910,40 @@ mod tests {
         assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 0);
     }
 
+    /// Claude Code rewrites an agent's meta file whenever the agent starts or ends. Only the
+    /// members a read takes make it another input.
+    #[test]
+    fn an_agent_meta_rewrite_of_members_no_read_takes_changes_nothing() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let parent = write_claude(&sdir, "parent-meta", "orchestrator");
+        let agent = write_subagent(&parent, "meta", "zqmetabody");
+        let r = sref("agent-meta", "agent", agent.to_string_lossy().into_owned());
+        let meta = |role: &str, finished: bool| {
+            let meta = format!(
+                r#"{{"agentType":"builder","description":"{role}","toolUseId":"spawn","finished":{finished}}}"#
+            );
+            std::fs::write(agent.with_extension("meta.json"), meta).unwrap();
+        };
+        let changed = || {
+            let sources = (
+                cv_core::events::needs_ingest(&r),
+                cv_core::catalog::AffordanceTable::load().stale(&r),
+            );
+            (sources, sweep(&dir, vec![r.clone()], false).unwrap().changed)
+        };
+        meta("first role", false);
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(changed(), ((false, false), 0));
+        meta("first role", true);
+        assert_eq!(changed(), ((false, false), 0), "no read takes `finished`");
+        meta("second role", true);
+        assert_eq!(changed(), ((true, true), 1));
+        assert_eq!(changed(), ((false, false), 0));
+        std::fs::remove_file(agent.with_extension("meta.json")).unwrap();
+        assert_eq!(changed(), ((true, true), 1), "a removed file is a change");
+    }
+
     #[test]
     fn auxiliary_wal_only_updates_refresh_search_events_and_counts() {
         let _home = IsolatedHome::new();
