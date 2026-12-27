@@ -129,6 +129,8 @@ struct CapturedSource {
     reads: Option<Arc<crate::source::ReadSet>>,
     sqlite_guard: Option<Arc<SqliteSessionGuard>>,
     decoded: std::sync::Mutex<Option<Arc<crate::harness::store::bytes::ByteSource>>>,
+    /// Readers hold a private snapshot of the file ([`JsonSource::hold_snapshot`]).
+    held: std::sync::atomic::AtomicBool,
 }
 impl PartialEq for CapturedSource {
     fn eq(&self, other: &Self) -> bool {
@@ -246,9 +248,29 @@ impl JsonSource {
             reads,
             sqlite_guard,
             decoded: std::sync::Mutex::new(None),
+            held: Default::default(),
         })))
     }
+    /// The bytes read from here on are a private snapshot taken of this file, so a later write to
+    /// it no longer fails a check. Refused when the path names another file by now.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn hold_snapshot(&self) -> Result<()> {
+        let now = file_id(&std::fs::metadata(&self.0.path)?)?;
+        anyhow::ensure!(
+            (now.dev, now.ino) == (self.0.identity.dev, self.0.identity.ino),
+            "JSON source replaced: {}",
+            self.0.path.display()
+        );
+        self.0.held.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    fn holds_snapshot(&self) -> bool {
+        self.0.held.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn check(&self) -> Result<()> {
+        if self.holds_snapshot() {
+            return Ok(());
+        }
         if let Some(guard) = &self.0.sqlite_guard {
             anyhow::ensure!(
                 guard.valid(),
@@ -319,6 +341,9 @@ impl JsonSource {
         self.0.prefix.is_some()
     }
     pub(crate) fn check_metadata(&self, metadata: Metadata) -> Result<()> {
+        if self.holds_snapshot() {
+            return Ok(());
+        }
         anyhow::ensure!(
             self.holds(&file_id(&metadata)?),
             "JSON source changed: {}",

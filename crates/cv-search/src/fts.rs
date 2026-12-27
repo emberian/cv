@@ -1505,7 +1505,15 @@ fn job_out(
     // A source that changed under the pass (a writer, a rewrite) is retried once, whole; the
     // failed staging is discarded before retrying. A failure on unchanged sources is
     // the session's own and is reported.
-    if result.is_err() && !cv_core::source::unchanged(&job.r, &job.source) {
+    if let Some(error) = result
+        .as_ref()
+        .err()
+        .filter(|_| !cv_core::source::unchanged(&job.r, &job.source))
+    {
+        eprintln!(
+            "cv: {} ({}) changed while it was read; reading it again: {error:#}",
+            job.r.id, job.r.harness
+        );
         job.existing |= job.fts;
         failure_source = cv_core::source::Probe::default().snapshot(&job.r);
         result = whole(&job);
