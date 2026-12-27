@@ -143,7 +143,7 @@ impl<'a> RangeSource<'a> {
         simdutf8::basic::from_utf8(body).map_err(|_| crate::json::InvalidJson.into())
     }
     fn of_bytes(captured: Option<crate::json::JsonSource>, bytes: &'a ByteSource, original: bool) -> Result<Self> {
-        let len = bytes.byte_len()?;
+        let len = bytes.known_or_verified_len()?;
         let backing = match (bytes.memory_bytes(), bytes.as_positioned()) {
             (Some(memory), _) => Backing::Bytes(memory, 0, false),
             (None, Some(source)) => Backing::Positioned(source),

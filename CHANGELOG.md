@@ -22,6 +22,10 @@
 - `cv serve` resumes lane task enrichment from saved task checkpoints.
 - Offline bus appends check for duplicate operations without scanning the queue.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- A Claude transcript half compressed, or a compressed tool output, is read whole or named; a compressed sub-agent is found by its id.
+- A `pack` that reads back nothing its recall matched names each session and why in its refusal.
+- A compressed transcript is read in place, without a temp copy; `$CV_COMPRESSED_READS=copy` decodes into one instead.
+- A Claude transcript compressed in place (`.jsonl.zst`) is listed, indexed, searched and shown as its plain twin.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
@@ -179,6 +183,7 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- A compressed transcript (`.jsonl.zst`) whose header does not state its size is decoded once, not up to three times.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 

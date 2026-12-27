@@ -538,7 +538,8 @@ fn strip_zst_suffix(name: &str) -> String {
 
 fn decode_zst_entry(name: &str, bytes: &[u8], max_bytes: u64, total_cap: u64) -> Result<(String, Vec<u8>), String> {
     use std::io::Read as _;
-    let reader = crate::harness::store::zst::decoder(std::io::Cursor::new(bytes)).map_err(|e| format!("zstd: {e}"))?;
+    let reader =
+        crate::harness::store::zst::whole_decoder(std::io::Cursor::new(bytes)).map_err(|e| format!("zstd: {e}"))?;
     let mut out = Vec::new();
     reader
         .take(max_bytes.saturating_add(1))
@@ -553,6 +554,19 @@ fn decode_zst_entry(name: &str, bytes: &[u8], max_bytes: u64, total_cap: u64) ->
         return Err(format!("zstd entry {name:?} decoded past {max_bytes} bytes"));
     }
     Ok((strip_zst_suffix(name), out))
+}
+
+/// A transcript's compressed half and the plain rest written since, as one: what the plain one
+/// already holds of the other is not repeated ([`claude::chain::own_start`]).
+fn join_halves(mut first: Vec<u8>, own: Vec<u8>) -> Vec<u8> {
+    let Ok(Some(start)) = claude::chain::own_start(own.as_slice(), first.as_slice()) else {
+        return own;
+    };
+    if first.last().is_some_and(|b| *b != b'\n') {
+        first.push(b'\n');
+    }
+    first.extend_from_slice(&own[start as usize..]);
+    first
 }
 
 struct PendingEntry {
@@ -613,21 +627,40 @@ fn ingest_files_inner_with_zst_caps(
     let mut pending_unknown: Vec<PendingEntry> = Vec::new();
     let mut zst_total_decoded: u64 = 0;
 
+    // A transcript a compressor split comes as `<name>.jsonl.zst` and the plain rest beside it: one session.
+    let packed: std::collections::HashSet<String> = files
+        .iter()
+        .filter(|(name, bytes)| name.ends_with(".jsonl.zst") && is_zst_entry(name, bytes))
+        .map(|(name, _)| strip_zst_suffix(name))
+        .collect();
+    let (rests, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(name, _)| packed.contains(name));
+    let mut rests: std::collections::HashMap<String, Vec<u8>> = rests.into_iter().collect();
+
     for (idx, (raw_name, raw_bytes)) in files.into_iter().enumerate() {
+        let rest = rests.remove_entry(&strip_zst_suffix(&raw_name));
         let (name, bytes) = if is_zst_entry(&raw_name, &raw_bytes) {
             let remaining = max_total_zst.saturating_sub(zst_total_decoded);
             let entry_cap = max_entry_zst.min(remaining);
             match decode_zst_entry(&raw_name, &raw_bytes, entry_cap, max_total_zst) {
                 Ok((dec_name, dec_bytes)) => {
                     zst_total_decoded = zst_total_decoded.saturating_add(dec_bytes.len() as u64);
-                    (dec_name, dec_bytes)
+                    match rest {
+                        Some((_, rest)) => (dec_name, join_halves(dec_bytes, rest)),
+                        None => (dec_name, dec_bytes),
+                    }
                 }
                 Err(reason) => {
                     if first_parse_err.is_none() {
                         first_parse_err = Some(anyhow::anyhow!("{reason}"));
                     }
-                    skipped.push(SkippedEntry { path: raw_name, reason });
-                    continue;
+                    skipped.push(SkippedEntry {
+                        path: raw_name.clone(),
+                        reason,
+                    });
+                    match rest {
+                        Some(rest) => rest,
+                        None => continue,
+                    }
                 }
             }
         } else {
@@ -2535,6 +2568,33 @@ mod tests {
             assert_eq!(capped.skipped.len(), 1);
             assert!(capped.skipped[0].reason.contains("aggregate decompressed budget"));
         }
+    }
+
+    /// The two halves a compressor leaves of one transcript are one session, in either order; a damaged first
+    /// half is named and the rest still read.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_transcript_in_a_compressed_half_and_a_plain_rest_is_one_session() {
+        let row = |uuid: &str, parent: &str, text: &str| {
+            format!(
+                r#"{{"type":"user","sessionId":"abc","parentUuid":{parent},"uuid":"{uuid}","cwd":"/home/x","timestamp":"2025-01-01T00:00:00Z","message":{{"role":"user","content":"{text}"}}}}"#
+            ) + "\n"
+        };
+        let (first, rest) = (row("u1", "null", "newts"), row("u2", "\"u1\"", "toads"));
+        let half = (
+            "p/abc.jsonl.zst".to_string(),
+            zstd::encode_all(first.as_bytes(), 1).unwrap(),
+        );
+        let plain = ("p/abc.jsonl".to_string(), rest.into_bytes());
+        for files in [vec![half.clone(), plain.clone()], vec![plain.clone(), half.clone()]] {
+            let sessions = ingest_files(files).unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].messages.len(), 2);
+        }
+        let broken = (half.0.clone(), half.1[..half.1.len() / 2].to_vec());
+        let report = ingest_files_with_report(vec![plain, broken]).unwrap();
+        assert_eq!((report.sessions.len(), report.skipped.len()), (1, 1));
+        assert_eq!(report.skipped[0].path, half.0);
     }
 
     #[test]

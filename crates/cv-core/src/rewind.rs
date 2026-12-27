@@ -358,6 +358,7 @@ fn rewind_session_after_scan(
             r.harness
         )
     })?;
+    crate::harness::claude::chain::refuse_packed(&r.path)?;
     let (source_guard, file) =
         PrefixReadGuard::capture(&r.path).with_context(|| format!("reading {}", r.path.display()))?;
     let size = source_guard.source.len();

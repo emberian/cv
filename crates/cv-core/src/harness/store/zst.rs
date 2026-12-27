@@ -46,6 +46,56 @@ pub(crate) fn decoder<R: Read>(input: R) -> io::Result<impl Read> {
     ruzstd::decoding::StreamingDecoder::new(input).map_err(io::Error::other)
 }
 
+/// A reader over every zstd frame of `input`: a file compressed in parts holds one for each. Bytes
+/// after the last that are no frame are an error.
+#[cfg(all(feature = "zstd", not(target_family = "wasm")))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    use std::io::BufRead;
+    let mut decoded = io::BufReader::with_capacity(super::IO_CHUNK, zstd::stream::read::Decoder::new(input)?);
+    decoded.fill_buf()?;
+    Ok(decoded)
+}
+
+#[cfg(all(feature = "zstd", target_family = "wasm"))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    Frames::new(input)
+}
+
+#[cfg(not(feature = "zstd"))]
+pub(crate) fn whole_decoder<R: Read>(input: R) -> io::Result<impl Read> {
+    decoder(input)
+}
+
+/// [`whole_decoder`] where ruzstd decodes, one frame at a time.
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+struct Frames<R: Read>(Option<ruzstd::decoding::StreamingDecoder<io::BufReader<R>, ruzstd::decoding::FrameDecoder>>);
+
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+impl<R: Read> Frames<R> {
+    fn new(input: R) -> io::Result<Self> {
+        let first = ruzstd::decoding::StreamingDecoder::new(io::BufReader::new(input)).map_err(io::Error::other)?;
+        Ok(Self(Some(first)))
+    }
+}
+
+#[cfg(all(feature = "zstd", any(test, target_family = "wasm")))]
+impl<R: Read> Read for Frames<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use std::io::BufRead;
+        while let Some(frame) = &mut self.0 {
+            let n = frame.read(out)?;
+            if n > 0 || out.is_empty() {
+                return Ok(n);
+            }
+            let mut input = self.0.take().expect("a frame was just read").into_inner();
+            if !input.fill_buf()?.is_empty() {
+                self.0 = Some(ruzstd::decoding::StreamingDecoder::new(input).map_err(io::Error::other)?);
+            }
+        }
+        Ok(0)
+    }
+}
+
 /// A disabled decoder is an explicit failed demand, never compressed bytes presented as JSONL.
 #[cfg(not(feature = "zstd"))]
 pub(crate) fn decoder<R: Read>(_: R) -> io::Result<std::io::Empty> {
@@ -87,6 +137,513 @@ pub(crate) fn frame_content_size(head: &[u8]) -> Option<u64> {
     let mut value = [0u8; 8];
     value[..size].copy_from_slice(head.get(at..at + size)?);
     Some(u64::from_le_bytes(value) + if size == 2 { 256 } else { 0 })
+}
+
+/// A single-frame compressed source (a `<name>.jsonl.zst` compressed in place) read by decoded
+/// offset with no decoded copy. A pass over its lines decodes it forward ([`Self::decoder`]); a
+/// read by position (a span resolved after its record was read, a record read again by range)
+/// decodes forward to it and keeps the last [`BEHIND`] bytes for a reader that steps back within
+/// them. A read before those decodes the frame again from its start; past [`RESTARTS`] of those
+/// the source decodes once into a private copy ([`super::bytes::ByteSource::arena`]) and every
+/// later read is served from it, so an out-of-order reader costs at most what the copy cost.
+/// Decoding a single frame needs its whole history: zstd offers no seek into one.
+pub(crate) struct Inflated {
+    compressed: std::sync::Arc<std::fs::File>,
+    dev: crate::io_admission::DeviceId,
+    compressed_len: u64,
+    total_len: std::sync::OnceLock<u64>,
+    verified_len: AtomicU64,
+    at: std::sync::Mutex<Position>,
+    copy: std::sync::OnceLock<Box<super::bytes::ByteSource>>,
+    #[cfg(test)]
+    decoder_opens: std::sync::atomic::AtomicUsize,
+}
+
+/// Decoded bytes a read by position keeps behind its decoder: 8 MiB (64 KiB in tests), with
+/// as much again before they are trimmed.
+pub(crate) const BEHIND: usize = if cfg!(test) { 64 << 10 } else { 8 << 20 };
+
+/// Reads by position that may decode an [`Inflated`] source again from its start before it is
+/// decoded once into a private copy.
+pub(crate) const RESTARTS: u32 = 8;
+
+/// Where a read by position has decoded to: the decoder, the offset just past what it gave, and
+/// the last bytes it gave (`behind` ends at `end`).
+#[derive(Default)]
+struct Position {
+    decoder: Option<Box<dyn Read + Send>>,
+    end: u64,
+    behind: Vec<u8>,
+    restarts: u32,
+    eof: bool,
+}
+
+/// A captured source's compressed bytes, read by position from its own descriptor.
+struct Compressed {
+    file: std::sync::Arc<std::fs::File>,
+    dev: crate::io_admission::DeviceId,
+    at: u64,
+    end: u64,
+}
+
+impl Read for Compressed {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = (self.end - self.at).min(out.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let n = super::bytes::read_at_dev(&self.file, self.dev, &mut out[..n], self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::fmt::Debug for Inflated {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Inflated")
+            .field("compressed_len", &self.compressed_len)
+            .field("len", &self.total_len.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inflated {
+    /// The first `compressed_len` bytes of `file` (a captured source's descriptor, `path` naming
+    /// it in errors) as the frames they hold. Frame headers are walked without decompressing so
+    /// trailing garbage fails here and frames that declare their content size set `total_len`
+    /// upfront; frames without a declared size leave `total_len` lazy until EOF or an explicit
+    /// length demand, reusing the decoder already opened here for the first forward pass.
+    pub(crate) fn open(file: &std::fs::File, compressed_len: u64, path: &std::path::Path) -> anyhow::Result<Self> {
+        let compressed = std::sync::Arc::new(file.try_clone()?);
+        let dev = super::bytes::file_dev(&compressed)?;
+        let source = Self {
+            compressed,
+            dev,
+            compressed_len,
+            total_len: std::sync::OnceLock::new(),
+            verified_len: AtomicU64::new(0),
+            at: std::sync::Mutex::default(),
+            copy: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            decoder_opens: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let decoder = source
+            .decoder()
+            .map_err(|e| anyhow::anyhow!("zstd header of {}: {e}", path.display()))?;
+        if let Some(len) = source
+            .scan_frames()
+            .map_err(|e| anyhow::anyhow!("decoding {}: {e}", path.display()))?
+        {
+            let _ = source.total_len.set(len);
+        }
+        if let Ok(mut at) = source.at.lock() {
+            at.decoder = Some(decoder);
+        }
+        Ok(source)
+    }
+
+    /// Walk frame and block headers without decompressing: fails on non-zstd trailing bytes after
+    /// a complete frame or reserved block types, and returns `Some(total)` when every standard
+    /// frame declares its decoded length and reaches `compressed_len`.
+    fn scan_frames(&self) -> io::Result<Option<u64>> {
+        let mut at = 0u64;
+        let mut total: Option<u64> = Some(0);
+        let mut read = self.compressed();
+        while at < self.compressed_len {
+            read.at = at;
+            let mut head = [0u8; 18];
+            let mut n = 0;
+            while n < head.len() {
+                match read.read(&mut head[n..])? {
+                    0 => break,
+                    got => n += got,
+                }
+            }
+            if n < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing bytes after zstd frame",
+                ));
+            }
+            let magic = u32::from_le_bytes(head[..4].try_into().unwrap());
+            if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+                if n < 8 {
+                    return Ok(None);
+                }
+                let size = u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+                let Some(next) = at.checked_add(8).and_then(|v| v.checked_add(size)) else {
+                    return Ok(None);
+                };
+                if next > self.compressed_len {
+                    return Ok(None);
+                }
+                at = next;
+                continue;
+            }
+            if magic != ZSTD_FRAME_MAGIC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing bytes after zstd frame",
+                ));
+            }
+            let frame_size = frame_content_size(&head[..n]);
+            total = total.zip(frame_size).and_then(|(acc, add)| acc.checked_add(add));
+            let Some(next) = self.frame_end_at(at, &head[..n])? else {
+                return Ok(None);
+            };
+            if next > self.compressed_len {
+                return Ok(None);
+            }
+            at = next;
+        }
+        Ok(total)
+    }
+
+    /// Where the frame that begins with `head` at `start` ends, by its block headers (RFC 8878 §3.1.1.2).
+    fn frame_end_at(&self, start: u64, head: &[u8]) -> io::Result<Option<u64>> {
+        let Some(&descriptor) = head.get(4) else {
+            return Ok(None);
+        };
+        let single_segment = descriptor & 0x20 != 0;
+        let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
+        let size = [u64::from(single_segment), 2, 4, 8][usize::from(descriptor >> 6)];
+        let header_len = 5 + u64::from(!single_segment) + dictionary + size;
+        let mut read = self.compressed();
+        let Some(pos) = start.checked_add(header_len) else {
+            return Ok(None);
+        };
+        read.at = pos;
+        loop {
+            let mut block = [0u8; 4];
+            if read.at >= read.end || read.read_exact(&mut block[..3]).is_err() {
+                return Ok(None);
+            }
+            let block = u32::from_le_bytes(block);
+            let block_type = (block >> 1) & 3;
+            if block_type == 3 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "reserved zstd block type"));
+            }
+            let payload = if block_type == 1 { 1 } else { u64::from(block >> 3) };
+            let Some(next) = read.at.checked_add(payload) else {
+                return Ok(None);
+            };
+            read.at = next;
+            if block & 1 != 0 {
+                let checksum = if descriptor & 4 != 0 { 4 } else { 0 };
+                return Ok(read.at.checked_add(checksum));
+            }
+        }
+    }
+
+    /// Where the frame that begins with `head` ends, by its block headers (RFC 8878 §3.1.1.2).
+    #[cfg(test)]
+    fn first_frame_end(&self, head: &[u8]) -> io::Result<u64> {
+        Ok(self.frame_end_at(0, head)?.unwrap_or(u64::MAX))
+    }
+
+    fn compressed(&self) -> Compressed {
+        Compressed {
+            file: self.compressed.clone(),
+            dev: self.dev,
+            at: 0,
+            end: self.compressed_len,
+        }
+    }
+
+    /// The decoded bytes from the start, for one forward pass.
+    pub(crate) fn decoder(&self) -> io::Result<Box<dyn Read + Send>> {
+        #[cfg(test)]
+        self.decoder_opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(whole_decoder(self.compressed())?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoder_opens(&self) -> usize {
+        self.decoder_opens.load(Ordering::Relaxed)
+    }
+
+    /// Exact decoded length when known (from the frame header or an earlier pass to EOF), else the
+    /// highest decoded offset already produced by this source's decoder.
+    pub(crate) fn known_or_verified_len(&self) -> u64 {
+        self.total_len
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.verified_len.load(Ordering::Acquire))
+    }
+
+    /// Exact decoded length, finishing the current forward decode to EOF once when the frame
+    /// header did not declare it.
+    pub(crate) fn total_len(&self) -> io::Result<u64> {
+        if let Some(&len) = self.total_len.get() {
+            return Ok(len);
+        }
+        if let Some(copy) = self.copy.get().and_then(|copy| copy.as_positioned()) {
+            let len = copy.len();
+            let _ = self.total_len.set(len);
+            self.verified_len.fetch_max(len, Ordering::Release);
+            return Ok(len);
+        }
+        let mut position = self
+            .at
+            .lock()
+            .map_err(|_| io::Error::other("inflated source poisoned"))?;
+        if let Some(&len) = self.total_len.get() {
+            return Ok(len);
+        }
+        if position.eof {
+            let len = position.end;
+            let _ = self.total_len.set(len);
+            return Ok(len);
+        }
+        if position.decoder.is_none() {
+            *position = Position {
+                decoder: Some(self.decoder()?),
+                restarts: position.restarts,
+                ..Position::default()
+            };
+        }
+        let decoder = position.decoder.as_mut().expect("a decoder was just made");
+        let rest = match io::copy(decoder, &mut io::sink()) {
+            Ok(n) => n,
+            Err(error) => {
+                *position = Position {
+                    restarts: position.restarts,
+                    ..Position::default()
+                };
+                return Err(error);
+            }
+        };
+        let end = position.end + rest;
+        if rest > 0 {
+            // `io::sink()` discarded the bytes after the old `behind`, so reset the reader state
+            // rather than charging a later first positional read as a restart.
+            *position = Position {
+                restarts: position.restarts,
+                ..Position::default()
+            };
+        } else {
+            position.eof = true;
+            position.decoder = None;
+        }
+        let _ = self.total_len.set(end);
+        self.verified_len.fetch_max(end, Ordering::Release);
+        Ok(end)
+    }
+
+    fn trim_behind(position: &mut Position, keep_from: u64) {
+        if position.behind.len() < 2 * BEHIND {
+            return;
+        }
+        let cur_start = position.end - position.behind.len() as u64;
+        let min_start = keep_from.min(position.end.saturating_sub(BEHIND as u64));
+        if min_start > cur_start {
+            let cut = (min_start - cur_start) as usize;
+            position.behind.drain(..cut);
+        }
+    }
+
+    fn decode_chunk(position: &mut Position, want: usize) -> io::Result<usize> {
+        let Position { decoder, behind, .. } = position;
+        let kept = behind.len();
+        behind.resize(kept + want, 0);
+        let decoder = decoder.as_mut().expect("a decoder was just made");
+        let n = loop {
+            match decoder.read(&mut behind[kept..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        };
+        let n = match n {
+            Ok(n) => n,
+            Err(error) => {
+                *position = Position {
+                    restarts: position.restarts,
+                    ..Position::default()
+                };
+                return Err(error);
+            }
+        };
+        behind.truncate(kept + n);
+        position.end += n as u64;
+        Ok(n)
+    }
+
+    /// Append up to `max_bytes` of decoded bytes starting at `cursor` into `out`, sharing this
+    /// source's single forward decoder and keeping at least `keep_from..` (and `BEHIND` bytes
+    /// behind the frontier) in memory so `Positioned::read_at` calls from a line visitor hit
+    /// memory instead of decoding the frame a second time. Returns `Ok(0)` at EOF.
+    pub(crate) fn stream_into(
+        &self,
+        cursor: u64,
+        keep_from: u64,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        if max_bytes == 0 || self.total_len.get().is_some_and(|&len| cursor >= len) {
+            return Ok(0);
+        }
+        if let Some(copy) = self.copy.get().and_then(|copy| copy.as_positioned()) {
+            let kept = out.len();
+            out.resize(kept + max_bytes, 0);
+            let n = copy.read_at(&mut out[kept..], cursor)?;
+            out.truncate(kept + n);
+            return Ok(n);
+        }
+        let mut position = self
+            .at
+            .lock()
+            .map_err(|_| io::Error::other("inflated source poisoned"))?;
+        let start = position.end - position.behind.len() as u64;
+        if cursor >= start && cursor < position.end {
+            let from = (cursor - start) as usize;
+            let n = max_bytes.min(position.behind.len() - from);
+            out.extend_from_slice(&position.behind[from..from + n]);
+            return Ok(n);
+        }
+        if position.eof && cursor >= position.end {
+            return Ok(0);
+        }
+        if position.decoder.is_none() || cursor < start {
+            *position = Position {
+                decoder: Some(self.decoder()?),
+                restarts: position.restarts,
+                ..Position::default()
+            };
+        }
+        while position.end <= cursor {
+            Self::trim_behind(&mut position, keep_from);
+            let want = if position.end == cursor {
+                max_bytes.max(super::IO_CHUNK)
+            } else {
+                super::IO_CHUNK
+            };
+            let got = Self::decode_chunk(&mut position, want)?;
+            if got == 0 {
+                if let Some(&expected) = self.total_len.get() {
+                    if position.end < expected {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "compressed source decoded short of its length",
+                        ));
+                    }
+                } else {
+                    let _ = self.total_len.set(position.end);
+                }
+                position.eof = true;
+                position.decoder = None;
+                self.verified_len.fetch_max(position.end, Ordering::Release);
+                return Ok(0);
+            }
+            self.verified_len.fetch_max(position.end, Ordering::Release);
+        }
+        let start = position.end - position.behind.len() as u64;
+        let from = (cursor - start) as usize;
+        let n = max_bytes.min(position.behind.len() - from);
+        out.extend_from_slice(&position.behind[from..from + n]);
+        Ok(n)
+    }
+
+    /// Whether the decoded stream has a byte at `at` (for `prefix` boundary checks without
+    /// scanning to EOF).
+    pub(crate) fn has_byte_at(&self, at: u64) -> io::Result<bool> {
+        let mut one = Vec::with_capacity(1);
+        Ok(self.stream_into(at, at, 1, &mut one)? > 0)
+    }
+
+    /// The private copy reads by position fall back to, decoded on first use.
+    fn copied(&self) -> io::Result<&dyn super::bytes::Positioned> {
+        if self.copy.get().is_none() {
+            let copy = super::bytes::ByteSource::arena()?;
+            let size_hint = self
+                .total_len
+                .get()
+                .and_then(|&len| usize::try_from(len).ok())
+                .unwrap_or(0);
+            copy.append_sized(size_hint, |out| {
+                let written = io::copy(&mut self.decoder()?, out)?;
+                let _ = self.total_len.set(written);
+                self.verified_len.fetch_max(written, Ordering::Release);
+                Ok(())
+            })
+            .map_err(io::Error::other)?;
+            let _ = self.copy.set(Box::new(copy));
+            if let Ok(mut at) = self.at.lock() {
+                *at = Position::default();
+            }
+        }
+        Ok(self
+            .copy
+            .get()
+            .and_then(|copy| copy.as_positioned())
+            .expect("an arena reads by position"))
+    }
+}
+
+impl super::bytes::Positioned for Inflated {
+    fn len(&self) -> u64 {
+        self.total_len().unwrap_or(0)
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<usize> {
+        if let Some(copy) = self.copy.get().and_then(|copy| copy.as_positioned()) {
+            return copy.read_at(out, at);
+        }
+        if out.is_empty() || self.total_len.get().is_some_and(|&len| at >= len) {
+            return Ok(0);
+        }
+        let mut position = self
+            .at
+            .lock()
+            .map_err(|_| io::Error::other("inflated source poisoned"))?;
+        let start = position.end - position.behind.len() as u64;
+        if at >= start && at < position.end {
+            let from = (at - start) as usize;
+            let n = out.len().min(position.behind.len() - from);
+            out[..n].copy_from_slice(&position.behind[from..from + n]);
+            return Ok(n);
+        }
+        if position.eof && at >= position.end {
+            return Ok(0);
+        }
+        if position.decoder.is_none() || at < start {
+            let restarts = position.restarts + u32::from(position.end > 0);
+            if restarts > RESTARTS {
+                drop(position);
+                return self.copied()?.read_at(out, at);
+            }
+            *position = Position {
+                decoder: Some(self.decoder()?),
+                restarts,
+                ..Position::default()
+            };
+        }
+        while at >= position.end {
+            let keep_from = position.end;
+            Self::trim_behind(&mut position, keep_from);
+            let n = Self::decode_chunk(&mut position, super::IO_CHUNK)?;
+            if n == 0 {
+                if let Some(&expected) = self.total_len.get() {
+                    if position.end < expected {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "compressed source decoded short of its length",
+                        ));
+                    }
+                } else {
+                    let _ = self.total_len.set(position.end);
+                }
+                position.eof = true;
+                position.decoder = None;
+                self.verified_len.fetch_max(position.end, Ordering::Release);
+                return Ok(0);
+            }
+            self.verified_len.fetch_max(position.end, Ordering::Release);
+        }
+        let from = (at - (position.end - position.behind.len() as u64)) as usize;
+        let n = out.len().min(position.behind.len() - from);
+        out[..n].copy_from_slice(&position.behind[from..from + n]);
+        Ok(n)
+    }
 }
 
 /// Pure-Rust XXH64 (`seed = 0` in the Zstandard Seekable Format specification).
@@ -765,6 +1322,103 @@ impl<S: PositionedRead> SeekableReader<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An [`Inflated`] source reads by decoded position: forward, back within what it keeps, and
+    /// back past that (the frame decoded again from its start), each the plain bytes. Past
+    /// [`RESTARTS`] of those it reads one private copy, decoded once, still the plain bytes.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn inflated_reads_by_position_and_falls_back_to_one_copy() {
+        use crate::harness::store::bytes::{spills_created, Positioned};
+        let world = cv_testkit::World::new("zst-inflated");
+        let plain: Vec<u8> = (0..600_000u32).flat_map(|n| (n % 1000).to_le_bytes()).collect();
+        let path = world.base.join("x.jsonl.zst");
+        std::fs::write(&path, zstd::encode_all(&plain[..], 1).unwrap()).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let source = Inflated::open(&file, file.metadata().unwrap().len(), &path).unwrap();
+        assert_eq!(Positioned::len(&source), plain.len() as u64);
+        let read = |at: u64| {
+            let mut out = [0u8; 1000];
+            let n = source.read_at(&mut out, at).unwrap();
+            assert!(n > 0, "at {at}");
+            assert_eq!(&out[..n], &plain[at as usize..at as usize + n], "at {at}");
+        };
+        let restarts = || source.at.lock().unwrap().restarts;
+        read(0);
+        read(1_000_000);
+        read(1_000_000 - BEHIND as u64 / 2);
+        assert_eq!(restarts(), 0, "back within what it keeps");
+        read(10);
+        assert_eq!(restarts(), 1, "back past it decodes the frame again");
+        let spills = spills_created();
+        for k in 0..u64::from(RESTARTS) {
+            read(2_000_000 - k);
+            read(k);
+        }
+        assert!(source.copy.get().is_some(), "past its restarts it reads a copy");
+        assert_eq!(spills_created() - spills, 1, "one private copy");
+        read(5);
+        read(2_390_000);
+        assert_eq!(source.read_at(&mut [0u8; 4], plain.len() as u64).unwrap(), 0);
+    }
+
+    /// Every frame is read, by position too, where the first one's header says how long it alone is.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn every_frame_is_read_and_bytes_after_the_last_are_an_error() {
+        use crate::harness::store::bytes::Positioned;
+        let world = cv_testkit::World::new("zst-frames");
+        let path = world.base.join("x.jsonl.zst");
+        let plain: Vec<u8> = (0..100_000u32).flat_map(|n| (n % 1000).to_le_bytes()).collect();
+        let mut streamed = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        streamed.include_checksum(true).unwrap();
+        streamed.write_all(&plain[..150_000]).unwrap();
+        for first in [
+            zstd::bulk::compress(&plain[..150_000], 1).unwrap(),
+            streamed.finish().unwrap(),
+        ] {
+            let mut bytes = first.clone();
+            bytes.extend(zstd::bulk::compress(&plain[150_000..], 1).unwrap());
+            std::fs::write(&path, &bytes).unwrap();
+            let open = || {
+                let file = std::fs::File::open(&path).unwrap();
+                Inflated::open(&file, file.metadata().unwrap().len(), &path)
+            };
+            let source = open().unwrap();
+            assert_eq!(Positioned::len(&source), plain.len() as u64);
+            let mut out = [0u8; 8];
+            source.read_at(&mut out, 300_000).unwrap();
+            assert_eq!(out, plain[300_000..300_008]);
+            let mut read = Vec::new();
+            Frames::new(&bytes[..]).unwrap().read_to_end(&mut read).unwrap();
+            assert_eq!(read, plain);
+            // The one frame alone, whole and cut short, is as long as it says.
+            for (len, end) in [(first.len(), first.len() as u64), (first.len() - 9, u64::MAX)] {
+                std::fs::write(&path, &first[..len]).unwrap();
+                let file = std::fs::File::open(&path).unwrap();
+                let alone = Inflated {
+                    compressed: std::sync::Arc::new(file.try_clone().unwrap()),
+                    dev: super::super::bytes::file_dev(&file).unwrap(),
+                    compressed_len: len as u64,
+                    total_len: std::sync::OnceLock::new(),
+                    verified_len: AtomicU64::new(0),
+                    at: Default::default(),
+                    copy: Default::default(),
+                    decoder_opens: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let ended = alone.first_frame_end(&first[..18]).unwrap();
+                assert!(
+                    ended == end || (end == u64::MAX && ended > len as u64),
+                    "{ended} of {len}"
+                );
+            }
+            bytes.extend(b"garbage after the frame");
+            std::fs::write(&path, &bytes).unwrap();
+            let error = open().unwrap_err().to_string();
+            assert!(error.contains("x.jsonl.zst"), "{error}");
+            assert!(Frames::new(&bytes[..]).unwrap().read_to_end(&mut Vec::new()).is_err());
+        }
+    }
 
     #[test]
     fn xxh64_matches_official_reference_vectors() {

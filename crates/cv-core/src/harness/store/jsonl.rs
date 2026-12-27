@@ -21,6 +21,41 @@ pub(crate) struct Line<'v> {
     pub blank: bool,
 }
 
+/// A source compressed in place (`*.zst`), which [`Read::open`] decodes.
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+/// How [`Read::decode`] reads a compressed source: the trade between writing a decoded copy and
+/// decoding again. `$CV_COMPRESSED_READS` sets it; unset, [`Self::Stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompressedReads {
+    /// In place ([`super::zst::Inflated`]): nothing is written, and each pass over the source
+    /// decodes it again (once more first to learn its decoded length when its header does not
+    /// declare it). The default.
+    Stream,
+    /// Decoded once into a private temp copy that every pass reads: the decoded length written
+    /// to temp per operation (1.33 GB for a 105 MB Claude transcript), one decode.
+    Copy,
+}
+
+/// The variable that sets [`CompressedReads`]: `stream` or `copy`.
+pub(crate) const COMPRESSED_READS_VAR: &str = "CV_COMPRESSED_READS";
+
+impl CompressedReads {
+    /// `$CV_COMPRESSED_READS`, else [`Self::Stream`]; any other value is an error naming it.
+    pub(crate) fn resolve() -> anyhow::Result<Self> {
+        let Some(raw) = crate::env::var_os(COMPRESSED_READS_VAR).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Stream);
+        };
+        match raw.to_string_lossy().trim() {
+            "stream" => Ok(Self::Stream),
+            "copy" => Ok(Self::Copy),
+            other => anyhow::bail!("{COMPRESSED_READS_VAR}={other:?}: expected `stream` or `copy`"),
+        }
+    }
+}
+
 /// One captured source, shared by whole, resumed and bounded discovery reads. A transcript read
 /// goes through [`drive`]; this boundary owns opening and identity rechecks.
 pub(crate) struct Read {
@@ -28,9 +63,11 @@ pub(crate) struct Read {
     file: File,
     /// Bytes through which [`Self::check_backing_at`] last verified the backing file.
     checked_through: std::sync::atomic::AtomicU64,
-    /// A private decoded copy of a compressed source ([`Self::decoded`]): its lines are read
-    /// instead, with the original's provenance. Its offsets are not file positions.
-    decoded: Option<(std::sync::Arc<super::bytes::ByteSource>, u64)>,
+    /// Decoded bytes read instead of the file, with the original's provenance ([`Self::decoded`]):
+    /// a compressed source read in place ([`super::zst::Inflated`]), or a stand-in's bytes. Their
+    /// offsets are not file positions. `None` length means an [`super::zst::Inflated`] backing
+    /// whose total decoded length is resolved lazily on demand or at EOF.
+    decoded: Option<(std::sync::Arc<super::bytes::ByteSource>, Option<u64>)>,
 }
 
 impl ranges::At for Read {
@@ -42,8 +79,81 @@ impl ranges::At for Read {
 #[cfg(test)]
 thread_local! { pub(crate) static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
+#[cfg(test)]
+thread_local! { static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Compressed sources this thread has opened to decode ([`Read::decode`]): a test's count of the
+/// decoded lengths an operation measured.
+#[cfg(test)]
+pub(crate) fn decodes() -> usize {
+    DECODES.with(std::cell::Cell::get)
+}
+
 thread_local! {
     static SUBSTITUTE: std::cell::RefCell<Option<Substitute>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The compressed source an operation opened last, kept while the operation's
+/// [`crate::source::ReadScope`] lives: another open of the same, unchanged file in that operation
+/// ([`Read::decode`]) reads it through the same [`super::zst::Inflated`], its decoded length
+/// already known and its reads by position where they left off. One reader resolves a session in
+/// several passes (its metadata, then the view asked for), each opening the file. One source,
+/// never the operation's every source: an index pass over a fleet of cold transcripts holds at
+/// most one beyond the reads under way.
+pub(crate) struct ReadScope {
+    _held: std::sync::Arc<Held>,
+}
+
+/// A decoded source: the capture it decodes (the identity a later open must still have), its
+/// bytes and their fixed length (`None` for an [`super::zst::Inflated`] stream whose length is
+/// discovered lazily).
+type DecodedCopy = (
+    crate::json::JsonSource,
+    std::sync::Arc<super::bytes::ByteSource>,
+    Option<u64>,
+);
+
+/// The operation's held [`DecodedCopy`], if it decoded one.
+#[derive(Default)]
+pub(crate) struct Held(std::sync::Mutex<Option<DecodedCopy>>);
+
+impl Held {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<DecodedCopy>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn with_active<T>(f: impl FnOnce(&mut std::sync::Weak<Held>) -> T) -> T {
+    use std::sync::{Mutex, Weak};
+    #[cfg(not(test))]
+    static ACTIVE: Mutex<Weak<Held>> = Mutex::new(Weak::new());
+    // libtest runs tests concurrently in one process: one test's operation must not lend its
+    // copy to another's.
+    #[cfg(test)]
+    thread_local! {
+        static ACTIVE: Mutex<Weak<Held>> = const { Mutex::new(Weak::new()) };
+    }
+    #[cfg(test)]
+    return ACTIVE.with(|active| f(&mut active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    #[cfg(not(test))]
+    f(&mut ACTIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The scope [`crate::source::read_scope`] opens: the operation's held copy, shared by nested scopes.
+pub(crate) fn read_scope() -> ReadScope {
+    let held = with_active(|active| {
+        active.upgrade().unwrap_or_else(|| {
+            let held = std::sync::Arc::new(Held::default());
+            *active = std::sync::Arc::downgrade(&held);
+            held
+        })
+    });
+    ReadScope { _held: held }
+}
+
+/// The held copy of the operation under way, if one is.
+fn held() -> Option<std::sync::Arc<Held>> {
+    with_active(|active| active.upgrade())
 }
 
 /// Bytes standing in for a session file that is not on disk: an archived native file read from
@@ -76,7 +186,14 @@ pub(crate) fn substitute(path: &Path) -> Option<Substitute> {
 }
 
 impl Read {
+    /// `path` captured and, when it is compressed (`.zst`), decoded ([`Self::decode`]).
     pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_raw(path)?.decode()
+    }
+
+    /// [`Self::open`] without the decode, for an adapter that may already hold this source's
+    /// decoded copy (Codex's discovery handoff) and decodes through [`Self::decode`] otherwise.
+    pub(crate) fn open_raw(path: &Path) -> anyhow::Result<Self> {
         #[cfg(test)]
         OPENED.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
         if let Some(stand_in) = substitute(path) {
@@ -84,6 +201,61 @@ impl Read {
             return Ok(Self::with(stand_in.source)?.decoded(stand_in.bytes, len));
         }
         Self::with(crate::json::JsonSource::capture(path)?)
+    }
+
+    /// A compressed source (`<name>.jsonl.zst`: a cold transcript a harness or a disk keeper
+    /// compressed in place) read in place ([`super::zst::Inflated`], [`Self::decoded`]): its
+    /// line passes decode it forward and write nothing, where a decoded copy wrote its whole
+    /// decoded length to temp (1.33 GB for a 105 MB transcript) per operation. Within an
+    /// operation that already opened the same unchanged file, the one it opened
+    /// ([`ReadScope`]); any other source, or one already decoded, as it is. A compressed file is
+    /// closed: nothing appends to it, and its decoded offsets are no file positions, so its reads
+    /// neither resume from nor offer a checkpoint ([`drive_from`]). A build without the `zstd`
+    /// feature fails here, never reading compressed bytes as JSONL.
+    pub(crate) fn decode(self) -> anyhow::Result<Self> {
+        if self.decoded.is_some() || !is_compressed(self.source.path()) {
+            return Ok(self);
+        }
+        let held = held();
+        if let Some(held) = &held {
+            let copy = held
+                .slot()
+                .as_ref()
+                .filter(|(source, _, _)| source.admits(&self.source))
+                .map(|(_, bytes, len)| (bytes.clone(), *len));
+            if let Some((bytes, len)) = copy {
+                return Ok(self.decoded_with_len(bytes, len));
+            }
+        }
+        #[cfg(test)]
+        DECODES.with(|n| n.set(n.get() + 1));
+        let (backing, len) = match CompressedReads::resolve()? {
+            CompressedReads::Stream => (
+                super::bytes::ByteSource::inflated(super::zst::Inflated::open(
+                    &self.file,
+                    self.source.len(),
+                    self.source.path(),
+                )?),
+                None,
+            ),
+            CompressedReads::Copy => {
+                let copy = super::bytes::ByteSource::arena()?;
+                copy.append(|writer| {
+                    let mut bytes = super::zst::whole_decoder(self.reader()?)
+                        .map_err(|e| anyhow::anyhow!("zstd header of {}: {e}", self.source.path().display()))?;
+                    std::io::copy(&mut bytes, &mut { writer })?;
+                    Ok(())
+                })?;
+                let len = copy.byte_len()?;
+                (copy, Some(len))
+            }
+        };
+        self.source.check()?;
+        let backing = std::sync::Arc::new(backing);
+        if let Some(held) = held {
+            *held.slot() = Some((self.source.clone(), backing.clone(), len));
+        }
+        Ok(self.decoded_with_len(backing, len))
     }
 
     /// A read of `source`, a capture the caller already holds (one taken with its read set).
@@ -100,7 +272,11 @@ impl Read {
 
     /// The bytes a pass reads: the source's, or its decoded copy's.
     pub(crate) fn len(&self) -> u64 {
-        self.decoded.as_ref().map_or(self.source.len(), |(_, len)| *len)
+        match &self.decoded {
+            None => self.source.len(),
+            Some((_, Some(len))) => *len,
+            Some((backing, None)) => backing.byte_len().unwrap_or(0),
+        }
     }
 
     /// Whether lines come from a decoded copy, whose offsets cannot resume a file.
@@ -119,8 +295,8 @@ impl Read {
         records
     }
 
-    /// Positioned bytes from the captured descriptor, for an adapter's compression decoder.
-    pub(crate) fn reader(&self) -> anyhow::Result<impl std::io::BufRead + '_> {
+    /// Positioned bytes from the captured descriptor, for a decode into a copy ([`CompressedReads::Copy`]).
+    fn reader(&self) -> anyhow::Result<impl std::io::BufRead + '_> {
         ranges::reader(
             &self.file,
             ranges::Range {
@@ -176,13 +352,19 @@ impl Read {
         let (backing, len) = self.decoded.as_ref()?;
         let mut bytes = Vec::new();
         backing.copy_to(&mut bytes).ok()?;
-        bytes.truncate(*len as usize);
+        if let Some(len) = len {
+            bytes.truncate(*len as usize);
+        }
         Some(bytes)
     }
 
     /// This source read through `backing`, its decoded copy (`len` bytes at its start): views
     /// keep the original's identity and its completion guards.
-    pub(crate) fn decoded(mut self, backing: std::sync::Arc<super::bytes::ByteSource>, len: u64) -> Self {
+    pub(crate) fn decoded(self, backing: std::sync::Arc<super::bytes::ByteSource>, len: u64) -> Self {
+        self.decoded_with_len(backing, Some(len))
+    }
+
+    fn decoded_with_len(mut self, backing: std::sync::Arc<super::bytes::ByteSource>, len: Option<u64>) -> Self {
         self.decoded = Some((backing, len));
         self
     }
@@ -194,9 +376,9 @@ impl Read {
         from: u64,
         visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
     ) -> anyhow::Result<()> {
-        // At the captured EOF (`to == len`) the snapshot flag cannot differ — nothing is held
+        // At the captured EOF (`to == None`) the snapshot flag cannot differ — nothing is held
         // back — so whole and resumed reads share one call.
-        self.snapshot(from, self.len(), visit)
+        self.visit_with_end(from, None, true, visit)
     }
 
     /// At most `limit` source bytes. A cut inside a record is not EOF: that record is withheld,
@@ -206,7 +388,7 @@ impl Read {
         limit: u64,
         visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
     ) -> anyhow::Result<()> {
-        self.visit_with_end(0, self.len().min(limit), false, visit)
+        self.visit_with_end(0, Some(limit), false, visit)
     }
 
     /// A historical byte length intentionally acts as that snapshot's EOF, rather than a
@@ -217,17 +399,32 @@ impl Read {
         to: u64,
         visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
     ) -> anyhow::Result<()> {
-        self.visit_with_end(from, to.min(self.len()), true, visit)
+        self.visit_with_end(from, (to < u64::MAX).then_some(to), true, visit)
     }
 
     fn visit_with_end(
         &self,
         from: u64,
-        to: u64,
+        to: Option<u64>,
         snapshot: bool,
         mut visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
     ) -> anyhow::Result<()> {
+        if let Some((backing, None)) = &self.decoded {
+            if let Some(inflated) = backing.as_inflated() {
+                let visit = |line: Line<'_>| {
+                    let end = line.end;
+                    let flow = visit(line)?;
+                    // After the visit's callbacks, before the framer touches its buffer again.
+                    self.check_backing_at(end)?;
+                    Ok(flow)
+                };
+                let read = streamed_lines(&self.source, inflated, backing, from, to, snapshot, visit);
+                self.check()?;
+                return read;
+            }
+        }
         let len = self.len();
+        let to = to.map_or(len, |to| to.min(len));
         let visit = |line: Line<'_>| {
             if !snapshot && !line.complete && to < len {
                 return Ok(crate::stream::Flow::Continue);
@@ -239,7 +436,10 @@ impl Read {
             Ok(flow)
         };
         let read = match &self.decoded {
-            Some((backing, len)) => for_each_decoded_line(&self.source, backing, to.min(*len), from, visit),
+            Some((backing, Some(decoded_len))) => {
+                for_each_decoded_line(&self.source, backing, to.min(*decoded_len), from, visit)
+            }
+            Some((backing, None)) => for_each_decoded_line(&self.source, backing, to, from, visit),
             None => for_each_line(&self.source, &self.file, from, to, visit),
         };
         self.check()?;
@@ -374,11 +574,12 @@ pub(crate) fn drive_from<C: Codec>(
     sink: &mut dyn crate::stream::MessageSink,
 ) -> anyhow::Result<Option<crate::ir::Session>> {
     use crate::stream::{Flow, MessageSink, Start};
-    let len = read.len();
     let (at, to, mut skipped) = match from {
-        Start::Whole => (base_offset, len, initial_skipped),
-        Start::Prefix(to) => (0, to.min(len), 0),
+        Start::Whole if read.is_decoded() => (base_offset, u64::MAX, initial_skipped),
+        Start::Prefix(to) if read.is_decoded() => (0, to, 0),
         Start::Checkpoint(_) if read.is_decoded() => return Ok(None),
+        Start::Whole => (base_offset, read.len(), initial_skipped),
+        Start::Prefix(to) => (0, to.min(read.len()), 0),
         Start::Checkpoint(cp) => {
             if cp.offset < base_offset {
                 return Ok(None);
@@ -386,10 +587,10 @@ pub(crate) fn drive_from<C: Codec>(
             let Some((_, skipped)) = restore_at::<serde::de::IgnoredAny>(cp, codec.demand()) else {
                 return Ok(None);
             };
-            (cp.offset, len, skipped)
+            (cp.offset, read.len(), skipped)
         }
     };
-    if at > len {
+    if at > 0 && at > read.len() {
         return Ok(None);
     }
     crate::stream::guarded(sink, read, |guard| {
@@ -398,7 +599,7 @@ pub(crate) fn drive_from<C: Codec>(
         // The rejected lines before the record [`Codec::held`] names.
         let mut held_skipped = skipped;
         read.snapshot(at, to, |line| {
-            if !near_end && line.at.saturating_add(HELD_TAIL) >= to {
+            if !read.is_decoded() && !near_end && line.at.saturating_add(HELD_TAIL) >= to {
                 near_end = true;
                 codec.near_end();
             }
@@ -518,6 +719,9 @@ fn for_each_decoded_line(
     from: u64,
     visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
 ) -> anyhow::Result<()> {
+    if let Some(inflated) = backing.as_inflated() {
+        return streamed_lines(source, inflated, backing, from, Some(len), true, visit);
+    }
     if let Some(positioned) = backing.as_positioned() {
         // Served by position (an archived native file's extents): framed in windows, never mapped.
         return lines(source, positioned, None, Some((backing, len)), from, len, visit);
@@ -624,6 +828,82 @@ fn lines<S: ranges::At + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// Decoded bytes [`streamed_lines`] asks its decoder for at a time.
+const STREAM_CHUNK: usize = 256 << 10;
+
+/// [`lines`] `from..to` of a compressed source read in place ([`super::zst::Inflated`]): shares
+/// the source's single forward decoder and rolling behind-buffer with [`super::zst::Inflated`]
+/// positional reads, so large values resolved by the visitor hit memory instead of decoding the
+/// frame a second time. The buffer holds the current line and one chunk, never the file; nothing
+/// is written.
+fn streamed_lines(
+    source: &crate::json::JsonSource,
+    inflated: &super::zst::Inflated,
+    backing: &std::sync::Arc<super::bytes::ByteSource>,
+    from: u64,
+    to: Option<u64>,
+    snapshot: bool,
+    mut visit: impl FnMut(Line<'_>) -> anyhow::Result<crate::stream::Flow>,
+) -> anyhow::Result<()> {
+    use crate::stream::Flow;
+    if to.is_some_and(|to| from >= to) {
+        return Ok(());
+    }
+    let mut buffer = Vec::new();
+    // The decoded offset of the buffer's first byte.
+    let mut at = from;
+    loop {
+        let cursor = at + buffer.len() as u64;
+        let remaining = to.map(|to| to.saturating_sub(cursor));
+        if remaining == Some(0) {
+            if !buffer.is_empty() && (snapshot || !inflated.has_byte_at(cursor)?) {
+                let decoded = Some((backing, inflated.known_or_verified_len()));
+                in_memory(Some(source), decoded, at, cursor, false, &buffer, &mut visit)?;
+            }
+            return Ok(());
+        }
+        let want = remaining.map_or(STREAM_CHUNK, |rem| rem.min(STREAM_CHUNK as u64) as usize);
+        let kept = buffer.len();
+        let n = inflated.stream_into(cursor, at, want, &mut buffer)?;
+        let ended = n == 0;
+        let decoded = Some((backing, inflated.known_or_verified_len()));
+        let mut start = 0;
+        for stop in memchr::memchr_iter(b'\n', &buffer[kept..]).map(|i| kept + i + 1) {
+            let line = &buffer[start..stop - 1];
+            if in_memory(
+                Some(source),
+                decoded,
+                at + start as u64,
+                at + stop as u64,
+                true,
+                line,
+                &mut visit,
+            )? == Flow::Stop
+            {
+                return Ok(());
+            }
+            start = stop;
+        }
+        if ended {
+            if start < buffer.len() {
+                // Only the read's end can leave a line without its LF: a partial last line.
+                in_memory(
+                    Some(source),
+                    decoded,
+                    at + start as u64,
+                    at + buffer.len() as u64,
+                    false,
+                    &buffer[start..],
+                    &mut visit,
+                )?;
+            }
+            return Ok(());
+        }
+        buffer.drain(..start);
+        at += start as u64;
+    }
 }
 
 /// The most a line pass keeps mapped at once: one window, grown only to hold a line longer than
@@ -734,7 +1014,7 @@ pub(crate) struct Records<'s> {
     file: &'s File,
     context: Option<document::range::RangeSource<'static>>,
     buffer: Vec<u8>,
-    decoded: Option<(std::sync::Arc<super::bytes::ByteSource>, u64)>,
+    decoded: Option<(std::sync::Arc<super::bytes::ByteSource>, Option<u64>)>,
 }
 
 impl<'s> Records<'s> {
@@ -765,8 +1045,19 @@ impl<'s> Records<'s> {
         f: impl FnOnce(crate::json::JsonView<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         if let Some((backing, size)) = &self.decoded {
+            let bound = match size {
+                Some(size) => *size,
+                None => {
+                    let known = backing.known_or_verified_len()?;
+                    if at.checked_add(len).is_some_and(|end| end <= known) {
+                        known
+                    } else {
+                        backing.byte_len()?
+                    }
+                }
+            };
             anyhow::ensure!(
-                at.checked_add(len).is_some_and(|end| end <= *size),
+                at.checked_add(len).is_some_and(|end| end <= bound),
                 "record range outside decoded source"
             );
             return self
@@ -982,6 +1273,234 @@ pub(crate) mod tests {
         assert_eq!(memory, file);
         assert_eq!(memory.iter().filter(|row| row.4.is_none() && !row.3).count(), 2);
         assert!(!memory.last().unwrap().2);
+        Ok(())
+    }
+
+    /// One operation decodes a compressed source once: another open of the same, unchanged
+    /// `.jsonl.zst` under a [`crate::source::ReadScope`] reads the copy the first one decoded. A
+    /// frozen `cv show` of a 105 MB transcript (1.33 GB decoded) wrote that copy to temp twice.
+    /// A changed file decodes afresh; outside an operation every open decodes, as before.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn an_operation_decodes_an_unchanged_compressed_source_once() -> anyhow::Result<()> {
+        let world = cv_testkit::World::new("jsonl-decode-once");
+        let path = world.base.join("cold.jsonl.zst");
+        let plain = "{\"type\":\"user\",\"n\":1}\n{\"type\":\"user\",\"n\":2}\n";
+        std::fs::write(&path, zstd::encode_all(plain.as_bytes(), 1)?)?;
+        let lines = |read: &super::Read| -> anyhow::Result<usize> {
+            let mut n = 0;
+            read.lines(0, |_| {
+                n += 1;
+                Ok(Flow::Continue)
+            })?;
+            Ok(n)
+        };
+        let before = super::decodes();
+        {
+            let _operation = crate::source::read_scope();
+            let first = super::Read::open(&path)?;
+            let second = super::Read::open(&path)?;
+            assert_eq!((lines(&first)?, lines(&second)?), (2, 2));
+            drop((first, second));
+            assert_eq!(lines(&super::Read::open(&path)?)?, 2);
+            assert_eq!(
+                super::decodes() - before,
+                1,
+                "one decode per unchanged source per operation"
+            );
+            let grown = format!("{plain}{{\"type\":\"user\",\"n\":3}}\n");
+            std::fs::write(&path, zstd::encode_all(grown.as_bytes(), 1)?)?;
+            assert_eq!(
+                lines(&super::Read::open(&path)?)?,
+                3,
+                "a changed source reads its own bytes"
+            );
+            assert_eq!(super::decodes() - before, 2);
+        }
+        let outside = super::decodes();
+        assert_eq!(lines(&super::Read::open(&path)?)?, 3);
+        assert_eq!(lines(&super::Read::open(&path)?)?, 3);
+        assert_eq!(super::decodes() - outside, 2, "outside an operation every open decodes");
+        Ok(())
+    }
+
+    /// A compressed source is read in place: no pass over it, and no value read back from it after
+    /// the pass, stages a decoded copy. A frozen `cv show` of a 105 MB transcript wrote its
+    /// 1.33 GB decode to temp once per operation, though every pass over it reads forward. Its
+    /// lines, their offsets and their values are its plain twin's.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_compressed_source_is_read_in_place_without_a_decoded_copy() -> anyhow::Result<()> {
+        let world = cv_testkit::World::new("jsonl-zst-in-place");
+        // Past the 1 MiB a decoded copy holds in memory, with strings past the inline cap (spans
+        // read back after the pass), records past the framer's small-record cap, and a partial
+        // last line.
+        let mut plain = String::new();
+        for n in 0..48 {
+            let text = "雪\\n".repeat(8_000 + 700 * n);
+            plain.push_str(&format!("{{\"type\":\"user\",\"n\":{n},\"text\":\"{text}\"}}\n"));
+        }
+        plain.push_str("{\"type\":\"user\",\"n\":\"partial\"}");
+        let warm = world.base.join("warm.jsonl");
+        let cold = world.base.join("cold.jsonl.zst");
+        std::fs::write(&warm, &plain)?;
+        std::fs::write(&cold, zstd::encode_all(plain.as_bytes(), 1)?)?;
+        type Row<J> = (u64, u64, bool, bool, Option<J>);
+        let rows = |path: &std::path::Path| -> anyhow::Result<Vec<Row<crate::json::Json>>> {
+            let mut rows = Vec::new();
+            super::Read::open(path)?.lines(0, |line| {
+                let json = line.view.map(|view| view.to_json()).transpose()?;
+                rows.push((line.at, line.end, line.complete, line.blank, json));
+                Ok(Flow::Continue)
+            })?;
+            Ok(rows)
+        };
+        let values = |rows: Vec<Row<crate::json::Json>>| -> anyhow::Result<Vec<Row<serde_json::Value>>> {
+            rows.into_iter()
+                .map(|(at, end, complete, blank, json)| {
+                    let value = json.map(|json| json.resolve().map(|v| v.into_owned())).transpose()?;
+                    Ok((at, end, complete, blank, value))
+                })
+                .collect()
+        };
+        let spills = crate::harness::store::bytes::spills_created();
+        let (warm_rows, cold_rows) = (rows(&warm)?, rows(&cold)?);
+        assert_eq!(cold_rows.len(), 49);
+        assert_eq!(values(cold_rows)?, values(warm_rows)?);
+        let mut prefix = 0;
+        super::Read::open(&cold)?.prefix(plain.len() as u64 / 2, |line| {
+            assert!(line.complete);
+            prefix += 1;
+            Ok(Flow::Continue)
+        })?;
+        assert!((1..48).contains(&prefix), "{prefix}");
+        assert_eq!(
+            crate::harness::store::bytes::spills_created(),
+            spills,
+            "reading a compressed source staged a decoded copy"
+        );
+        // `$CV_COMPRESSED_READS=copy` trades the temp copy back for one decode: the same rows.
+        let scope = (*crate::env::Env::current()).clone().enter();
+        scope.set(super::COMPRESSED_READS_VAR, "copy");
+        assert_eq!(values(rows(&cold)?)?, values(rows(&warm)?)?);
+        assert_eq!(crate::harness::store::bytes::spills_created() - spills, 1, "one copy");
+        scope.set(super::COMPRESSED_READS_VAR, "some");
+        let error = super::Read::open(&cold).err().expect("an unknown setting is refused");
+        assert!(format!("{error:#}").contains("CV_COMPRESSED_READS"), "{error:#}");
+        Ok(())
+    }
+
+    /// A streamed `.jsonl.zst` whose frame header omits its decoded size decodes in ONE pass when
+    /// a visitor resolves large (`SourceText`) values inline and stops early: no upfront length
+    /// scan and no second decoder for large values.
+    #[cfg(all(feature = "zstd", not(target_family = "wasm")))]
+    #[test]
+    fn nosize_compressed_stream_and_large_values_decode_in_one_pass() -> anyhow::Result<()> {
+        use std::io::Write;
+        let world = cv_testkit::World::new("jsonl-zst-single-pass");
+        let mut plain = String::new();
+        for n in 0..40 {
+            let text = format!("rec-{n}:{}", "x".repeat(12_000));
+            plain.push_str(&format!("{{\"type\":\"user\",\"n\":{n},\"text\":\"{text}\"}}\n"));
+        }
+        plain.push_str("{\"type\":\"user\",\"n\":40,\"text\":\"tail\"}");
+        let warm = world.base.join("warm.jsonl");
+        let cold = world.base.join("cold.jsonl.zst");
+        std::fs::write(&warm, &plain)?;
+        // Stream encoder omits content_size from the zstd frame header, matching hub transcripts.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        enc.write_all(plain.as_bytes())?;
+        let compressed = enc.finish()?;
+        assert_eq!(crate::harness::store::zst::frame_content_size(&compressed), None);
+        std::fs::write(&cold, &compressed)?;
+
+        let spills = crate::harness::store::bytes::spills_created();
+        let read = super::Read::open(&cold)?;
+        let inflated = read
+            .decoded
+            .as_ref()
+            .and_then(|(b, _)| b.as_inflated())
+            .expect("inflated stream");
+        assert_eq!(inflated.decoder_opens(), 1, "open opens one decoder, no length pass");
+
+        let resolver = crate::lazy::Resolver::new(None);
+        let mut seen = Vec::new();
+        read.lines(0, |line| {
+            let view = line.view.expect("valid line");
+            let text = view.get("text")?.unwrap().source_text()?.unwrap();
+            let prefix = text.try_resolve_prefix(&resolver, 120)?;
+            seen.push((line.at, line.end, prefix.into_owned()));
+            if seen.len() == 20 {
+                return Ok(Flow::Stop);
+            }
+            Ok(Flow::Continue)
+        })?;
+        assert_eq!(seen.len(), 20);
+        assert_eq!(
+            inflated.decoder_opens(),
+            1,
+            "lines + inline large-value resolution share the single decoder"
+        );
+        assert_eq!(crate::harness::store::bytes::spills_created(), spills);
+
+        let mut expected = Vec::new();
+        super::Read::open(&warm)?.lines(0, |line| {
+            let view = line.view.expect("valid line");
+            let text = view.get("text")?.unwrap().source_text()?.unwrap();
+            let prefix = text.try_resolve_prefix(&resolver, 120)?;
+            expected.push((line.at, line.end, prefix.into_owned()));
+            if expected.len() == 20 {
+                return Ok(Flow::Stop);
+            }
+            Ok(Flow::Continue)
+        })?;
+        assert_eq!(seen, expected);
+
+        // Prefix cut mid-line vs exact EOF on a nosize stream matches the plain twin.
+        let mut cold_prefix = 0usize;
+        super::Read::open(&cold)?.prefix(plain.len() as u64 - 5, |line| {
+            assert!(line.complete);
+            cold_prefix += 1;
+            Ok(Flow::Continue)
+        })?;
+        assert_eq!(cold_prefix, 40);
+        let mut cold_exact = 0usize;
+        super::Read::open(&cold)?.prefix(plain.len() as u64, |_| {
+            cold_exact += 1;
+            Ok(Flow::Continue)
+        })?;
+        assert_eq!(cold_exact, 41);
+        Ok(())
+    }
+
+    /// A compressed file cut off, whose header does not say how long it is, opens; a read of it
+    /// fails where it ends, and never passes for a whole one.
+    #[cfg(all(feature = "zstd", not(target_family = "wasm")))]
+    #[test]
+    fn a_cut_off_compressed_stream_of_unstated_length_fails_its_read() -> anyhow::Result<()> {
+        use std::io::Write;
+        let world = cv_testkit::World::new("jsonl-zst-cut-off");
+        let path = world.base.join("cut.jsonl.zst");
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        for n in 0..400 {
+            writeln!(
+                enc,
+                "{{\"type\":\"user\",\"n\":{n},\"text\":\"{}\"}}",
+                "x".repeat(4_000)
+            )?;
+        }
+        let whole = enc.finish()?;
+        for cut in [whole.len() - 1, whole.len() / 2] {
+            std::fs::write(&path, &whole[..cut])?;
+            let mut seen = 0;
+            let read = super::Read::open(&path).and_then(|read| {
+                read.lines(0, |_| {
+                    seen += 1;
+                    Ok(Flow::Continue)
+                })
+            });
+            assert!(read.is_err(), "cut at {cut}: {seen} lines and no error");
+        }
         Ok(())
     }
 

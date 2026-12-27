@@ -1118,7 +1118,8 @@ impl Searchable for VerifyStreamAdapter<'_> {
                 cv_core::lazy::PersistedHead::Unreadable(reason) => {
                     anyhow::bail!("reading persisted output {path}: {reason}")
                 }
-                cv_core::lazy::PersistedHead::Text(_) => self.feed(b"\n"),
+                // The index pass named a damaged one, and holds what it decodes to.
+                cv_core::lazy::PersistedHead::Text(_) | cv_core::lazy::PersistedHead::Damaged(_) => self.feed(b"\n"),
                 cv_core::lazy::PersistedHead::Absent => {}
             }
         }

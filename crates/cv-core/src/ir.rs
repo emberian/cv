@@ -1431,11 +1431,7 @@ impl SessionRef {
     /// reshape verb opening the file it just wrote.
     pub fn from_path(path: impl Into<PathBuf>, harness: Harness) -> SessionRef {
         let path: PathBuf = path.into();
-        let id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session")
-            .to_string();
+        let id = crate::harness::transcript_stem(&path).unwrap_or("session").to_string();
         SessionRef::new(id, harness, path)
     }
 

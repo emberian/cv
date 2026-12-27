@@ -244,7 +244,7 @@ fn is_contained_reference(
     Err("outside session containment".into())
 }
 
-fn read_bounded_regular(path: &Path, max_bytes: u64) -> Result<std::result::Result<Vec<u8>, String>> {
+fn read_bounded_regular(path: &Path, output: bool, max_bytes: u64) -> Result<std::result::Result<Vec<u8>, String>> {
     let sym = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => return Ok(Err(format!("missing: {e}"))),
@@ -280,9 +280,22 @@ fn read_bounded_regular(path: &Path, max_bytes: u64) -> Result<std::result::Resu
     }
     let cap = usize::try_from(meta.len().min(64 * 1024)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let max = max_bytes.saturating_add(1);
+    let damaged = |e: std::io::Error| Ok(Err(format!("compressed and damaged: {e}")));
+    match output.then(|| crate::lazy::unpacked(path, &file)).transpose() {
+        Ok(Some(Some(text))) => {
+            if let Err(e) = text.take(max).read_to_end(&mut bytes) {
+                return damaged(e);
+            }
+        }
+        Ok(_) => {
+            (&file)
+                .take(max)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("reading {}", path.display()))?;
+        }
+        Err(e) => return damaged(e),
+    }
     if bytes.len() as u64 > max_bytes {
         return Ok(Err(format!("{} bytes, over the size cap", bytes.len())));
     }
@@ -469,7 +482,7 @@ pub fn write(dest: &Path, input: Input<'_>, claim: Claim) -> Result<Manifest> {
     };
     if let Some(sidecar) = input.sidecar {
         let sidecar_disp = fmt_path(&sidecar.display().to_string(), &mut scrub_stats);
-        match read_bounded_regular(&sidecar, FILE_MAX_BYTES)? {
+        match read_bounded_regular(&sidecar, false, FILE_MAX_BYTES)? {
             Ok(mut bytes) => {
                 if let Some(compiled) = &compiled_profile {
                     match scrub_sidecar(&bytes, compiled, orig_cwd.as_deref(), &mut scrub_stats) {
@@ -506,7 +519,10 @@ pub fn write(dest: &Path, input: Input<'_>, claim: Claim) -> Result<Manifest> {
 
     let mut total = 0u64;
     for (raw_path, kind) in raw_refs {
-        let local = expand(&raw_path);
+        let mut local = expand(&raw_path);
+        if kind == "persisted_output" {
+            local = crate::lazy::output_now(&local).into_owned();
+        }
         let disp_path = fmt_path(&raw_path, &mut scrub_stats);
         let uncaptured = |why: String| UncapturedDep {
             path: disp_path.clone(),
@@ -517,7 +533,7 @@ pub fn write(dest: &Path, input: Input<'_>, claim: Claim) -> Result<Manifest> {
             manifest.uncaptured.push(uncaptured(why));
             continue;
         }
-        let mut bytes = match read_bounded_regular(&local, FILE_MAX_BYTES)? {
+        let mut bytes = match read_bounded_regular(&local, kind == "persisted_output", FILE_MAX_BYTES)? {
             Ok(b) => b,
             Err(why) => {
                 manifest.uncaptured.push(uncaptured(why));
