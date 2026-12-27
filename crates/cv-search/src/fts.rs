@@ -1320,7 +1320,7 @@ impl PlanState {
             left_alone,
             probe,
         } = self;
-        let source = probe.snapshot_with_rows(r);
+        let source = probe.snapshot(r);
         let Freshness {
             mtime,
             size,
@@ -1343,6 +1343,10 @@ impl PlanState {
             left_alone.push(why.clone());
             return (fts_fresh, None);
         }
+        // Certifying a shared store reads the rows of all its sessions, so only for one that is
+        // read: an unchanged store is told by its files.
+        let source = probe.snapshot_with_rows(r);
+        let (mtime, size) = sig(source.primary);
         let job = Job {
             backing: None,
             r: r.clone(),

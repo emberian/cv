@@ -1343,6 +1343,14 @@ impl Probe {
                     certified
                 })
             });
+            // Opening a database may touch its sidecars: a snapshot taken after its rows looks again.
+            if let Some(Some(adapter)) = self.adapters.get(&r.harness) {
+                for file in store_files(adapter.as_ref(), &shared) {
+                    if let Some(file) = absolute(&file) {
+                        self.entries.remove(&file);
+                    }
+                }
+            }
             self.rows.insert(store.clone(), certified);
         }
         let key = match self.adapters.get(&r.harness) {
