@@ -11,6 +11,28 @@ use serde_json::{json, Value};
 use std::fs;
 
 #[test]
+fn sync_archives_only_the_named_session_which_outlives_its_transcript() {
+    let w = world("sync-named");
+    let (out, _) = w.cv_ok(&["archive", "sync", "alphas", "claude:alphasess"]);
+    assert!(out.contains("1 archived, 0 skipped (unchanged) of 1 named"), "{out}");
+    let (out, _) = w.cv_ok(&["archive", "sync", "alphasess"]);
+    assert!(out.contains("0 archived, 1 skipped (unchanged) of 1 named"), "{out}");
+
+    let (ok, code, _, err) = w.cv(&["archive", "sync", "alphasess", "nosuch"]);
+    assert!(!ok && code == 2, "code={code} err={err}");
+
+    fs::remove_file(w.transcript("alphasess")).unwrap();
+    fs::remove_file(w.transcript("betasess")).unwrap();
+    w.cv_ok(&["index"]);
+    let (out, _) = w.cv_ok(&["search", "zebrafish"]);
+    assert!(out.contains("alphases"), "{out}");
+    let (out, _) = w.cv_ok(&["show", "alphasess"]);
+    assert!(out.contains("zebrafish migration"), "{out}");
+    let (ok, _, _, err) = w.cv(&["archive", "sync", "alphasess"]);
+    assert!(!ok && err.contains("read from the archive already"), "{err}");
+}
+
+#[test]
 fn sync_batches_into_sealed_pack_is_idempotent_and_verifies_blake3() {
     let w = world("sync-packs");
 

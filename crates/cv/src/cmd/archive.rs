@@ -55,6 +55,21 @@ fn discover_filtered(harness: Option<Harness>, cwd_sub: Option<&str>) -> Vec<Ses
         .collect()
 }
 
+/// The sessions `specs` name, each once. One held only in the archive is refused: it is there already.
+fn named(specs: &[String]) -> Result<Vec<SessionRef>> {
+    let mut refs: Vec<SessionRef> = Vec::new();
+    for spec in specs {
+        let (r, _) = crate::util::resolve(spec, None)?;
+        if cv_core::custody::is_pack_ref(&r) {
+            bail!("{spec} is read from the archive already; its own transcript is not there");
+        }
+        if !refs.iter().any(|known| known.session_selector() == r.session_selector()) {
+            refs.push(r);
+        }
+    }
+    Ok(refs)
+}
+
 fn resolve_shipper(
     archive: &Archive,
     target: &str,
@@ -133,6 +148,8 @@ fn format_ship_report(target_name: &str, report: &cv_core::state::hub::ShipRepor
 
 #[derive(Default)]
 pub struct SyncArgs {
+    /// Only these; every discovered session when empty.
+    pub sessions: Vec<String>,
     pub to: Option<String>,
     pub token: Option<String>,
     pub spool: Option<PathBuf>,
@@ -286,7 +303,11 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         None => None,
     };
 
-    let refs = discover_filtered(None, None);
+    let refs = if args.sessions.is_empty() {
+        discover_filtered(None, None)
+    } else {
+        named(&args.sessions)?
+    };
     let total = refs.len();
     let summary = archive.sync_refs(&refs)?;
     for (who, why) in &summary.failed {
@@ -299,7 +320,7 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         .map(|id| format!(" · pack {id}"))
         .unwrap_or_default();
     println!(
-        "✦ {} archived, {} skipped (unchanged){} of {total} discovered → {}{pack_note}",
+        "✦ {} archived, {} skipped (unchanged){} of {total} {} → {}{pack_note}",
         summary.archived,
         summary.skipped,
         if failed > 0 {
@@ -307,8 +328,13 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         } else {
             String::new()
         },
+        if args.sessions.is_empty() { "discovered" } else { "named" },
         archive.home.display(),
     );
+    // Who names sessions may remove their transcripts next.
+    if failed > 0 && !args.sessions.is_empty() {
+        bail!("{failed} of {total} named session(s) not archived");
+    }
 
     if let Some((target_name, shipper)) = resolved_shipper {
         let store = archive.state_store();
