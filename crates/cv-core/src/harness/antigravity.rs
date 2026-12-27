@@ -4386,6 +4386,17 @@ fn spawn_calls_in_session(
     };
     let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let found = &mut *guard;
+    // A new slot starts from what an earlier process read of this database, if it is unchanged.
+    #[cfg(feature = "sqlite")]
+    if found.scans == 0 && found.asked.is_empty() && is_native_store(&history) {
+        // Capture before the identity check, so that a later write reads as growth.
+        let reads = forest_baseline(&history);
+        if let Some(kept) = native::kept_calls(&history) {
+            found.reads = reads;
+            found.asked = kept.asked;
+            found.calls = kept.calls;
+        }
+    }
     const MAX_SCANS: usize = 3;
     if found.scans < MAX_SCANS
         && children.iter().any(|id| !found.calls.contains_key(*id))
@@ -4408,8 +4419,16 @@ fn spawn_calls_in_session(
             found.asked.extend(children.iter().map(|id| (*id).to_owned()));
             found.scans += 1;
             let wanted: Vec<_> = found.asked.iter().map(String::as_str).collect();
+            #[cfg(feature = "sqlite")]
+            let files = is_native_store(&history).then(|| native::identity(&history)).flatten();
             match scan(&wanted, &mut found.reads) {
-                Ok(calls) => result = Some(calls),
+                Ok(calls) => {
+                    #[cfg(feature = "sqlite")]
+                    if let Some(files) = files {
+                        native::keep_calls(&history, files, &found.asked, &calls);
+                    }
+                    result = Some(calls);
+                }
                 Err(_) => {
                     found.batch_failed = true;
                     found.asked.clear();

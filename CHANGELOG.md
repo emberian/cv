@@ -174,6 +174,7 @@
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
 - `cv index` reads a conversation's history once for all its Antigravity sub-agents, and keeps their spawn calls past 1,000 sub-agents.
+- `cv index` no longer searches an unchanged Antigravity parent database for spawn calls on every pass.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
