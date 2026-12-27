@@ -187,6 +187,20 @@ fn dates_and_before_after_sugar() {
 }
 
 #[test]
+fn a_date_can_be_an_age_back_from_now() {
+    let mut r = refx("a", Harness::Claude, None, None, 1);
+    r.updated_at = chrono::Utc::now().checked_sub_signed(chrono::Duration::hours(36));
+    assert!(q("since:2d").prefilter(&r));
+    assert!(q("updated>1w").prefilter(&r));
+    assert!(!q("since:24h").prefilter(&r));
+    assert!(q("before:24h").prefilter(&r));
+    assert!(q("updated:3d..1d").prefilter(&r));
+    for source in ["updated:2d", "updated=2d", "updated>2x", "since:-2d"] {
+        assert!(SessionQuery::parse(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn bare_word_matches_title_cwd_id() {
     let query = q("widget");
     assert!(query.prefilter(&refx("x", Harness::Claude, None, Some("the Widget thing"), 1)));
