@@ -23,7 +23,10 @@ use chrono::Utc;
 pub use cv_core::custody::Archive;
 use cv_core::custody::WatchBaselines;
 use cv_core::state::StateStore;
+use cv_core::resolve::split_harness_id;
 use cv_core::{Harness, SessionRef};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -57,9 +60,31 @@ fn discover_filtered(harness: Option<Harness>, cwd_sub: Option<&str>) -> Vec<Ses
 
 /// The sessions `specs` name, each once. One held only in the archive is refused: it is there already.
 fn named(specs: &[String]) -> Result<Vec<SessionRef>> {
+    // One listing answers for every full `harness:id`. Looked up one by one, each would list its
+    // harness again.
+    let mut listed: HashMap<(Harness, String), SessionRef> = HashMap::new();
+    let harnesses: HashSet<Harness> = specs.iter().filter_map(|s| split_harness_id(s, None).0).collect();
+    for harness in harnesses.into_iter().filter(|_| specs.len() > 1) {
+        let found = cv_core::harness::for_harness(harness).and_then(|adapter| adapter.discover().ok());
+        for r in found.into_iter().flat_map(|inventory| inventory.refs) {
+            match listed.entry((harness, r.id.clone())) {
+                Entry::Vacant(slot) => {
+                    slot.insert(r);
+                }
+                Entry::Occupied(mut slot) if r.preferred_copy_cmp(slot.get()).is_lt() => {
+                    slot.insert(r);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
     let mut refs: Vec<SessionRef> = Vec::new();
     for spec in specs {
-        let (r, _) = crate::util::resolve(spec, None)?;
+        let (harness, id) = split_harness_id(spec, None);
+        let r = match harness.and_then(|harness| listed.remove(&(harness, id.to_string()))) {
+            Some(r) => r,
+            None => crate::util::resolve(spec, None)?.0,
+        };
         if cv_core::custody::is_pack_ref(&r) {
             bail!("{spec} is read from the archive already; its own transcript is not there");
         }

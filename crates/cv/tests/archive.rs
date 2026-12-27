@@ -20,6 +20,9 @@ fn sync_archives_only_the_named_session_which_outlives_its_transcript() {
 
     let (ok, code, _, err) = w.cv(&["archive", "sync", "alphasess", "nosuch"]);
     assert!(!ok && code == 2, "code={code} err={err}");
+    // Full names of one harness, one twice, and a prefix among them.
+    let (out, _) = w.cv_ok(&["archive", "sync", "claude:betasess", "claude:alphasess", "claude:betasess", "alphas"]);
+    assert!(out.contains("1 archived, 1 skipped (unchanged) of 2 named"), "{out}");
 
     fs::remove_file(w.transcript("alphasess")).unwrap();
     fs::remove_file(w.transcript("betasess")).unwrap();
