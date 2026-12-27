@@ -178,6 +178,14 @@ pub trait MessageSink {
         Tier::Rich
     }
 
+    /// Whether the sink will inspect the next message's body (`content`, `usage`, `extra`).
+    /// When `false` (for example, while skipping past messages before a matched chunk window), a
+    /// lean streaming codec may deliver a lightweight shell `Message` while preserving session
+    /// metadata and exact message ordinals. Wrappers forward this hint. Default: `true`.
+    fn wants_content(&self) -> bool {
+        true
+    }
+
     fn message(&mut self, m: Message) -> Flow;
 
     /// Return a latched consumer error, if any. A source-backed field can fail while being
@@ -359,6 +367,9 @@ impl Guard<'_> {
 impl MessageSink for Guard<'_> {
     fn tier(&self) -> Tier {
         self.inner.tier()
+    }
+    fn wants_content(&self) -> bool {
+        self.inner.wants_content()
     }
     fn take_error(&mut self) -> Option<anyhow::Error> {
         self.latch.capture(self.inner);
@@ -582,6 +593,9 @@ impl MessageSink for TeeSink<'_> {
     fn tier(&self) -> Tier {
         let live = |stopped: bool, tier: Tier| if stopped { Tier::Facts } else { tier };
         live(self.a_stopped, self.a.tier()).max(live(self.b_stopped, self.b.tier()))
+    }
+    fn wants_content(&self) -> bool {
+        (!self.a_stopped && self.a.wants_content()) || (!self.b_stopped && self.b.wants_content())
     }
     fn take_error(&mut self) -> Option<anyhow::Error> {
         self.capture();
@@ -1084,6 +1098,9 @@ impl<'a> Counting<'a> {
 impl MessageSink for Counting<'_> {
     fn tier(&self) -> Tier {
         self.inner.tier()
+    }
+    fn wants_content(&self) -> bool {
+        self.inner.wants_content()
     }
     fn take_error(&mut self) -> Option<anyhow::Error> {
         let error = self.latch.take_or(self.inner, "counting stream");

@@ -666,6 +666,9 @@ impl MessageSink for AffordanceSink<'_> {
     fn tier(&self) -> crate::stream::Tier {
         self.inner.tier()
     }
+    fn wants_content(&self) -> bool {
+        self.inner.wants_content()
+    }
     fn dependency(&mut self, path: &std::path::Path) {
         if !self.latch.failed() {
             self.inner.dependency(path);

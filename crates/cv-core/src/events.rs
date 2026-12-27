@@ -742,6 +742,19 @@ fn read_ref_rows(r: &crate::SessionRef, kind: Option<&str>) -> Result<Vec<EventR
     events_for(r.harness.as_str(), &r.id, kind)
 }
 
+/// Compact file-touch counts and first distinct command targets for `cv pack`, avoiding
+/// materializing full [`EventRow`]s (`detail`, `tool`, `ts`, `baggage`) and tens of thousands of
+/// dropped command strings on huge sessions.
+#[derive(Debug, Default, Clone)]
+pub struct PackEventCatalog {
+    pub edits: std::collections::BTreeMap<String, i64>,
+    pub reads: std::collections::BTreeMap<String, i64>,
+    /// Distinct raw command targets in transcript order, up to the requested sample size.
+    pub commands: Vec<String>,
+    /// Distinct raw command `target_id`s beyond `commands.len()` that were not fetched.
+    pub extra_distinct_commands: usize,
+}
+
 /// One persisted event row, as read back from the catalog.
 #[derive(Debug, Clone)]
 pub struct EventRow {
@@ -995,10 +1008,14 @@ mod db {
     }
 
     /// The `WHERE` term naming one session by `?2`: a native id (every profile's copy) or a
-    /// selector (exactly one), or on an older catalog the native id alone.
+    /// selector (exactly one), or on an older catalog the native id alone. Using `UNION` over the
+    /// two indexed columns avoids a full scan of `event_sessions` for the harness on SQLite.
     fn session_named(conn: &Connection) -> &'static str {
         match has_selector(conn) {
-            true => "es.harness=?1 AND (es.session_id=?2 OR es.selector=?2)",
+            true => {
+                "es.id IN (SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2 \
+                 UNION SELECT id FROM event_sessions WHERE harness=?1 AND selector=?2)"
+            }
             false => "es.harness=?1 AND es.session_id=?2",
         }
     }
@@ -1388,6 +1405,103 @@ mod db {
         let mut refs: Vec<_> = copies.into_values().collect();
         refs.sort_by(|(a, _), (b, _)| a.harness.as_str().cmp(b.harness.as_str()).then_with(|| a.id.cmp(&b.id)));
         refs
+    }
+
+    /// Compact file-touch counts and first distinct command targets for one session in transcript
+    /// order, fetching at most `command_sample` distinct command strings from `event_targets`.
+    pub fn pack_facts_for(harness: &str, session_id: &str, command_sample: usize) -> Result<PackEventCatalog> {
+        use std::collections::{BTreeMap, HashMap};
+        let conn = open().context("the event catalog cannot be opened")?;
+        let sids: Vec<i64> = if has_selector(&conn) {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2
+                 UNION
+                 SELECT id FROM event_sessions WHERE harness=?1 AND selector=?2
+                 ORDER BY id",
+            )?;
+            let ids = stmt
+                .query_map(params![harness, session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT id FROM event_sessions WHERE harness=?1 AND session_id=?2 ORDER BY id")?;
+            let ids = stmt
+                .query_map(params![harness, session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids
+        };
+        if sids.is_empty() {
+            return Ok(PackEventCatalog::default());
+        }
+        let mut edit_ids: HashMap<i64, i64> = HashMap::new();
+        let mut read_ids: HashMap<i64, i64> = HashMap::new();
+        let mut cmd_first: HashMap<i64, (usize, i64, i64)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT e.msg_idx, e.rowid, e.kind, e.target_id
+                 FROM events e
+                 WHERE e.session=?1 AND e.target_id IS NOT NULL
+                   AND e.kind IN ('file_edit', 'file_read', 'command')",
+            )?;
+            for (sid_ord, &sid) in sids.iter().enumerate() {
+                let mut rows = stmt.query(params![sid])?;
+                while let Some(row) = rows.next()? {
+                    let msg_idx: i64 = row.get(0)?;
+                    let rowid: i64 = row.get(1)?;
+                    let kind: rusqlite::types::ValueRef<'_> = row.get_ref(2)?;
+                    let tid: i64 = row.get(3)?;
+                    match kind.as_str().unwrap_or("") {
+                        "file_edit" => *edit_ids.entry(tid).or_insert(0) += 1,
+                        "file_read" => *read_ids.entry(tid).or_insert(0) += 1,
+                        "command" if command_sample > 0 => {
+                            let pos = (sid_ord, msg_idx, rowid);
+                            cmd_first
+                                .entry(tid)
+                                .and_modify(|cur| {
+                                    if pos < *cur {
+                                        *cur = pos;
+                                    }
+                                })
+                                .or_insert(pos);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut lookup = conn.prepare("SELECT target FROM event_targets WHERE id=?1")?;
+        let mut edits: BTreeMap<String, i64> = BTreeMap::new();
+        for (tid, count) in edit_ids {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                *edits.entry(target).or_insert(0) += count;
+            }
+        }
+        let mut reads: BTreeMap<String, i64> = BTreeMap::new();
+        for (tid, count) in read_ids {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                *reads.entry(target).or_insert(0) += count;
+            }
+        }
+        let total_distinct = cmd_first.len();
+        let mut ordered: Vec<((usize, i64, i64), i64)> = cmd_first.into_iter().map(|(tid, pos)| (pos, tid)).collect();
+        if ordered.len() > command_sample {
+            ordered.select_nth_unstable_by_key(command_sample, |&(pos, _)| pos);
+            ordered.truncate(command_sample);
+        }
+        ordered.sort_unstable_by_key(|&(pos, _)| pos);
+        let mut commands = Vec::with_capacity(ordered.len());
+        for (_, tid) in &ordered {
+            if let Ok(target) = lookup.query_row(params![tid], |row| row.get::<_, String>(0)) {
+                commands.push(target);
+            }
+        }
+        Ok(PackEventCatalog {
+            edits,
+            reads,
+            commands,
+            extra_distinct_commands: total_distinct.saturating_sub(ordered.len()),
+        })
     }
 
     /// All persisted events of one session in transcript order, optionally filtered by kind.
@@ -1904,8 +2018,8 @@ mod db {
 #[cfg(feature = "sqlite")]
 pub use db::{
     catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    ingest_ref, ingest_subagent, needs_ingest, pack_facts_for, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 /// No-op fallbacks without sqlite: extraction still works (the sink is pure), persistence and
@@ -2044,6 +2158,9 @@ mod db_stub {
     pub fn events_for(_harness: &str, _session_id: &str, _kind: Option<&str>) -> Result<Vec<EventRow>> {
         Ok(Vec::new())
     }
+    pub fn pack_facts_for(_harness: &str, _session_id: &str, _command_sample: usize) -> Result<PackEventCatalog> {
+        Ok(PackEventCatalog::default())
+    }
     pub fn sessions_touching(_path: &str, _edits_only: bool) -> Result<Vec<TouchedSession>> {
         Ok(Vec::new())
     }
@@ -2066,8 +2183,8 @@ mod db_stub {
 #[cfg(not(feature = "sqlite"))]
 pub use db_stub::{
     catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    ingest_ref, ingest_subagent, needs_ingest, pack_facts_for, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 #[cfg(test)]

@@ -276,6 +276,9 @@ impl MessageSink for Guard<'_> {
     fn tier(&self) -> Tier {
         self.inner.tier()
     }
+    fn wants_content(&self) -> bool {
+        self.inner.wants_content()
+    }
     fn message(&mut self, m: Message) -> Flow {
         if self.cut || passed() {
             self.cut = true;

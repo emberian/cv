@@ -167,6 +167,7 @@
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
 - `cv pack` takes a recalled session's excerpt from the chunk the index matched and stops reading there, not from a score of every message; the excerpt can be another than before. A frozen pack reads a session the event catalog lacks once, not twice.
+- `cv pack` passes over messages before the matched one without building them, and reads its file and command lists from an index.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 

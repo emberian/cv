@@ -664,6 +664,47 @@ pub(super) fn record(
     opening_turns_seen: &mut u8,
     sink: &mut dyn MessageSink,
 ) -> Result<Flow> {
+    // Fast skip path when the sink does not inspect this message's body (e.g., advancing past
+    // messages before a matched chunk window): scan only the 6 header keys instead of the 77-key
+    // TOP table and avoid materializing content blocks, tool inputs, or parent-bridge maps.
+    if !sink.wants_content()
+        && opts.tier == Tier::Lean
+        && !opts.offsets
+        && !opts.records
+        && *opening_turns_seen >= 2
+        && session.model.is_some()
+    {
+        const SKIP_KEYS: &[&str] = &["type", "cwd", "gitBranch", "timestamp", "message", "permissionMode"];
+        let Some(top) = Fields::parse(view, SKIP_KEYS)? else {
+            return Ok(Flow::Continue);
+        };
+        let ty = top.string("type")?.unwrap_or_default();
+        match ty.as_str() {
+            "user" | "assistant" => {
+                if let Some(mode) = top.string("permissionMode")? {
+                    crate::affordance::note_mode(session.harness_extra_mut(Harness::Claude), &mode);
+                }
+                note_conversation_metadata(
+                    session,
+                    top.string("cwd")?.as_deref(),
+                    top.string("gitBranch")?.as_deref(),
+                    top.string("timestamp")?.as_deref().and_then(parse_ts),
+                );
+                if top.get("message").is_some() {
+                    let role = if ty == "user" { Role::User } else { Role::Assistant };
+                    return Ok(sink.message(Message::new(role)));
+                }
+                return Ok(Flow::Continue);
+            }
+            "progress" | "queue-operation" | "last-prompt" | "permission-mode" | "mode" | "started" => {
+                if let Some(mode) = top.string("permissionMode")? {
+                    crate::affordance::note_mode(session.harness_extra_mut(Harness::Claude), &mode);
+                }
+                return Ok(Flow::Continue);
+            }
+            _ => {}
+        }
+    }
     // A record that is not an object carries nothing (Value's lookups all miss).
     let Some(Head { top, ty }) = Head::parse(view, opts.into())? else {
         return Ok(Flow::Continue);
@@ -1693,6 +1734,82 @@ mod tests {
             (MessageKind::SubagentReturn, Origin::Subagent)
         } else {
             (MessageKind::InjectedContext, Origin::Harness)
+        }
+    }
+
+    /// A sink that does not look at a message's body still gets every message, under the same
+    /// number, and the session's facts, wherever it starts looking.
+    #[test]
+    fn a_message_has_the_same_number_when_those_before_it_are_skimmed() {
+        use crate::Adapter as _;
+        struct Skim {
+            from: usize,
+            seen: usize,
+            read: Vec<String>,
+        }
+        impl MessageSink for Skim {
+            fn wants_content(&self) -> bool {
+                self.seen >= self.from
+            }
+            fn message(&mut self, m: Message) -> Flow {
+                if self.seen >= self.from {
+                    self.read.push(format!("{:?} {:?} {:?}", m.role, m.kind, m.content));
+                }
+                self.seen += 1;
+                Flow::Continue
+            }
+        }
+        let world = crate::test_world("claude-skimmed-numbers");
+        let path = world.base.join("s.jsonl");
+        let turn = |ty: &str, n: usize, content: Value| {
+            serde_json::json!({"type": ty, "uuid": format!("u{n}"), "sessionId": "s", "cwd": format!("/w/{n}"),
+                "timestamp": format!("2026-12-26T10:{n:02}:00Z"),
+                "message": {"role": ty, "model": "claude-opus-5-6", "content": content}})
+        };
+        let lines = [
+            turn("user", 1, "one".into()),
+            turn("assistant", 2, "two".into()),
+            turn("user", 3, "three".into()),
+            turn(
+                "assistant",
+                4,
+                serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}]),
+            ),
+            turn(
+                "user",
+                5,
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "t", "content": "out"}]),
+            ),
+            serde_json::json!({"type": "progress", "uuid": "u6", "data": {}}),
+            serde_json::json!({"type": "user", "uuid": "u7", "timestamp": "2026-12-26T10:07:00Z"}),
+            serde_json::json!({"type": "system", "subtype": "compact_boundary", "uuid": "u8", "content": "Conversation compacted",
+                "timestamp": "2026-12-26T10:08:00Z", "compactMetadata": {"trigger": "auto", "preTokens": 9}}),
+            serde_json::json!({"type": "attachment", "uuid": "u9", "attachment": {"type": "hook", "hookEvent": "Stop"}}),
+            serde_json::json!({"type": "permission-mode", "permissionMode": "plan"}),
+            serde_json::json!({"type": "ai-title", "aiTitle": "a title"}),
+            serde_json::json!({"type": "assistant", "uuid": "u10", "isApiErrorMessage": true, "timestamp": "2026-12-26T10:10:00Z",
+                "message": {"role": "assistant", "model": "<synthetic>", "content": "failed"}}),
+            turn("user", 11, serde_json::json!([])),
+            serde_json::json!({"type": "not-known-yet", "uuid": "u12", "message": {"role": "user", "content": "no turn"}}),
+            turn("assistant", 13, "last".into()),
+        ];
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&path, body.join("\n") + "\n").unwrap();
+        let r = crate::SessionRef::new("s", Harness::Claude, &path);
+        let read = |from: usize| {
+            let (seen, read) = (0, Vec::new());
+            let mut sink = Skim { from, seen, read };
+            let demand = crate::stream::Demand::LEAN.with_spans();
+            let session = super::super::ROOTLESS.try_stream(&r, &demand, &mut sink).unwrap();
+            let facts = (session.cwd, session.title, session.model, session.updated_at);
+            (sink.seen, sink.read, facts)
+        };
+        let whole = read(0);
+        assert!(whole.0 >= 8, "{whole:?}");
+        for from in 1..=whole.0 {
+            let skimmed = read(from);
+            assert_eq!((skimmed.0, &skimmed.2), (whole.0, &whole.2), "from {from}");
+            assert_eq!(skimmed.1, whole.1[from..], "from {from}");
         }
     }
 

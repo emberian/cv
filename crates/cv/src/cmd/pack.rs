@@ -956,9 +956,11 @@ fn build_source(
 ) -> Result<PackSource> {
     // Carry the resolved source through the read, including path-selected duplicate IDs.
     let mut resolved = session.clone();
+    let in_place = super::place::current().is_some();
+    let stale_events = !in_place && cv_core::events::needs_ingest(&session);
     // A frozen pack records nothing, so the events of a session the catalog lacks are read live.
-    let live_events = cv_core::env::frozen() && cv_core::events::needs_ingest(&session);
-    let (excerpt, excerpt_range, rows) = if super::place::current().is_some() || live_events {
+    let live_events = cv_core::env::frozen() && stale_events;
+    let (excerpt, excerpt_range, facts) = if in_place || live_events {
         // Single-pass stream: score the excerpt window AND extract tool/file events in one pass
         // instead of decompressing and streaming the session revision twice.
         let mut ev_sink = cv_core::events::EventSink::new(session.cwd.clone()).with_source(session.path.clone());
@@ -970,7 +972,7 @@ fn build_source(
             &mut ev_sink,
             Some(&mut resolved),
         )?;
-        let rows = ev_sink
+        let rows: Vec<_> = ev_sink
             .into_events()?
             .into_iter()
             .map(|e| cv_core::events::EventRow {
@@ -988,15 +990,24 @@ fn build_source(
                 workflow: None,
             })
             .collect();
-        (excerpt, range, rows)
+        (excerpt, range, event_facts_with_redact(&rows, redact))
     } else {
         // A session changed since `cv index` is read once for the excerpt and again for its
         // events: the first read takes half of the time, so the second has some.
-        let passes = if cv_core::events::needs_ingest(&session) { 2 } else { 1 };
+        let passes = if stale_events { 2 } else { 1 };
         let (excerpt, range) = cv_core::wall::share(passes, || {
-            best_window_and_ingest_meta(adapter, &session, task, near, excerpt_bytes, Some(&mut resolved))
+            best_window_and_ingest_meta(
+                adapter,
+                &session,
+                task,
+                near,
+                excerpt_bytes,
+                Some(&mut resolved),
+                stale_events,
+            )
         })?;
-        (excerpt, range, cv_core::events::read_ref(&session, None)?)
+        let facts = read_pack_event_facts(&session, stale_events, redact)?;
+        (excerpt, range, facts)
     };
     let EventFacts {
         edits,
@@ -1005,7 +1016,7 @@ fn build_source(
         commands_cut,
         commands_dropped,
         redactions,
-    } = event_facts_with_redact(&rows, redact);
+    } = facts;
 
     Ok(PackSource {
         verified: Default::default(),
@@ -1023,6 +1034,27 @@ fn build_source(
         redactions,
         stored: None,
     })
+}
+
+/// Distinct command strings sampled from the catalog before counting remaining distinct
+/// `target_id`s as dropped: large enough to cover duplicates/empty targets for `MAX_COMMANDS_PER_SOURCE`
+/// while avoiding fetching tens of thousands of dropped command strings on huge sessions.
+const COMMAND_CATALOG_SAMPLE: usize = 256;
+
+fn read_pack_event_facts(session: &cv_core::SessionRef, stale_before: bool, redact: bool) -> Result<EventFacts> {
+    let fresh = !stale_before || !cv_core::events::needs_ingest(session);
+    if fresh {
+        let catalog = cv_core::events::pack_facts_for(session.harness.as_str(), &session.id, COMMAND_CATALOG_SAMPLE)?;
+        let extra = catalog.extra_distinct_commands;
+        let facts = event_facts_from_catalog(catalog, redact);
+        // Only fall back to a full scan if all sampled distinct raw commands collapsed into fewer
+        // than MAX_COMMANDS_PER_SOURCE distinct bounded commands while more commands remain.
+        if facts.commands.len() >= MAX_COMMANDS_PER_SOURCE || extra == 0 {
+            return Ok(facts);
+        }
+    }
+    let rows = cv_core::events::read_ref(session, None)?;
+    Ok(event_facts_with_redact(&rows, redact))
 }
 
 fn build_overview_source(
@@ -1050,7 +1082,7 @@ fn build_overview_source(
         let mut updated_ref: cv_core::SessionRef = serde_json::from_value(overview.session.clone())?;
         updated_ref.id = session.id.clone();
         updated_ref.path = session.path.clone();
-        let rows = ev_sink
+        let rows: Vec<_> = ev_sink
             .into_events()?
             .into_iter()
             .map(|e| cv_core::events::EventRow {
@@ -1071,9 +1103,37 @@ fn build_overview_source(
         (overview, updated_ref, rows)
     } else {
         let overview = cv_core::overview::read(&session, &opts)?;
-        let session = serde_json::from_value(overview.session.clone())?;
-        let rows = cv_core::events::read_ref(&session, None)?;
-        (overview, session, rows)
+        let session: cv_core::SessionRef = serde_json::from_value(overview.session.clone())?;
+        let facts = if !cv_core::events::needs_ingest(&session) {
+            let catalog = cv_core::events::pack_facts_for(session.harness.as_str(), &session.id, 0)?;
+            EventFacts {
+                edits: catalog.edits,
+                reads: catalog.reads,
+                commands: Vec::new(),
+                commands_cut: 0,
+                commands_dropped: 0,
+                redactions: 0,
+            }
+        } else {
+            let rows = cv_core::events::read_ref(&session, None)?;
+            event_facts(&rows)
+        };
+        return Ok(PackSource {
+            verified: Default::default(),
+            stale_files: Default::default(),
+            session,
+            overview: Some(serde_json::to_value(overview)?),
+            selector,
+            excerpt: Vec::new(),
+            excerpt_range: None,
+            edits: facts.edits,
+            reads: facts.reads,
+            commands: Vec::new(),
+            commands_cut: 0,
+            commands_dropped: 0,
+            redactions: 0,
+            stored: None,
+        });
     };
     let facts = event_facts(&rows);
     Ok(PackSource {
@@ -1301,7 +1361,9 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
     let mut commands_cut = 0usize;
     let mut commands_dropped = 0usize;
     let mut redactions = 0usize;
+    let mut seen_raw: HashSet<&str> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_unredacted: HashSet<String> = HashSet::new();
     for e in rows {
         match e.kind.as_str() {
             "file_edit" => {
@@ -1315,16 +1377,30 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
                 }
             }
             "command" => {
-                if let Some(c) = &e.target {
-                    let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
-                    if !bounded.is_empty() && seen.insert(bounded.clone()) {
-                        if commands.len() < MAX_COMMANDS_PER_SOURCE {
+                if let Some(c) = e.target.as_deref() {
+                    if !seen_raw.insert(c) {
+                        continue;
+                    }
+                    if commands.len() < MAX_COMMANDS_PER_SOURCE {
+                        let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
+                        if !bounded.is_empty() && seen.insert(bounded.clone()) {
+                            if redact {
+                                let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                                seen_unredacted.insert(raw_bounded);
+                            } else {
+                                seen_unredacted.insert(bounded.clone());
+                            }
                             if was_cut {
                                 commands_cut += 1;
                             }
                             redactions += n_redacted;
                             commands.push(bounded);
-                        } else {
+                        }
+                    } else {
+                        // Dropped commands are never emitted or counted in redactions; skip
+                        // credential regex scanning and dedup on bounded raw text alone.
+                        let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                        if !raw_bounded.is_empty() && seen_unredacted.insert(raw_bounded) {
                             commands_dropped += 1;
                         }
                     }
@@ -1344,6 +1420,46 @@ fn event_facts_with_redact(rows: &[cv_core::events::EventRow], redact: bool) -> 
     }
 }
 
+fn event_facts_from_catalog(catalog: cv_core::events::PackEventCatalog, redact: bool) -> EventFacts {
+    let mut commands: Vec<String> = Vec::new();
+    let mut commands_cut = 0usize;
+    let mut commands_dropped = catalog.extra_distinct_commands;
+    let mut redactions = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_unredacted: HashSet<String> = HashSet::new();
+    for c in &catalog.commands {
+        if commands.len() < MAX_COMMANDS_PER_SOURCE {
+            let (bounded, was_cut, n_redacted) = bound_command_with_redact(c, redact);
+            if !bounded.is_empty() && seen.insert(bounded.clone()) {
+                if redact {
+                    let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+                    seen_unredacted.insert(raw_bounded);
+                } else {
+                    seen_unredacted.insert(bounded.clone());
+                }
+                if was_cut {
+                    commands_cut += 1;
+                }
+                redactions += n_redacted;
+                commands.push(bounded);
+            }
+        } else {
+            let (raw_bounded, _, _) = bound_command_with_redact(c, false);
+            if !raw_bounded.is_empty() && seen_unredacted.insert(raw_bounded) {
+                commands_dropped += 1;
+            }
+        }
+    }
+    EventFacts {
+        edits: catalog.edits,
+        reads: catalog.reads,
+        commands,
+        commands_cut,
+        commands_dropped,
+        redactions,
+    }
+}
+
 /// Stream the session once (lazy spans, head-capped per message) and return a compact window of
 /// `(role, trimmed text)` around the message that best matches `task`, plus its `[lo, hi)` range.
 #[cfg(test)]
@@ -1353,7 +1469,8 @@ fn best_window_and_ingest(
     task: &str,
     limit: usize,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    best_window_and_ingest_meta(adapter, r, task, None, limit, None)
+    let stale = cv_core::events::needs_ingest(r);
+    best_window_and_ingest_meta(adapter, r, task, None, limit, None, stale)
 }
 
 /// A best excerpt window and its 0-based `[lo, hi)` message range.
@@ -1366,8 +1483,9 @@ fn best_window_and_ingest_meta(
     near: Option<&cv_search::fts::MatchedChunk>,
     limit: usize,
     mut metadata: Option<&mut cv_core::SessionRef>,
+    needs_ingest: bool,
 ) -> Result<(Excerpt, Option<(usize, usize)>)> {
-    if !cv_core::events::needs_ingest(r) {
+    if !needs_ingest {
         // The event catalog may be newer than the search index. A word left in the old
         // range after a rewrite can still score, even though the real match moved.
         if let Some(near) = near.and_then(|chunk| chunk.current_range(r)) {
@@ -1486,6 +1604,19 @@ fn best_window_inner(
         stopped: bool,
     }
     impl MessageSink for WindowSink<'_> {
+        fn wants_content(&self) -> bool {
+            let Some(near) = &self.near else {
+                return true;
+            };
+            if !matches!(self.observer, WindowObserver::None) {
+                return true;
+            }
+            let at = self.window.idx;
+            if self.bounded && at < near.start && self.prefix.is_none() {
+                return true;
+            }
+            at.saturating_add(NEIGHBOR_REACH) >= near.start
+        }
         fn meta(&mut self, session: &Session) {
             match &mut self.observer {
                 WindowObserver::Strict(events) => events.meta(session),
@@ -2999,6 +3130,56 @@ mod tests {
                 reparsed.messages
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_event_catalog_matches_full_event_facts_and_order() -> Result<()> {
+        let world = cv_testkit::World::new("pack-event-catalog");
+        let path = world.base.join("many.jsonl");
+        let mut tool_blocks = vec![serde_json::json!({"type": "text", "text": "ran commands"})];
+        tool_blocks.push(serde_json::json!({
+            "type": "tool_use", "id": "e1", "name": "Edit",
+            "input": {"file_path": "/work/proj/a.rs", "old_string": "x", "new_string": "y"}
+        }));
+        tool_blocks.push(serde_json::json!({
+            "type": "tool_use", "id": "r1", "name": "Read",
+            "input": {"file_path": "/work/proj/b.rs"}
+        }));
+        for i in 0..20 {
+            tool_blocks.push(serde_json::json!({
+                "type": "tool_use", "id": format!("c{i}"), "name": "Bash",
+                "input": {"command": format!("cargo test -p crate-{i}")}
+            }));
+        }
+        let lines = [
+            serde_json::json!({
+                "type": "user", "uuid": "u1", "parentUuid": null, "sessionId": "many-events",
+                "timestamp": "2026-02-02T10:00:00Z", "cwd": "/work/proj",
+                "message": {"role": "user", "content": "run tests"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "many-events",
+                "timestamp": "2026-02-02T10:01:00Z", "cwd": "/work/proj",
+                "message": {"role": "assistant", "content": tool_blocks}
+            })
+            .to_string(),
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n")))?;
+        let sref = cv_core::SessionRef::new("many-events", Harness::Claude, &path);
+        cv_core::events::ingest_ref(&sref)?;
+        let full = event_facts_with_redact(&cv_core::events::read_ref(&sref, None)?, true);
+        let fast = read_pack_event_facts(&sref, false, true)?;
+        assert_eq!(fast, full);
+        assert_eq!(fast.commands.len(), MAX_COMMANDS_PER_SOURCE);
+        assert_eq!(fast.commands[0], "cargo test -p crate-0");
+        assert_eq!(fast.commands[11], "cargo test -p crate-11");
+        assert_eq!(fast.commands_dropped, 8);
+        // Also verify sampling below total distinct commands preserves order and dropped count.
+        let sampled = cv_core::events::pack_facts_for("claude", "many-events", 15)?;
+        assert_eq!(sampled.extra_distinct_commands, 5);
+        assert_eq!(event_facts_from_catalog(sampled, true), full);
         Ok(())
     }
 }
