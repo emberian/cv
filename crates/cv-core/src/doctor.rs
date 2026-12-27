@@ -1166,7 +1166,10 @@ fn file_len_or_zero(path: &std::path::Path) -> u64 {
 }
 
 #[cfg(feature = "sqlite")]
-fn sqlite_quick_check(conn: &rusqlite::Connection) -> String {
+fn sqlite_quick_check(conn: &rusqlite::Connection, run: bool) -> String {
+    if !run {
+        return "not checked".to_string();
+    }
     match conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)) {
         Ok(s) => s,
         Err(e) => format!("error: {e}"),
@@ -1251,9 +1254,11 @@ fn statvfs_space(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
 
 /// Strictly read-only store, index, and storage health probe (`state.db`, `catalog.db`, search
 /// indexes, `IoAdmission` device class, and `statvfs` free disk space). Never creates directories
-/// or SQLite files on disk.
+/// or SQLite files on disk. `quick_check` reads every page of both databases, which takes minutes
+/// for a catalog of several GB: only a question about the stores themselves asks for it.
 #[cfg(feature = "sqlite")]
-pub fn collect_store_health() -> StoreHealthReport {
+pub fn collect_store_health(quick_check: bool) -> StoreHealthReport {
+    let run_check = quick_check;
     let env = crate::env::Env::current();
     let cv_home = env.cv_home();
     let cv_cache = env.cv_cache();
@@ -1274,7 +1279,7 @@ pub fn collect_store_health() -> StoreHealthReport {
                         if ver == 0 {
                             return Ok(("uninitialized".to_string(), 0u64, 0u64, 0u64));
                         }
-                        let qc = sqlite_quick_check(conn);
+                        let qc = sqlite_quick_check(conn, run_check);
                         let inbox = conn
                             .query_row("SELECT COUNT(*) FROM capture_inbox", [], |r| r.get::<_, i64>(0))
                             .map(|n| n.max(0) as u64)
@@ -1355,7 +1360,7 @@ pub fn collect_store_health() -> StoreHealthReport {
             } else {
                 match crate::harness::store::sqlite::open_ro(&path) {
                     Ok(reader) => match reader.read_snapshot(|conn, _reads| {
-                        let qc = sqlite_quick_check(conn);
+                        let qc = sqlite_quick_check(conn, run_check);
                         let rows = conn
                             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))
                             .map(|n| n.max(0) as u64)
@@ -2092,7 +2097,7 @@ mod tests {
         .enter();
 
         // 1. Cold/absent cache & state: must not create `catalog.db` or `state.db`!
-        let cold = collect_store_health();
+        let cold = collect_store_health(true);
         assert!(!cold.catalog_db.exists);
         assert!(!cold.state_db.exists);
         assert!(!cache_dir.join("catalog.db").exists());
@@ -2113,7 +2118,7 @@ mod tests {
         }
         let before_bytes = std::fs::read(&cat_path).unwrap();
 
-        let health = collect_store_health();
+        let health = collect_store_health(true);
         assert!(health.catalog_db.exists);
         assert_eq!(health.catalog_db.session_rows, 2);
         let claude_wv = health

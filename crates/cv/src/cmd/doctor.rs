@@ -106,7 +106,7 @@ pub(crate) fn cmd_doctor(id: Option<String>, harness: Option<String>, recent: us
         }
     }
 
-    let store_health = cv_core::doctor::collect_store_health();
+    let store_health = cv_core::doctor::collect_store_health(false);
     let lineage = single_session_ref
         .as_ref()
         .map(|(rr, include_state)| cv_core::lanes::session_lineage_for_ref(rr, *include_state))
@@ -161,7 +161,7 @@ fn new_stores() -> Vec<String> {
 /// `main.rs` dispatch wiring.
 #[allow(dead_code)]
 pub(crate) fn cmd_doctor_store(json: bool) -> Result<()> {
-    let health = cv_core::doctor::collect_store_health();
+    let health = cv_core::doctor::collect_store_health(true);
     let new_stores = new_stores();
     if json {
         let mut v = serde_json::to_value(&health)?;
