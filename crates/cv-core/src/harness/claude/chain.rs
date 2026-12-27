@@ -500,12 +500,21 @@ pub(super) fn is_beginning(path: &Path, packed: &Path) -> bool {
 /// damaged copy that `path` holds as far as it decodes gets a warning: whether `path` is whole, or a
 /// copy back that stopped past the damage, is not to be known. One that does not decode at all is
 /// read before `path` when `lacks` says that `path` needs it.
+///
+/// The comparison reads both whole, and a pass over the store asks for every such pair, so its
+/// answer is kept in the catalog too, under both files' identities. A failed one is not: the next
+/// process says again what is wrong.
 fn rest(path: &Path, packed: &Path, lacks: fn(&Path) -> bool) -> Option<u64> {
-    type Memo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
-    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let ids = (FileId::at(path)?, FileId::at(packed)?);
-    let memo = MEMO.get_or_init(Default::default);
-    let hit = memo
+    let remember = |start| {
+        let mut memo = HALVES.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo.len() >= MAX_SEGMENTS && !memo.contains_key(path) {
+            memo.clear();
+        }
+        memo.insert(path.to_path_buf(), (ids.0, ids.1, start));
+        start
+    };
+    let hit = HALVES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
@@ -514,9 +523,20 @@ fn rest(path: &Path, packed: &Path, lacks: fn(&Path) -> bool) -> Option<u64> {
     if let Some(start) = hit {
         return start;
     }
+    if let Some(kept) = recall::<Compared>(path).filter(|kept| (kept.own, kept.packed) == ids) {
+        return remember(kept.start);
+    }
+    #[cfg(test)]
+    HALVES_COMPARED.with(|n| n.set(n.get() + 1));
     let own = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
     let start = match crate::harness::store::zst::whole_decoder(File::open(packed).ok()?) {
-        Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)),
+        Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)).inspect(|&start| {
+            // Only what was read from the files as they still are.
+            if (FileId::at(path), FileId::at(packed)) == (Some(ids.0), Some(ids.1)) {
+                let (own, packed) = ids;
+                keep(path, &Compared { own, packed, start });
+            }
+        }),
         Err(_) if lacks(path) => Ok(Some(0)),
         Err(error) => Err(error),
     }
@@ -529,12 +549,28 @@ fn rest(path: &Path, packed: &Path, lacks: fn(&Path) -> bool) -> Option<u64> {
         }
         None
     });
-    let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= MAX_SEGMENTS && !guard.contains_key(path) {
-        guard.clear();
-    }
-    guard.insert(path.to_path_buf(), (ids.0, ids.1, start));
-    start
+    remember(start)
+}
+
+/// What [`rest`] found of a plain file beside its compressed copy. The tag names what
+/// [`own_start`] decides: a change to that changes it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Compared {
+    own: FileId,
+    packed: FileId,
+    start: Option<u64>,
+}
+
+impl crate::source::Payload for Compared {
+    const TAG: &'static str = "packed-half";
+}
+
+type HalvesMemo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
+static HALVES: LazyLock<Mutex<HalvesMemo>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    static HALVES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where the records of `own` that `first` lacks start, when `own` does not hold all of `first`:
@@ -701,7 +737,7 @@ impl Joined {
         if known.is_some() {
             return known;
         }
-        let stored = Self::stored(&key).filter(|stored| stored.segments == segments);
+        let stored = recall::<Joined>(&key).filter(|stored| stored.segments == segments);
         let recalled = stored.is_some();
         let joined = Arc::new(match stored {
             Some(stored) => stored,
@@ -711,7 +747,7 @@ impl Joined {
             if identified()? != joined.segments {
                 return None;
             }
-            joined.store(&key);
+            keep(&key, joined.as_ref());
         }
         let mut memo = memo();
         if memo.len() >= MAX_JOINED && !memo.contains_key(&key) {
@@ -766,49 +802,47 @@ impl Joined {
         let at = self.segments.iter().position(|(name, _)| name == session)?;
         Some(project.join(&self.segments.get(*self.tips.get(at)?)?.0).join(below))
     }
-
-    #[cfg(feature = "sqlite")]
-    fn stored(key: &Path) -> Option<Joined> {
-        let conn = crate::catalog::open_db()?;
-        Some(crate::source::record_in::<Joined>(&conn, Self::CONSUMER, &Self::row(key)?)?.payload)
-    }
-
-    /// One statement, so a kill leaves the old answer or the new. A busy catalog is not waited
-    /// for: the next process decides again.
-    #[cfg(feature = "sqlite")]
-    fn store(&self, key: &Path) {
-        use crate::source::{Baseline, Record};
-        if crate::env::frozen() {
-            return;
-        }
-        let Some((conn, row)) = crate::catalog::open_db().zip(Self::row(key)) else {
-            return;
-        };
-        let none = Baseline {
-            primary: None,
-            stamp: None,
-            rows: None,
-        };
-        let _ = conn.busy_timeout(Duration::from_millis(100));
-        crate::source::replace_in(&conn, Self::CONSUMER, &row, &Record::new(none, self.clone()));
-    }
-
-    #[cfg(feature = "sqlite")]
-    const CONSUMER: &'static str = <Self as crate::source::Payload>::TAG;
-
-    #[cfg(feature = "sqlite")]
-    fn row(key: &Path) -> Option<SessionRef> {
-        key.to_str()?;
-        Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
-    }
-
-    #[cfg(not(feature = "sqlite"))]
-    fn stored(_key: &Path) -> Option<Joined> {
-        None
-    }
-    #[cfg(not(feature = "sqlite"))]
-    fn store(&self, _key: &Path) {}
 }
+
+/// The answer of type `T` kept in the catalog for `key`, under its tag.
+#[cfg(feature = "sqlite")]
+pub(super) fn recall<T: crate::source::Payload>(key: &Path) -> Option<T> {
+    let conn = crate::catalog::open_db()?;
+    Some(crate::source::record_in::<T>(&conn, T::TAG, &answer_row(key)?)?.payload)
+}
+
+/// Put `answer` in the catalog for `key`. One statement, so a kill leaves the old answer or the
+/// new. A busy catalog is not waited for: the next process decides again.
+#[cfg(feature = "sqlite")]
+pub(super) fn keep<T: crate::source::Payload + Clone>(key: &Path, answer: &T) {
+    use crate::source::{Baseline, Record};
+    if crate::env::frozen() {
+        return;
+    }
+    let Some((conn, row)) = crate::catalog::open_db().zip(answer_row(key)) else {
+        return;
+    };
+    let none = Baseline {
+        primary: None,
+        stamp: None,
+        rows: None,
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    crate::source::replace_in(&conn, T::TAG, &row, &Record::new(none, answer.clone()));
+}
+
+#[cfg(feature = "sqlite")]
+fn answer_row(key: &Path) -> Option<SessionRef> {
+    key.to_str()?;
+    Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
+}
+
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn recall<T: crate::source::Payload>(_key: &Path) -> Option<T> {
+    None
+}
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn keep<T: crate::source::Payload + Clone>(_key: &Path, _answer: &T) {}
 
 /// `path` alone, whole: no other session holds a segment of it.
 fn unsplit(path: &Path) -> Vec<RunSlice> {
@@ -1442,6 +1476,35 @@ mod tests {
         )
         .unwrap();
         check("the kept answer is damaged", 3, true);
+    }
+
+    #[test]
+    #[cfg(all(feature = "sqlite", feature = "zstd", not(target_family = "wasm")))]
+    fn a_plain_file_and_its_compressed_copy_are_compared_once_across_processes() {
+        let w = cv_testkit::World::in_process("claude-packed-half-kept", crate::env::Env::enter_isolated);
+        let (plain, packed) = (w.base.join("s.jsonl"), w.base.join("s.jsonl.zst"));
+        let (one, two) = (rec("x1", None, "one"), rec("x2", Some("x1"), "two"));
+        let pack = |records: &[Value]| zstd::encode_all(&jsonl_bytes(records)[..], 1).unwrap();
+        // Each call starts as a new process does.
+        let ask = || {
+            HALVES.lock().unwrap().remove(&plain);
+            HALVES_COMPARED.with(|n| n.set(0));
+            let start = packed_half(&plain).map(|(_, start)| start);
+            (start, HALVES_COMPARED.with(std::cell::Cell::get))
+        };
+        fs::write(&plain, jsonl_bytes(&[one.clone(), two.clone()])).unwrap();
+        fs::write(&packed, pack(std::slice::from_ref(&one))).unwrap();
+        assert_eq!(ask(), (None, 1));
+        assert_eq!(ask(), (None, 0), "kept");
+        fs::write(&packed, pack(&[one.clone(), rec("y1", Some("x1"), "other")])).unwrap();
+        let begun = jsonl_bytes(std::slice::from_ref(&one)).len() as u64;
+        assert_eq!(ask(), (Some(begun), 1), "the copy changed");
+        assert_eq!(ask(), (Some(begun), 0), "kept");
+        // A damaged copy is said to be so by every process.
+        let whole = pack(&[one.clone(), two.clone()]);
+        fs::write(&packed, &whole[..whole.len() - 3]).unwrap();
+        assert_eq!(ask().1, 1);
+        assert_eq!(ask().1, 1, "a failed comparison is not kept");
     }
 
     /// Checking a project's directories costs a `stat` of each: one operation does it once, not
