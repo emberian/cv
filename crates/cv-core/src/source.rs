@@ -246,6 +246,51 @@ struct Entry {
     /// inode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gains: bool,
+    /// Read only for a search whose answer is kept ([`ReadSet::answered`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search: Option<Search>,
+}
+
+/// The part of one fork search an [`Entry`] is: a file of the directory it went over, or that
+/// directory, which carries the answer. Such an entry may move as long as the answer stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Search {
+    Input,
+    /// `of` was copied from the session `found`.
+    Answer {
+        of: PathBuf,
+        found: Option<String>,
+    },
+}
+
+/// Every entry `holds`, but for those of a fork search that answers now as it did.
+fn all_hold<'a>(
+    reads: impl Iterator<Item = &'a Entry> + Clone,
+    probe: &mut Probe,
+    holds: impl Fn(&Entry, &mut Probe) -> bool,
+) -> bool {
+    let mut again: std::collections::BTreeSet<&Path> = Default::default();
+    for entry in reads.clone() {
+        if holds(entry, probe) {
+            continue;
+        }
+        let directory = match &entry.search {
+            None => return false,
+            Some(Search::Input) => entry.path.parent(),
+            Some(Search::Answer { .. }) => Some(entry.path.as_path()),
+        };
+        match directory {
+            Some(directory) => again.insert(directory),
+            None => return false,
+        };
+    }
+    again.into_iter().all(|directory| {
+        let answer = reads.clone().find(|entry| entry.path == directory);
+        match answer.and_then(|entry| entry.search.as_ref()) {
+            Some(Search::Answer { of, found }) => probe.forked_from(of) == *found,
+            _ => false,
+        }
+    })
 }
 
 impl Entry {
@@ -371,7 +416,7 @@ impl Stamp {
                 return false;
             }
         }
-        matches!(self.reads(), Some(Some(reads)) if reads.iter().all(|entry| entry.holds(probe)))
+        matches!(self.reads(), Some(Some(reads)) if all_hold(reads.iter(), probe, Entry::holds))
     }
 
     /// [`Self::matches`] with the files in `store` left out of both sides: a shared database's
@@ -385,14 +430,14 @@ impl Stamp {
         let Some(Some(reads)) = self.reads() else {
             return false;
         };
-        kept(old) == kept(now) && kept(reads).iter().all(|entry| entry.holds(probe))
+        kept(old) == kept(now) && all_hold(kept(reads).iter(), probe, Entry::holds)
     }
 
     /// The same inventory, and every recorded read still as recorded: the stamp of a pass whose
     /// read set is unrecorded never matches.
     fn matches(&self, current: &Stamp, probe: &mut Probe) -> bool {
         self.same_entries(current)
-            && matches!(self.reads(), Some(Some(reads)) if reads.iter().all(|entry| entry.holds(probe)))
+            && matches!(self.reads(), Some(Some(reads)) if all_hold(reads.iter(), probe, Entry::holds))
     }
 }
 
@@ -549,10 +594,18 @@ impl ReadSet {
                 }) {
                     self.known = false;
                 }
-                self.entries.entry(path).or_insert(entry);
+                if !self.read_again(&path) {
+                    self.entries.insert(path, entry);
+                }
             }
             None => self.known = false,
         }
+    }
+
+    /// `path` is recorded already; from now on not for a search alone.
+    fn read_again(&mut self, path: &Path) -> bool {
+        let kept = self.entries.get_mut(path);
+        kept.map(|entry| entry.search = None).is_some()
     }
 
     /// [`Self::record`]; for an `appendable` primary its first record also keeps its [`Prefix`],
@@ -562,6 +615,9 @@ impl ReadSet {
             self.known = false;
             return;
         };
+        if self.read_again(&path) {
+            return;
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(path) {
             match Probe::default().entry(slot.key()) {
                 Some(mut entry) => {
@@ -594,6 +650,9 @@ impl ReadSet {
             self.known = false;
             return;
         };
+        if self.read_again(&path) {
+            return;
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(path) {
             match Probe::default().entry(slot.key()) {
                 Some(mut entry) => {
@@ -622,12 +681,39 @@ impl ReadSet {
         self.entries.keys().map(PathBuf::as_path)
     }
 
-    /// Combine consumer reads, retaining the first metadata observed for each path.
+    /// Combine consumer reads, retaining the first metadata observed for each path. One read for
+    /// anything but the same search is no search's alone.
     pub fn merge(&mut self, other: &Self) {
         self.known &= other.known;
         for (path, entry) in &other.entries {
-            self.entries.entry(path.clone()).or_insert_with(|| entry.clone());
+            let kept = self.entries.entry(path.clone()).or_insert_with(|| entry.clone());
+            if kept.search != entry.search {
+                kept.search = None;
+            }
         }
+    }
+
+    /// These are all the reads of one search over `directory` for the session `of` was forked
+    /// from, and `found` is what it answered.
+    pub(crate) fn answered(mut self, directory: &Path, of: &Path, found: Option<&str>) -> Self {
+        let (Some(directory), Some(of)) = (absolute(directory), absolute(of)) else {
+            return self;
+        };
+        for entry in self.entries.values_mut() {
+            entry.search = Some(if entry.path == directory {
+                Search::Answer {
+                    of: of.clone(),
+                    found: found.map(str::to_owned),
+                }
+            } else {
+                Search::Input
+            });
+        }
+        self
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Captured reads may include auxiliary sources beyond a caller's primary baseline.
@@ -642,7 +728,7 @@ impl ReadSet {
 
     /// Revalidate exactly the paths captured by this consumer, including absence and identity.
     pub fn fresh(&self, probe: &mut Probe) -> bool {
-        self.known && self.entries.values().all(|entry| entry.holds(probe))
+        self.known && all_hold(self.entries.values(), probe, Entry::holds)
     }
 
     /// [`Self::fresh`], except that a primary recorded as appendable may also
@@ -650,7 +736,7 @@ impl ReadSet {
     /// describes that prefix.
     pub(crate) fn fresh_or_grown(&self, probe: &mut Probe) -> bool {
         self.known
-            && self.entries.values().all(|entry| {
+            && all_hold(self.entries.values(), probe, |entry, probe| {
                 entry.holds(probe)
                     || entry
                         .state
@@ -831,6 +917,7 @@ impl Baseline {
                     sibling: false,
                     resumes: None,
                     gains: false,
+                    search: None,
                 },
             );
         }
@@ -1008,6 +1095,8 @@ pub struct Probe {
     adapters: HashMap<Harness, Option<Box<dyn crate::harness::Adapter>>>,
     // Shared stores certified once per operation ([`Probe::rows`]).
     rows: HashMap<Store, Certified>,
+    // Fork searches asked again, once per operation ([`all_hold`]).
+    forks: HashMap<PathBuf, Option<String>>,
 }
 
 enum Observation {
@@ -1019,6 +1108,15 @@ enum Observation {
 }
 
 impl Probe {
+    fn forked_from(&mut self, path: &Path) -> Option<String> {
+        if let Some(known) = self.forks.get(path) {
+            return known.clone();
+        }
+        let found = crate::harness::claude::forked_from(path);
+        self.forks.insert(path.to_path_buf(), found.clone());
+        found
+    }
+
     fn observation(&mut self, path: &Path) -> &Observation {
         if !self.entries.contains_key(path) {
             let obs = match std::fs::metadata(path) {
@@ -1053,6 +1151,7 @@ impl Probe {
             sibling: false,
             resumes: None,
             gains: false,
+            search: None,
         })
     }
 
@@ -1233,6 +1332,7 @@ impl Probe {
                 Some(Entry {
                     resumes: samples.remove(&path).flatten(),
                     gains: gains.contains(&path),
+                    search: None,
                     path,
                     state,
                     prefix: None,
@@ -1555,7 +1655,7 @@ fn admitted_with(
             return None;
         }
     }
-    reads.iter().all(|entry| entry.holds(probe)).then_some(now.len)
+    all_hold(reads.iter(), probe, Entry::holds).then_some(now.len)
 }
 
 type Key = (String, String, String);

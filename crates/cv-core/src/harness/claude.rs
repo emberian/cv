@@ -813,6 +813,11 @@ fn join(
     Ok((Flow::Continue, skipped))
 }
 
+/// The session `path` was forked from, searched for among its siblings.
+pub(crate) fn forked_from(path: &Path) -> Option<String> {
+    fork::source(path)
+}
+
 /// A `--fork-session` copy names no source; the records it shares with one do ([`fork`]). Runs
 /// after every stream, whole or resumed, since it reads other files.
 fn with_fork_source(mut s: Session, path: &Path, sink: &mut dyn MessageSink) -> Session {

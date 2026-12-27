@@ -676,6 +676,11 @@ impl MessageSink for AffordanceSink<'_> {
             self.inner.append_only_dependency(path);
         }
     }
+    fn dependency_set(&mut self, reads: &crate::source::ReadSet) {
+        if !self.latch.failed() {
+            self.inner.dependency_set(reads);
+        }
+    }
     fn take_error(&mut self) -> Option<anyhow::Error> {
         self.latch.take_or(self.inner, "affordance consumer")
     }

@@ -22,7 +22,7 @@
 
 use super::record::Facts;
 use crate::harness::store::jsonl;
-use crate::source::{FileId, Prefix};
+use crate::source::{FileId, Prefix, ReadSet};
 use crate::stream::Flow;
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -288,9 +288,8 @@ pub(super) fn copied_before(path: &Path, sink: &mut dyn crate::MessageSink) -> O
 
 /// The session id `path` was forked from, when its head says it is a fork and a sibling holds the
 /// records it copied.
-#[cfg(test)]
 pub(super) fn source(path: &Path) -> Option<String> {
-    source_tracked(path, &mut crate::stream::Discard).map(|(id, _)| id)
+    find(path, None).map(|(id, _)| id)
 }
 
 /// The source's session id and `path`'s own head's begin time, from one head read.
@@ -302,18 +301,35 @@ pub(super) fn source(path: &Path) -> Option<String> {
 /// the source. Live siblings are append-only dependencies except those without a `uuid` head
 /// (an append can give them one) or candidates whose head has not reached its first prompt (an
 /// append can make them copied). The directory and siblings skipped by time are exact: a new
-/// entry or a later time can change which sources are eligible.
+/// entry or a later time can change which sources are eligible. Most do not, so the answer is
+/// recorded with them ([`ReadSet::answered`]): when one of them moved, the search is asked again.
 pub(super) fn source_tracked(
     path: &Path,
     sink: &mut dyn crate::MessageSink,
 ) -> Option<(String, Option<DateTime<Utc>>)> {
+    let mut reads = ReadSet::default();
+    let source = find(path, Some(&mut reads));
+    if let Some(dir) = path.parent().filter(|_| !reads.is_empty()) {
+        let found = source.as_ref().map(|(id, _)| id.as_str());
+        sink.dependency_set(&reads.answered(dir, path, found));
+    }
+    source
+}
+
+/// The search of [`source_tracked`], each path it consults recorded in `reads` before it does.
+fn find(path: &Path, mut reads: Option<&mut ReadSet>) -> Option<(String, Option<DateTime<Utc>>)> {
+    let mut consult = |path: &Path, append_only: bool| match &mut reads {
+        Some(reads) if append_only => reads.record_append_only(path),
+        Some(reads) => reads.record(path),
+        None => {}
+    };
     let me = head(path)?;
     if !me.copied {
         return None;
     }
     let at = me.at?;
     let dir = path.parent()?;
-    sink.dependency(dir); // A new/deleted eligible sibling can change the inferred source.
+    consult(dir, false); // A new/deleted eligible sibling can change the inferred source.
     let mut candidates: Vec<(DateTime<Utc>, PathBuf, Head)> = Vec::new();
     for p in fs::read_dir(dir).ok()?.flatten().map(|e| e.path()) {
         let eligible = p != path
@@ -324,32 +340,28 @@ pub(super) fn source_tracked(
             continue;
         }
         if !p.is_file() {
-            sink.dependency(&p);
+            consult(&p, false);
             continue;
         }
         // Live at the copied record's time: written since.
         if !modified(&p).is_some_and(|m| m >= at) {
-            sink.dependency(&p);
+            consult(&p, false);
             continue;
         }
         let Some(h) = head(&p) else {
-            sink.dependency(&p);
+            consult(&p, false);
             continue;
         };
         match h.at {
             Some(first) if first <= at => candidates.push((first, p, h)),
-            _ => sink.append_only_dependency(&p),
+            _ => consult(&p, true),
         }
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut source = None;
     for (_, p, h) in &candidates {
         // A candidate whose head has not settled can be made copied (no source) by an append.
-        if h.settled {
-            sink.append_only_dependency(p);
-        } else {
-            sink.dependency(p);
-        }
+        consult(p, h.settled);
         // Only the first match is read for: later candidates' bytes are never searched.
         let matched = source.is_none()
             && if h.uuid == me.uuid {
@@ -613,6 +625,62 @@ mod tests {
         file.set_modified(time - second).unwrap();
         assert!(!live.dependencies().fresh(&mut crate::source::Probe::default()));
         assert_eq!(source(&fork), None);
+    }
+
+    /// What moves around a fork without changing its source leaves the fork's reads fresh.
+    #[test]
+    fn a_moved_directory_asks_the_search_again() {
+        let world = crate::test_world("fork-asked-again");
+        let dir = world.base.join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let at = "2026-10-11T09:00:00Z";
+        let copied = [queued("2026-10-11T10:00:00Z"), rec("shared", None, at)];
+        let src = write(&dir, "src.jsonl", &[rec("shared", None, at)]);
+        let fork = write(&dir, "fork.jsonl", &copied);
+        let old = write(&dir, "old.jsonl", &[rec("own", None, "2026-10-01T09:00:00Z")]);
+        let set = |path: &Path, ts: &str| {
+            let time = std::time::SystemTime::from(ts.parse::<DateTime<Utc>>().unwrap());
+            fs::File::open(path).unwrap().set_modified(time).unwrap();
+        };
+        set(&old, "2026-10-01T10:00:00Z");
+        set(&dir, "2026-10-12T00:00:00Z");
+        let mut sink = crate::events::EventSink::new(None);
+        assert_eq!(source_tracked(&fork, &mut sink).unwrap().0, "src");
+        let reads = sink.dependencies().clone();
+        let kept: ReadSet = serde_json::from_str(&serde_json::to_string(&reads).unwrap()).unwrap();
+        let fresh = |reads: &ReadSet| reads.fresh(&mut crate::source::Probe::default());
+        assert!(fresh(&kept));
+
+        fs::write(dir.join("src.jsonl.note"), "beside it").unwrap();
+        write(&dir, "new.jsonl", &[rec("later", None, "2026-10-12T09:00:00Z")]);
+        assert!(fresh(&kept), "neither can be the source");
+        set(&old, "2026-10-12T10:00:00Z");
+        assert!(fresh(&kept), "a resumed sibling that holds another history");
+
+        // A path read for anything else as well is exact, whichever read came first.
+        for path in [&old, &dir] {
+            let mut later = reads.clone();
+            later.record(path);
+            assert!(!fresh(&later));
+            let mut other = ReadSet::default();
+            other.record(path);
+            set(path, "2026-10-13T00:00:00Z");
+            let mut first = other.clone();
+            first.merge(&reads);
+            assert!(!fresh(&first));
+            other = reads.clone();
+            other.merge(&first);
+            assert!(!fresh(&other));
+        }
+
+        let earlier = [rec("shared", None, "2026-10-11T08:00:00Z")];
+        let earlier = write(&dir, "earlier.jsonl", &earlier);
+        assert_eq!(source(&fork).as_deref(), Some("earlier"));
+        assert!(!fresh(&kept), "a new sibling is the source");
+        fs::remove_file(earlier).unwrap();
+        assert!(fresh(&kept));
+        fs::remove_file(src).unwrap();
+        assert!(!fresh(&kept), "the source is gone");
     }
 
     /// A fork at a boundary searches its older siblings for it. The answer is kept: the next

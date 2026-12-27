@@ -1364,9 +1364,32 @@ impl PlanState {
             decoded: None,
             appended: None,
         };
-        eprintln!("DBG job {} agent={} size={} old={:?} grew={} deps={} events={} canres={} fts_fresh={}", r.id, prov.parent_id.is_some(), size, existing.get(&r.session_selector()), job.grew, dependencies_fresh, events, event_sync.can_resume(r, prov), fts_fresh);
-        if let (false, Some(old)) = (dependencies_fresh, dependencies.get(r)) { eprintln!("DBG deps {} {}", r.id, old.baseline.why(&job.source, probe)); } else if !dependencies_fresh { eprintln!("DBG norecord {}", r.id); }
-        if let Some(m) = metadata.get(&r.session_selector()) { let now = DiscoveryMetadata::new(r, prov); eprintln!("DBG meta {} {:?} prov={}", r.id, m.session.changed_fields(&now.session).collect::<Vec<_>>(), (&m.parent_id,&m.agent_id,&m.workflow)==(&now.parent_id,&now.agent_id,&now.workflow)); }
+        eprintln!(
+            "DBG job {} agent={} size={} old={:?} grew={} deps={} events={} canres={} fts_fresh={}",
+            r.id,
+            prov.parent_id.is_some(),
+            size,
+            existing.get(&r.session_selector()),
+            job.grew,
+            dependencies_fresh,
+            events,
+            event_sync.can_resume(r, prov),
+            fts_fresh
+        );
+        if let (false, Some(old)) = (dependencies_fresh, dependencies.get(r)) {
+            eprintln!("DBG deps {} {}", r.id, old.baseline.why(&job.source, probe));
+        } else if !dependencies_fresh {
+            eprintln!("DBG norecord {}", r.id);
+        }
+        if let Some(m) = metadata.get(&r.session_selector()) {
+            let now = DiscoveryMetadata::new(r, prov);
+            eprintln!(
+                "DBG meta {} {:?} prov={}",
+                r.id,
+                m.session.changed_fields(&now.session).collect::<Vec<_>>(),
+                (&m.parent_id, &m.agent_id, &m.workflow) == (&now.parent_id, &now.agent_id, &now.workflow)
+            );
+        }
         (
             fts_fresh,
             (is_pack || cv_core::harness::for_harness(r.harness).is_some()).then_some(job),
@@ -1491,7 +1514,12 @@ fn job_out(
     } else {
         None
     };
-    eprintln!("DBG from {} mark={} resumes={}", job.r.id, job.mark.is_some(), from.is_some());
+    eprintln!(
+        "DBG from {} mark={} resumes={}",
+        job.r.id,
+        job.mark.is_some(),
+        from.is_some()
+    );
     // A resume the adapter declines touched nothing: read the session whole instead.
     let resumed = match &from {
         Some(cp) => contained(|| job_pass(&job, f, adapter, Some(cp))).transpose(),
@@ -1576,9 +1604,26 @@ fn resumable_from(job: &Job, version: &str, marks: &cv_core::resume::Reader) -> 
         return None;
     }
     let head = job.mark.as_ref()?;
-    eprintln!("DBG res {} offset={} of {} state={} version={}", job.r.id, head.offset(), job.size, marks.state(&job.r, head).is_some(), head.version == version);
+    eprintln!(
+        "DBG res {} offset={} of {} state={} version={}",
+        job.r.id,
+        head.offset(),
+        job.size,
+        marks.state(&job.r, head).is_some(),
+        head.version == version
+    );
     let cp = marks.state(&job.r, head)?;
-    eprintln!("DBG res2 {} admit={} msgs={:?} body={:?} ev={}", job.r.id, head.admit(&cv_core::source::primary_path(&job.r), version, &cp).is_some(), cp.messages(), cp.get::<FtsState>(FTS_LAYER).map(|s| s.discovery_metadata.same_body(&DiscoveryMetadata::new(&job.r, &job.prov))), cv_core::events::EventSink::resume(&cp).is_some());
+    eprintln!(
+        "DBG res2 {} admit={} msgs={:?} body={:?} ev={}",
+        job.r.id,
+        head.admit(&cv_core::source::primary_path(&job.r), version, &cp)
+            .is_some(),
+        cp.messages(),
+        cp.get::<FtsState>(FTS_LAYER).map(|s| s
+            .discovery_metadata
+            .same_body(&DiscoveryMetadata::new(&job.r, &job.prov))),
+        cv_core::events::EventSink::resume(&cp).is_some()
+    );
     head.admit(&cv_core::source::primary_path(&job.r), version, &cp)?;
     cp.messages()?;
     if job.fts {
@@ -1662,6 +1707,9 @@ impl cv_core::MessageSink for CallbackCounter<'_> {
     }
     fn append_only_dependency(&mut self, path: &Path) {
         self.inner.append_only_dependency(path);
+    }
+    fn dependency_set(&mut self, reads: &cv_core::source::ReadSet) {
+        self.inner.dependency_set(reads);
     }
     fn wants_checkpoint(&mut self, offset: u64) -> bool {
         self.inner.wants_checkpoint(offset)
@@ -2760,6 +2808,9 @@ impl cv_core::MessageSink for ChunkSink<'_> {
     }
     fn append_only_dependency(&mut self, path: &Path) {
         self.dependencies.record_append_only(path);
+    }
+    fn dependency_set(&mut self, reads: &cv_core::source::ReadSet) {
+        self.dependencies.merge(reads);
     }
     fn meta(&mut self, s: &cv_core::Session) {
         self.meta_title = s.title.clone();
@@ -7440,8 +7491,8 @@ mod tests {
 
     /// One project directory of 48 sessions, two of them forks (inferred from their siblings'
     /// heads) of a third: an append to any one session rereads that session alone (its siblings
-    /// are append-only dependencies of the forks), while a new session in the directory still
-    /// rereads the forks, whose source it could be.
+    /// are append-only dependencies of the forks), and so does a new session in the directory
+    /// unless it is the source of the forks.
     #[test]
     fn an_append_to_one_of_48_siblings_rereads_one() {
         let _home = IsolatedHome::new();
@@ -7483,6 +7534,11 @@ mod tests {
         assert_eq!(forks().get(&cv_core::affordance::Kind::Fork), Some(&1));
         let late = sref("late", "late", write_claude(&sdir, "late", "late body"));
         refs.push(late);
+        assert_eq!(refresh(&refs).changed, 1, "the new session is neither fork's source");
+        let earlier = sdir.join("earlier.jsonl");
+        let copied = copied.to_string().replace("2026-09-19", "2026-09-18");
+        std::fs::write(&earlier, format!("{copied}\n")).unwrap();
+        refs.push(sref("earlier", "earlier", earlier.display().to_string()));
         assert_eq!(refresh(&refs).changed, 3, "the new session and the two forks");
     }
 
@@ -7908,6 +7964,43 @@ mod tests {
         );
         assert!(!cv_core::catalog::AffordanceTable::load().stale(&r));
         assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 0);
+    }
+
+    /// Anything written beside a fork moves the directory its source was searched in.
+    #[test]
+    fn a_fork_is_reread_only_when_its_source_changes() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let record = |uuid: &str, at: &str| {
+            format!(
+                r#"{{"type":"user","uuid":"{uuid}","timestamp":"{at}","message":{{"role":"user","content":"zqcopied"}}}}"#
+            )
+        };
+        let transcript = |name: &str, lines: &[String]| {
+            let path = sdir.join(name).with_extension("jsonl");
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path
+        };
+        let at = "2026-10-11T09:00:00Z";
+        transcript("source", &[record("shared", at)]);
+        let queued = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-11T10:00:00Z"}"#;
+        let fork = transcript("fork", &[queued.to_owned(), record("shared", at)]);
+        let r = sref("fork", "fork", fork.to_string_lossy().into_owned());
+        let changed = || {
+            let sources = (
+                cv_core::events::needs_ingest(&r),
+                cv_core::catalog::AffordanceTable::load().stale(&r),
+            );
+            (sources, sweep(&dir, vec![r.clone()], false).unwrap().changed)
+        };
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(changed(), ((false, false), 0));
+        std::fs::write(sdir.join("source.jsonl.note"), "beside it").unwrap();
+        transcript("later", &[record("other", "2026-10-12T09:00:00Z")]);
+        assert_eq!(changed(), ((false, false), 0));
+        transcript("earlier", &[record("shared", "2026-10-11T08:00:00Z")]);
+        assert_eq!(changed(), ((true, true), 1), "it is the source now");
+        assert_eq!(changed(), ((false, false), 0));
     }
 
     #[test]

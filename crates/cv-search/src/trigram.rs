@@ -474,6 +474,9 @@ impl MessageSink for IndexGramSink {
     fn append_only_dependency(&mut self, path: &Path) {
         self.dependencies.record_append_only(path);
     }
+    fn dependency_set(&mut self, reads: &cv_core::source::ReadSet) {
+        self.dependencies.merge(reads);
+    }
 
     fn meta(&mut self, s: &cv_core::Session) {
         self.meta_title = s.title.clone();
@@ -1202,6 +1205,9 @@ impl MessageSink for VerifySink {
 
     fn append_only_dependency(&mut self, path: &Path) {
         self.dependencies.record_append_only(path);
+    }
+    fn dependency_set(&mut self, reads: &cv_core::source::ReadSet) {
+        self.dependencies.merge(reads);
     }
 
     fn meta(&mut self, s: &cv_core::Session) {
