@@ -5324,6 +5324,23 @@ mod tests {
         }
         group.push(job("medium", IN_FLIGHT_BYTES / 2));
         assert_eq!(job_cost(&group), IN_FLIGHT_BYTES, "aggregate source sizes saturate");
+
+        // A grown session is charged what is left to read after its mark, if the mark is usable.
+        let source = dir.join("grown.jsonl");
+        std::fs::write(&source, vec![b'x'; 4096]).unwrap();
+        let cp = cv_core::stream::Checkpoint::new(4096);
+        let adapter = cv_core::harness::for_harness(cv_core::Harness::Claude).unwrap();
+        let version = cv_core::resume::version(adapter.as_ref(), RESUME_TAG);
+        let mut grown = job("grown", 5000);
+        grown.mark = cv_core::resume::MarkHead::of(&source, &cp, &version);
+        assert!(grown.mark.is_some());
+        (grown.grew, grown.dependencies_fresh) = (true, true);
+        assert_eq!(job_cost(std::slice::from_ref(&grown)), 5000 - 4096);
+        grown.dependencies_fresh = false;
+        assert_eq!(job_cost(std::slice::from_ref(&grown)), 5000, "read whole");
+        grown.dependencies_fresh = true;
+        grown.mark = cv_core::resume::MarkHead::of(&source, &cp, "another version");
+        assert_eq!(job_cost(std::slice::from_ref(&grown)), 5000, "read whole");
     }
 
     #[test]
