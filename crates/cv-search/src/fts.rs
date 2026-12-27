@@ -1745,6 +1745,8 @@ fn job_pass(
             Some(event_sink),
             job.prov.clone(),
             from,
+            // A collected interval never grows.
+            job.existing && job.backing.is_none(),
             Some(&certify),
         )?
         .map(|(_, done)| done);
@@ -1831,6 +1833,7 @@ fn index_session(
     events: Option<&mut dyn cv_core::MessageSink>,
     prov: cv_core::events::Provenance,
     from: Option<&cv_core::stream::Checkpoint>,
+    again: bool,
     certify: Option<&Certify<'_>>,
 ) -> Result<Option<(usize, cv_core::stream::Streamed)>> {
     let opts = cv_core::Demand::LEAN.with_spans();
@@ -1838,6 +1841,7 @@ fn index_session(
         Some(cp) => ChunkSink::resume(out, f, r, mtime, size, prov, cp).context("checkpoint without fts state")?,
         None => ChunkSink::new(out, f, r, mtime, size, prov),
     };
+    sink.again = again;
     sink.copied_before = adapter.copied_before(r, &mut sink);
     let done = match events {
         Some(es) => {
@@ -1885,8 +1889,20 @@ fn index_session_clean(
     let result = {
         let mut add = |doc: TantivyDocument| -> Result<()> { documents.push(doc) };
         let certify = |reads: &cv_core::source::ReadSet, _| certificate(r, &source.with_reads(reads));
-        index_session(&mut add, f, adapter, r, mtime, size, events, prov, None, Some(&certify))
-            .and_then(|done| done.context("a whole pass never declines"))
+        index_session(
+            &mut add,
+            f,
+            adapter,
+            r,
+            mtime,
+            size,
+            events,
+            prov,
+            None,
+            false,
+            Some(&certify),
+        )
+        .and_then(|done| done.context("a whole pass never declines"))
     };
     match result {
         Ok((docs, done)) => {
@@ -2031,6 +2047,8 @@ struct ChunkSink<'w> {
     copied_before: Option<chrono::DateTime<chrono::Utc>>,
     /// A chunk was flushed since the last checkpoint: take the next one offered.
     boundary_due: bool,
+    /// The session was in the index before this read: it grows, so its end mark is worth its size.
+    again: bool,
     /// The checkpoint about to be taken is the read's end mark: keep the docs open in it.
     keep_open: bool,
     /// Where the last checkpoint was taken (the file offset).
@@ -2040,6 +2058,56 @@ struct ChunkSink<'w> {
     docs: usize,
     err: Option<anyhow::Error>,
     failed: bool,
+}
+
+/// The most open text an end mark keeps for a session read for the first time: the catalog holds
+/// one state per session, and most are never read again. A session read again keeps what its two
+/// buffers can hold open. Past this, an [`Open`] text is also stored compressed. Under test it is
+/// under what two [`CHUNK_BYTES`] buffers hold.
+const MAX_OPEN_MARK_BYTES: usize = if cfg!(all(test, not(feature = "probe-heap"))) {
+    3072
+} else {
+    4096
+};
+
+/// An [`Open`] text in a mark: as it is up to [`MAX_OPEN_MARK_BYTES`], else zstd in base64
+/// (`{"z": …}`). One that does not decode fails the whole state, so the session is read whole.
+mod packed {
+    use super::{CHUNK_BYTES, MAX_OPEN_MARK_BYTES};
+    use base64::Engine as _;
+    use serde::de::Error as _;
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        Plain(String),
+        Packed { z: String },
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(text: &str, to: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        if text.len() > MAX_OPEN_MARK_BYTES {
+            if let Ok(zstd) = zstd::bulk::compress(text.as_bytes(), 1) {
+                let mut map = to.serialize_map(Some(1))?;
+                map.serialize_entry("z", &base64::engine::general_purpose::STANDARD.encode(zstd))?;
+                return map.end();
+            }
+        }
+        to.serialize_str(text)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+        let z = match <Text as serde::Deserialize>::deserialize(from)? {
+            Text::Plain(text) => return Ok(text),
+            Text::Packed { z } => z,
+        };
+        let zstd = base64::engine::general_purpose::STANDARD
+            .decode(z)
+            .map_err(D::Error::custom)?;
+        // No end mark keeps more than this ([`ChunkSink::wants_final_checkpoint`]).
+        let text = zstd::bulk::decompress(&zstd, 4 * CHUNK_BYTES).map_err(D::Error::custom)?;
+        String::from_utf8(text).map_err(D::Error::custom)
+    }
 }
 
 /// The [`cv_core::stream::Checkpoint`] layer a [`ChunkSink`] keeps its state under.
@@ -2075,14 +2143,16 @@ struct Open {
     last_checkpoint: u64,
     /// A chunk was flushed since then: the next spaced checkpoint flushes the rest.
     boundary_due: bool,
+    #[serde(with = "packed")]
     buf: String,
     buf_first: usize,
     in_context: bool,
+    #[serde(with = "packed")]
     other: String,
     other_first: usize,
-    #[serde(default)]
+    #[serde(default, with = "packed")]
     facets: String,
-    #[serde(default)]
+    #[serde(default, with = "packed")]
     other_facets: String,
     #[serde(default)]
     marks: Marks,
@@ -2147,6 +2217,7 @@ impl<'w> ChunkSink<'w> {
             commit_calls: Vec::new(),
             copied_before: None,
             boundary_due: false,
+            again: false,
             keep_open: false,
             last_checkpoint: 0,
             preview: String::new(),
@@ -2793,14 +2864,18 @@ impl cv_core::MessageSink for ChunkSink<'_> {
     /// that ends on a record the codec still holds reaches this with the boundary due, since
     /// no boundary checkpoint is offered between that record and the end.
     fn wants_final_checkpoint(&mut self, _offset: u64) -> bool {
-        const MAX_OPEN_MARK_BYTES: usize = 4096;
         let open_bytes = self
             .buf
             .len()
             .saturating_add(self.other.len())
             .saturating_add(self.facets.len())
             .saturating_add(self.other_facets.len());
-        self.keep_open = !self.failed && self.err.is_none() && !self.boundary_due && open_bytes <= MAX_OPEN_MARK_BYTES;
+        let most = if self.again {
+            4 * CHUNK_BYTES
+        } else {
+            MAX_OPEN_MARK_BYTES
+        };
+        self.keep_open = !self.failed && self.err.is_none() && !self.boundary_due && open_bytes <= most;
         self.keep_open
     }
 
@@ -5676,12 +5751,61 @@ mod tests {
         assert_eq!(text_search_indexed(&dir, "zqreplaced", 200).unwrap().len(), 130);
     }
 
+    /// A session read again keeps an end mark though its open text is over the first read's limit.
+    #[test]
+    fn a_session_read_again_keeps_its_open_text() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        // An exchange and its context, each under a chunk, together over the first read's limit.
+        let text = "zqopening ".repeat(MAX_OPEN_MARK_BYTES * 3 / 50);
+        let path = sdir.join("grows.jsonl");
+        let lines = [("u1", false), ("u2", true)].map(|(uuid, meta)| {
+            serde_json::json!({"type":"user", "uuid":uuid, "sessionId":"grows", "isMeta":meta,
+                "message":{"role":"user", "content":text}})
+            .to_string()
+        });
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let r = sref("grows", "grows", path.display().to_string());
+        let words = ["zqopening", "zqsecond", "zqthird"].map(str::to_owned);
+        let refs = std::slice::from_ref(&r);
+        let append = |word: &str| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&r.path).unwrap();
+            let line = serde_json::json!({"type":"user", "uuid":word, "sessionId":"grows",
+                "message":{"role":"user", "content":word}});
+            writeln!(file, "{line}").unwrap();
+        };
+        assert_eq!(sweep(&dir, refs.to_vec(), false).unwrap().errors, 0);
+        append("zqsecond");
+        assert_eq!(sweep(&dir, refs.to_vec(), false).unwrap().errors, 0);
+        append("zqthird");
+        let swept = sweep(&dir, refs.to_vec(), false).unwrap();
+        assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 1, 0));
+        assert_eq!(observe(&dir, refs, &words), whole_sweep(refs, &words));
+        // One text over the limit is stored compressed and reads back; one that does not decode
+        // fails the whole state, so its session is read whole.
+        let buf = "zqpacked ".repeat(MAX_OPEN_MARK_BYTES);
+        let mut state = serde_json::json!({"last_checkpoint":0, "boundary_due":false, "buf":"",
+            "buf_first":0, "in_context":false, "other":"", "other_first":0});
+        let mut open: Open = serde_json::from_value(state.clone()).unwrap();
+        open.buf = buf[..2 * CHUNK_BYTES].into();
+        open.facets = "x".repeat(MAX_OPEN_MARK_BYTES + 1);
+        let stored = serde_json::to_value(&open).unwrap();
+        assert!(stored["facets"]["z"]
+            .as_str()
+            .is_some_and(|z| z.len() < MAX_OPEN_MARK_BYTES));
+        let read: Open = serde_json::from_value(stored).unwrap();
+        assert_eq!((read.buf, read.facets), (open.buf, open.facets));
+        state["buf"] = serde_json::json!({"z":"AAAA"});
+        assert!(serde_json::from_value::<Open>(state).is_err());
+    }
+
     #[test]
     fn oversized_open_checkpoint_keeps_all_text_for_publication() {
         use cv_core::MessageSink as _;
         let f = fields_of(&build_schema()).unwrap();
         let reference = cv_core::SessionRef::new("checkpoint", cv_core::Harness::Claude, "input.jsonl");
-        let text = "界".repeat(1365);
+        let text = "界".repeat((MAX_OPEN_MARK_BYTES - 1) / 3);
         let mut bodies = Vec::new();
         let mut out = |doc: TantivyDocument| -> Result<()> {
             if let Some(body) = doc.get_first(f.body).and_then(|v| v.as_str()) {
@@ -5692,7 +5816,7 @@ mod tests {
         let mut sink = ChunkSink::new(&mut out, &f, &reference, 1, 1, Default::default());
         sink.last_checkpoint = 8192;
         sink.buf.clone_from(&text);
-        sink.facets.push('x');
+        sink.facets = "x".repeat(MAX_OPEN_MARK_BYTES - text.len());
         assert!(sink.wants_final_checkpoint(16384));
         sink.buf.push('é');
         // #tooth Reject the end mark as a unit. The existing replay boundary stays valid.
@@ -5987,6 +6111,7 @@ mod tests {
             Some(&mut events),
             Default::default(),
             None,
+            false,
             None,
         )
         .unwrap()

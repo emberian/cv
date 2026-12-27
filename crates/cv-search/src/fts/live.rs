@@ -507,7 +507,19 @@ pub(super) fn read(
     for (backing, cost) in admitted_archived {
         let r = &backing.reference;
         let mut out = |doc| writer.add_admitted(writer.admission.document(doc)?).map(|_| ());
-        match index_session(&mut out, &f, &backing, r, 0, 0, None, Default::default(), None, None) {
+        match index_session(
+            &mut out,
+            &f,
+            &backing,
+            r,
+            0,
+            0,
+            None,
+            Default::default(),
+            None,
+            false,
+            None,
+        ) {
             Ok(_) => {
                 suffix.read += 1;
                 suffix.bytes += cost;
@@ -722,6 +734,8 @@ fn read_one(p: &Pending, writer: &Writer, f: &Fields, remaining: &AtomicU64) -> 
                 None,
                 job.prov.clone(),
                 from,
+                // The private index keeps no mark.
+                false,
                 None,
             )
         })
