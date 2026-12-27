@@ -502,14 +502,23 @@ impl ByteSource {
         };
         arena.append(size_hint, f)
     }
-    /// Length of the immutable backing without reading its payload.
+    /// Length of the immutable backing without reading its payload (for an [`Inflated`] source
+    /// whose header omits its decoded size, finishes decoding once to measure it).
     pub fn byte_len(&self) -> std::io::Result<u64> {
         match &self.bytes {
             Bytes::Memory(bytes) => Ok(bytes.len() as u64),
             Bytes::File(spill) => Ok(spill.file.as_ref().unwrap().metadata()?.len()),
             Bytes::Arena(arena) => arena.byte_len(),
             Bytes::Positioned(source) => Ok(source.len()),
-            Bytes::Inflated(source) => Ok(Positioned::len(source)),
+            Bytes::Inflated(source) => source.total_len(),
+        }
+    }
+    /// Length known without triggering an upfront whole-file decode on an [`Inflated`] source:
+    /// either the exact total length (if known) or the decoded frontier already verified.
+    pub(crate) fn known_or_verified_len(&self) -> std::io::Result<u64> {
+        match &self.bytes {
+            Bytes::Inflated(source) => Ok(source.known_or_verified_len()),
+            _ => self.byte_len(),
         }
     }
     pub(crate) fn file_with_dev(&self) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
