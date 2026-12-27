@@ -1610,13 +1610,11 @@ impl<T: Payload> Table<T> {
         self.get(r)?.admit_for(r, now, probe)
     }
 
-    /// The records a consumer kept beside its own output ([`certify`]).
-    pub fn of<'a>(records: impl IntoIterator<Item = (&'a SessionRef, &'a [u8])>) -> Self {
-        Self {
-            rows: records
-                .into_iter()
-                .filter_map(|(r, record)| Some((key(r), Record::decode(record)?)))
-                .collect(),
+    /// Add a record a consumer kept beside its own output ([`certify`]), one at a time, so that
+    /// the reader of many does not hold their bytes beside the decoded table.
+    pub fn keep(&mut self, r: &SessionRef, record: &[u8]) {
+        if let Some(record) = Record::decode(record) {
+            self.rows.insert(key(r), record);
         }
     }
 
