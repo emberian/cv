@@ -40,7 +40,7 @@ impl Scan {
             session: SessionRef {
                 message_count: Some(0),
                 ..SessionRef::new(
-                    path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+                    crate::harness::transcript_stem(path).unwrap_or(""),
                     Harness::Claude,
                     path,
                 )

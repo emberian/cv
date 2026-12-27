@@ -1603,7 +1603,8 @@ pub(super) fn spilled_output(transcript: &Path, claimed: &str) -> Option<PathBuf
     let shaped = |scope: &Path, below: usize| {
         let path = crate::source::contained_sidecar(scope, claimed)?;
         let inside: Vec<_> = path.strip_prefix(scope).ok()?.components().collect();
-        (inside.len() == below && inside[below - 2].as_os_str() == "tool-results").then_some(path)
+        (inside.len() == below && inside[below - 2].as_os_str() == "tool-results")
+            .then(|| super::sidecar::output_in_place(path))
     };
     shaped(project, 3).or_else(|| shaped(project.parent()?, 4))
 }

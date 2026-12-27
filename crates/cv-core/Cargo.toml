@@ -100,3 +100,5 @@ cv-testkit = { path = "../cv-testkit" }
 # Local verified-HTTPS transport regression server (no external network).
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+# The wasm build's decoder, tested here against libzstd's frames.
+ruzstd.workspace = true

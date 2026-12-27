@@ -151,7 +151,7 @@ pub(crate) fn verify(
 
 /// The agent id a sub-agent transcript `agent-<id>.jsonl` carries on every record.
 pub(crate) fn agent_of(path: &std::path::Path) -> Option<&str> {
-    path.file_stem()?.to_str()?.strip_prefix("agent-")
+    crate::harness::transcript_stem(path)?.strip_prefix("agent-")
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

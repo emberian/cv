@@ -228,11 +228,10 @@ fn print_result(
                 .and_then(|d| d.pointer("/persistedOutput/path"))
                 .and_then(|v| v.as_str())
             {
-                let path = Path::new(p);
+                let path = &*cv_core::lazy::output_now(Path::new(p));
                 if path.is_file() {
-                    eprintln!("✦ persisted output: {p}");
-                    let mut f = std::fs::File::open(path).with_context(|| format!("opening {p}"))?;
-                    std::io::copy(&mut f, &mut out)?;
+                    eprintln!("✦ persisted output: {}", path.display());
+                    copy_output(path, &mut out)?;
                     out.flush()?;
                     return Ok(());
                 }
@@ -290,12 +289,17 @@ fn print_result(
     ))
 }
 
+fn copy_output(path: &Path, out: &mut impl Write) -> Result<()> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    cv_core::lazy::copy_output(path, &file, out).map(drop)
+}
+
 fn print_captured(anchor: Option<&Path>, id: &str, out: &mut impl Write) -> Result<bool> {
     let Some(anchor) = anchor else { return Ok(false) };
     let Some(path) = cv_core::harness::claude::artifacts::captured_output(anchor, id)? else {
         return Ok(false);
     };
-    std::io::copy(&mut std::fs::File::open(path)?, out)?;
+    copy_output(&cv_core::lazy::output_now(&path), out)?;
     out.flush()?;
     Ok(true)
 }

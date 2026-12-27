@@ -61,7 +61,7 @@ thread_local! {
     static SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 /// Temporary files this thread has created: a test's count of an operation's staging.
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(all(test, any(feature = "sqlite", feature = "zstd")))]
 pub(crate) fn spills_created() -> usize {
     SPILLS.with(std::cell::Cell::get)
 }
@@ -122,6 +122,7 @@ enum Bytes {
     File(Spill),
     Arena(Arena),
     Positioned(Box<dyn Positioned>),
+    Inflated(super::zst::Inflated),
 }
 
 #[derive(Debug, Default)]
@@ -440,10 +441,23 @@ impl ByteSource {
             bytes: Bytes::Positioned(Box::new(source)),
         }
     }
+    /// A compressed source's decoded bytes, read in place ([`super::zst::Inflated`]).
+    pub(crate) fn inflated(source: super::zst::Inflated) -> Self {
+        Self {
+            bytes: Bytes::Inflated(source),
+        }
+    }
     pub(crate) fn as_positioned(&self) -> Option<&dyn Positioned> {
         match &self.bytes {
             Bytes::Positioned(source) => Some(source.as_ref()),
             Bytes::Arena(arena) => Some(arena),
+            Bytes::Inflated(source) => Some(source),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_inflated(&self) -> Option<&super::zst::Inflated> {
+        match &self.bytes {
+            Bytes::Inflated(source) => Some(source),
             _ => None,
         }
     }
@@ -495,13 +509,16 @@ impl ByteSource {
             Bytes::File(spill) => Ok(spill.file.as_ref().unwrap().metadata()?.len()),
             Bytes::Arena(arena) => arena.byte_len(),
             Bytes::Positioned(source) => Ok(source.len()),
+            Bytes::Inflated(source) => Ok(Positioned::len(source)),
         }
     }
     pub(crate) fn file_with_dev(&self) -> std::io::Result<(std::fs::File, crate::io_admission::DeviceId)> {
         match &self.bytes {
             Bytes::File(spill) => Ok((spill.file.as_ref().unwrap().try_clone()?, spill.dev)),
             Bytes::Arena(arena) => arena.file(),
-            Bytes::Memory(_) | Bytes::Positioned(_) => Err(std::io::Error::other("expected file-backed bytes")),
+            Bytes::Memory(_) | Bytes::Positioned(_) | Bytes::Inflated(_) => {
+                Err(std::io::Error::other("expected file-backed bytes"))
+            }
         }
     }
     pub(crate) fn file(&self) -> std::io::Result<std::fs::File> {
@@ -527,7 +544,7 @@ impl ByteSource {
     pub(crate) fn with_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> std::io::Result<Option<T>> {
         match &self.bytes {
             Bytes::Memory(bytes) => Ok(Some(f(bytes))),
-            Bytes::Arena(_) | Bytes::Positioned(_) => Ok(None),
+            Bytes::Arena(_) | Bytes::Positioned(_) | Bytes::Inflated(_) => Ok(None),
             Bytes::File(spill) => {
                 let file = spill.file.as_ref().unwrap();
                 if file.metadata()?.len() == 0 {
@@ -561,6 +578,7 @@ impl ByteSource {
                     position: 0,
                 },
             ))),
+            Bytes::Inflated(source) => Ok(source.decoder()?),
         }
     }
     /// Publish only after the owning operation has validated its successful completion.
@@ -570,7 +588,9 @@ impl ByteSource {
                 out.write_all(bytes)?;
                 Ok(bytes.len() as u64)
             }
-            Bytes::File(_) | Bytes::Arena(_) | Bytes::Positioned(_) => std::io::copy(&mut self.reader()?, out),
+            Bytes::File(_) | Bytes::Arena(_) | Bytes::Positioned(_) | Bytes::Inflated(_) => {
+                std::io::copy(&mut self.reader()?, out)
+            }
         }
     }
 }

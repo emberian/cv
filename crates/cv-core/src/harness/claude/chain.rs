@@ -13,6 +13,10 @@
 //! that exists under only one session (99.99% of agents) short-circuits in one `HashMap` lookup
 //! with zero `stat`s or file opens. Only multi-session places scan candidate sibling files into
 //! contiguous byte-range [`Run`]s and join them by exact parsed `uuid` membership.
+//!
+//! A transcript is also split inside its own session when a compressor replaced it while its
+//! writer was only idle: the writer opens the name again and appends to a new plain file beside
+//! the compressed one ([`packed_half`]). The compressed half is then the first slice of that file.
 
 use crate::harness::store::document::Fields;
 use crate::harness::store::jsonl;
@@ -42,10 +46,30 @@ pub(super) struct RunSlice {
 }
 
 fn is_agent_jsonl(name: &str) -> bool {
-    name.starts_with("agent-")
-        && name.ends_with(".jsonl")
-        && !name.ends_with(".flat.jsonl")
-        && name.len() > "agent-.jsonl".len()
+    name.starts_with("agent-") && super::sidecar::is_transcript_name(name) && name.len() > "agent-.jsonl".len()
+}
+
+/// A segment's place below its session dir, spelled as its plain `.jsonl`: a segment compressed
+/// in place (`.jsonl.zst`) still continues, and is continued by, the same agent elsewhere.
+fn plain_below(below: &Path) -> PathBuf {
+    match below.extension() {
+        Some(e) if e == "zst" => below.with_extension(""),
+        _ => below.to_path_buf(),
+    }
+}
+
+/// The segment at `<session>/<below>`, or its compressed copy when only that is on disk.
+fn segment_at(session: &Path, below: &Path) -> PathBuf {
+    let plain = session.join(below);
+    if plain.exists() {
+        return plain;
+    }
+    let packed = plain.with_extension("jsonl.zst");
+    if packed.exists() {
+        packed
+    } else {
+        plain
+    }
 }
 
 fn dir_name(p: &Path) -> Option<&str> {
@@ -85,7 +109,7 @@ pub(super) fn owner(path: &Path) -> Option<SessionRef> {
     Some(SessionRef::new(
         sid,
         Harness::Claude,
-        project.join(format!("{sid}.jsonl")),
+        super::sidecar::transcript_in(project, sid),
     ))
 }
 
@@ -140,7 +164,7 @@ impl ProjectAgents {
                     let fname = entry.file_name();
                     if let Some(name) = fname.to_str().filter(|n| is_agent_jsonl(n)) {
                         places
-                            .entry(Path::new("subagents").join(name))
+                            .entry(plain_below(&Path::new("subagents").join(name)))
                             .or_default()
                             .push(session_dir.clone());
                     }
@@ -175,7 +199,7 @@ impl ProjectAgents {
                         let fname = entry.file_name();
                         if let Some(name) = fname.to_str().filter(|n| is_agent_jsonl(n)) {
                             let below = Path::new("subagents").join("workflows").join(&run_name).join(name);
-                            places.entry(below).or_default().push(session_dir.clone());
+                            places.entry(plain_below(&below)).or_default().push(session_dir.clone());
                         }
                     }
                 }
@@ -189,7 +213,7 @@ impl ProjectAgents {
     }
 
     fn holders(&self, below: &Path) -> &[PathBuf] {
-        self.places.get(below).map_or(&[], Vec::as_slice)
+        self.places.get(&plain_below(below)).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -425,7 +449,7 @@ impl CandidateSet {
         let loaded: Vec<(PathBuf, Arc<Segment>)> = holders
             .iter()
             .filter_map(|dir| {
-                let p = dir.join(below);
+                let p = segment_at(dir, &plain_below(below));
                 Some((p.clone(), scan_segment(&p)?))
             })
             .collect();
@@ -449,6 +473,223 @@ impl CandidateSet {
             .find(|(p, _, _)| p == path)
             .map(|(_, s, r)| (s, r.as_slice()))
     }
+}
+
+/// The compressed `<stem>.jsonl.zst` beside the plain transcript `path` that `path` does not hold
+/// itself, and the offset `path`'s own records start at ([`own_start`]). One that cannot be decoded
+/// at all is named when `path` starts in the middle of a conversation, so reading it says what is
+/// wrong; beside any other `path` it is a damaged one ([`rest`]).
+pub(super) fn packed_half(path: &Path) -> Option<(PathBuf, u64)> {
+    if path.extension()? != "jsonl" {
+        return None;
+    }
+    let packed = path.with_extension("jsonl.zst");
+    if !packed.is_file() {
+        return None;
+    }
+    rest(path, &packed, continues).map(|start| (packed, start))
+}
+
+/// Whether the plain file at `path` is only a beginning of its compressed copy `packed`.
+pub(super) fn is_beginning(path: &Path, packed: &Path) -> bool {
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    rest(path, packed, |_| false) == Some(len)
+}
+
+/// [`own_start`] of `path` beside its compressed copy, compared once while neither file changes. A
+/// damaged copy that `path` holds as far as it decodes gets a warning: whether `path` is whole, or a
+/// copy back that stopped past the damage, is not to be known. One that does not decode at all is
+/// read before `path` when `lacks` says that `path` needs it.
+///
+/// The comparison reads both whole, and a pass over the store asks for every such pair, so its
+/// answer is kept in the catalog too, under both files' identities. A failed one is not: the next
+/// process says again what is wrong.
+fn rest(path: &Path, packed: &Path, lacks: fn(&Path) -> bool) -> Option<u64> {
+    let ids = (FileId::at(path)?, FileId::at(packed)?);
+    let remember = |start| {
+        let mut memo = HALVES.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo.len() >= MAX_SEGMENTS && !memo.contains_key(path) {
+            memo.clear();
+        }
+        memo.insert(path.to_path_buf(), (ids.0, ids.1, start));
+        start
+    };
+    let hit = HALVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .filter(|(own, first, _)| (*own, *first) == ids)
+        .map(|(_, _, start)| *start);
+    if let Some(start) = hit {
+        return start;
+    }
+    if let Some(kept) = recall::<Compared>(path).filter(|kept| (kept.own, kept.packed) == ids) {
+        return remember(kept.start);
+    }
+    #[cfg(test)]
+    HALVES_COMPARED.with(|n| n.set(n.get() + 1));
+    let own = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+    let start = match crate::harness::store::zst::whole_decoder(File::open(packed).ok()?) {
+        Ok(first) => own_start(own, io::BufReader::with_capacity(64 << 10, first)).inspect(|&start| {
+            // Only what was read from the files as they still are.
+            if (FileId::at(path), FileId::at(packed)) == (Some(ids.0), Some(ids.1)) {
+                let (own, packed) = ids;
+                keep(path, &Compared { own, packed, start });
+            }
+        }),
+        Err(_) if lacks(path) => Ok(Some(0)),
+        Err(error) => Err(error),
+    }
+    .unwrap_or_else(|error| {
+        let (packed, path) = (packed.display(), path.display());
+        if ids.1.len == 0 {
+            eprintln!("cv: {packed} is empty: {path} is read alone");
+        } else {
+            eprintln!("cv: {packed} is damaged ({error}): what it held past there and {path} lacks is missing");
+        }
+        None
+    });
+    remember(start)
+}
+
+/// What [`rest`] found of a plain file beside its compressed copy. The tag names what
+/// [`own_start`] decides: a change to that changes it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Compared {
+    own: FileId,
+    packed: FileId,
+    start: Option<u64>,
+}
+
+impl crate::source::Payload for Compared {
+    const TAG: &'static str = "packed-half";
+}
+
+type HalvesMemo = HashMap<PathBuf, (FileId, FileId, Option<u64>)>;
+static HALVES: LazyLock<Mutex<HalvesMemo>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    static HALVES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the records of `own` that `first` lacks start, when `own` does not hold all of `first`:
+/// after the bytes both begin with, at the start of a line. A copy back that stopped starts at its
+/// end; one written on after that, where the two part. An error is `first`'s, all of which that can
+/// be read `own` holds.
+pub(crate) fn own_start(mut own: impl io::BufRead, mut first: impl io::BufRead) -> io::Result<Option<u64>> {
+    let (mut at, mut line) = (0u64, 0u64);
+    loop {
+        let theirs = first.fill_buf()?;
+        if theirs.is_empty() {
+            return Ok(None);
+        }
+        let ours = own.fill_buf().unwrap_or_default();
+        if ours.is_empty() {
+            return Ok(Some(at));
+        }
+        let n = ours.len().min(theirs.len());
+        let same = ours.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+        if let Some(end) = memchr::memrchr(b'\n', &ours[..same]) {
+            line = at + end as u64 + 1;
+        }
+        if same < n {
+            return Ok(Some(line));
+        }
+        at += n as u64;
+        own.consume(n);
+        first.consume(n);
+    }
+}
+
+/// Whether `path`'s first `uuid` record answers one it does not hold.
+fn continues(path: &Path) -> bool {
+    let mut parent = None;
+    let read = jsonl::Read::open(path).and_then(|read| {
+        read.lines(0, |line| {
+            let Some(fields) = line
+                .view
+                .map(|v| Fields::parse(v, &["uuid", "parentUuid", "logicalParentUuid"]))
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(Flow::Continue);
+            };
+            if fields.string("uuid")?.is_none() {
+                return Ok(Flow::Continue);
+            }
+            parent = fields.string("parentUuid")?.or(fields.string("logicalParentUuid")?);
+            Ok(Flow::Stop)
+        })
+    });
+    read.is_ok() && parent.is_some()
+}
+
+/// Whether `before`, the slices read ahead of a transcript, include a compressed one: a mark in the
+/// plain file cannot say whether it was taken with that one read.
+pub(super) fn reads_packed(before: &[RunSlice]) -> bool {
+    before.iter().any(|slice| jsonl::is_compressed(&slice.path))
+}
+
+/// Refuse to copy `path`'s records by their place in the file when some are compressed: a compressed file has no such
+/// places, and the plain rest beside one is not the session.
+pub(crate) fn refuse_packed(path: &Path) -> anyhow::Result<()> {
+    if jsonl::is_compressed(path) {
+        bail!("{} is compressed: decompress it first", path.display());
+    }
+    if let Some((packed, _)) = packed_half(path) {
+        bail!(
+            "{} is compressed and holds records {} lacks: put both into one plain file first, the compressed ones before",
+            packed.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The files `path`'s own records are in, first to last: its compressed half, if any, and itself.
+pub(super) fn halves(path: &Path) -> Vec<PathBuf> {
+    let packed = packed_half(path).map(|(packed, _)| packed);
+    packed.into_iter().chain([path.to_path_buf()]).collect()
+}
+
+/// [`linked_runs`], each file's [`packed_half`] read before its own first records.
+fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
+    linked_runs(path, project).into_iter().flat_map(with_packed).collect()
+}
+
+fn with_packed(mut slice: RunSlice) -> impl Iterator<Item = RunSlice> {
+    let packed = (slice.start == 0).then(|| packed_half(&slice.path)).flatten();
+    let first = packed.map(|(path, start)| {
+        slice.start = start.min(slice.end);
+        RunSlice {
+            path,
+            start: 0,
+            end: u64::MAX,
+        }
+    });
+    first.into_iter().chain([slice])
+}
+
+/// [`jsonl::for_each_record`] over `path`'s own records, those in its [`packed_half`] first.
+pub(crate) fn for_each_record(
+    path: &Path,
+    mut visit: impl FnMut(crate::json::JsonView<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let whole = RunSlice {
+        path: path.to_path_buf(),
+        start: 0,
+        end: u64::MAX,
+    };
+    for slice in with_packed(whole) {
+        jsonl::Read::open(&slice.path)?.snapshot(slice.start, slice.end, |line| {
+            if let Some(view) = line.view {
+                visit(view)?;
+            }
+            Ok(Flow::Continue)
+        })?;
+    }
+    Ok(())
 }
 
 /// What the segments of one agent name in one project say of each other: which slices each file
@@ -496,7 +737,7 @@ impl Joined {
         if known.is_some() {
             return known;
         }
-        let stored = Self::stored(&key).filter(|stored| stored.segments == segments);
+        let stored = recall::<Joined>(&key).filter(|stored| stored.segments == segments);
         let recalled = stored.is_some();
         let joined = Arc::new(match stored {
             Some(stored) => stored,
@@ -506,7 +747,7 @@ impl Joined {
             if identified()? != joined.segments {
                 return None;
             }
-            joined.store(&key);
+            keep(&key, joined.as_ref());
         }
         let mut memo = memo();
         if memo.len() >= MAX_JOINED && !memo.contains_key(&key) {
@@ -561,49 +802,47 @@ impl Joined {
         let at = self.segments.iter().position(|(name, _)| name == session)?;
         Some(project.join(&self.segments.get(*self.tips.get(at)?)?.0).join(below))
     }
-
-    #[cfg(feature = "sqlite")]
-    fn stored(key: &Path) -> Option<Joined> {
-        let conn = crate::catalog::open_db()?;
-        Some(crate::source::record_in::<Joined>(&conn, Self::CONSUMER, &Self::row(key)?)?.payload)
-    }
-
-    /// One statement, so a kill leaves the old answer or the new. A busy catalog is not waited
-    /// for: the next process decides again.
-    #[cfg(feature = "sqlite")]
-    fn store(&self, key: &Path) {
-        use crate::source::{Baseline, Record};
-        if crate::env::frozen() {
-            return;
-        }
-        let Some((conn, row)) = crate::catalog::open_db().zip(Self::row(key)) else {
-            return;
-        };
-        let none = Baseline {
-            primary: None,
-            stamp: None,
-            rows: None,
-        };
-        let _ = conn.busy_timeout(Duration::from_millis(100));
-        crate::source::replace_in(&conn, Self::CONSUMER, &row, &Record::new(none, self.clone()));
-    }
-
-    #[cfg(feature = "sqlite")]
-    const CONSUMER: &'static str = <Self as crate::source::Payload>::TAG;
-
-    #[cfg(feature = "sqlite")]
-    fn row(key: &Path) -> Option<SessionRef> {
-        key.to_str()?;
-        Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
-    }
-
-    #[cfg(not(feature = "sqlite"))]
-    fn stored(_key: &Path) -> Option<Joined> {
-        None
-    }
-    #[cfg(not(feature = "sqlite"))]
-    fn store(&self, _key: &Path) {}
 }
+
+/// The answer of type `T` kept in the catalog for `key`, under its tag.
+#[cfg(feature = "sqlite")]
+pub(super) fn recall<T: crate::source::Payload>(key: &Path) -> Option<T> {
+    let conn = crate::catalog::open_db()?;
+    Some(crate::source::record_in::<T>(&conn, T::TAG, &answer_row(key)?)?.payload)
+}
+
+/// Put `answer` in the catalog for `key`. One statement, so a kill leaves the old answer or the
+/// new. A busy catalog is not waited for: the next process decides again.
+#[cfg(feature = "sqlite")]
+pub(super) fn keep<T: crate::source::Payload + Clone>(key: &Path, answer: &T) {
+    use crate::source::{Baseline, Record};
+    if crate::env::frozen() {
+        return;
+    }
+    let Some((conn, row)) = crate::catalog::open_db().zip(answer_row(key)) else {
+        return;
+    };
+    let none = Baseline {
+        primary: None,
+        stamp: None,
+        rows: None,
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    crate::source::replace_in(&conn, T::TAG, &row, &Record::new(none, answer.clone()));
+}
+
+#[cfg(feature = "sqlite")]
+fn answer_row(key: &Path) -> Option<SessionRef> {
+    key.to_str()?;
+    Some(SessionRef::new(key.file_stem()?.to_str()?, Harness::Claude, key))
+}
+
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn recall<T: crate::source::Payload>(_key: &Path) -> Option<T> {
+    None
+}
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn keep<T: crate::source::Payload + Clone>(_key: &Path, _answer: &T) {}
 
 /// `path` alone, whole: no other session holds a segment of it.
 fn unsplit(path: &Path) -> Vec<RunSlice> {
@@ -614,7 +853,7 @@ fn unsplit(path: &Path) -> Vec<RunSlice> {
     }]
 }
 
-fn runs_in_project(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
+fn linked_runs(path: &Path, project: Option<&ProjectAgents>) -> Vec<RunSlice> {
     let Some(((session, below), project)) = place(path).zip(project) else {
         return unsplit(path);
     };
@@ -703,13 +942,14 @@ fn slices(set: &CandidateSet, path: &Path) -> Vec<RunSlice> {
 }
 
 /// Ordered byte-range slices `(path, start..end)` for reading `path` root-to-tip.
-/// Unsplit agents return one full-file slice `(path, 0..u64::MAX)` in 1 `HashMap` lookup.
+/// Unsplit agents return one full-file slice `(path, 0..u64::MAX)` in 1 `HashMap` lookup and one
+/// `stat` of the compressed name.
 pub(super) fn runs(path: &Path) -> Vec<RunSlice> {
-    let Some((session, _)) = place(path) else {
-        return unsplit(path);
-    };
-    let project = session.parent().and_then(|p| project_agents(p, None));
-    runs_in_project(path, project.as_deref())
+    runs_in_project(path, project_of(path, None).as_deref())
+}
+
+fn project_of(path: &Path, probe: Option<&mut Probe>) -> Option<Arc<ProjectAgents>> {
+    project_agents(place(path)?.0.parent()?, probe)
 }
 
 /// `(prefix_runs, tail_start)` for `path`: `prefix_runs` are the slices strictly before `path`'s
@@ -724,14 +964,7 @@ pub(super) fn prefix_and_tail(path: &Path) -> (Vec<RunSlice>, u64) {
 
 /// Distinct predecessor segment files consulted before `path` (`p != path`), oldest first.
 pub(super) fn predecessors_with_probe(path: &Path, probe: Option<&mut Probe>) -> Vec<PathBuf> {
-    let Some((session, _)) = place(path) else {
-        return Vec::new();
-    };
-    let Some(project_dir) = session.parent() else {
-        return Vec::new();
-    };
-    let project = project_agents(project_dir, probe);
-    let all = runs_in_project(path, project.as_deref());
+    let all = runs_in_project(path, project_of(path, probe).as_deref());
     if all.len() <= 1 {
         return Vec::new();
     }
@@ -747,14 +980,14 @@ pub(super) fn predecessors_with_probe(path: &Path, probe: Option<&mut Probe>) ->
 
 /// The meta written at the spawn: `path`'s own when present, else the oldest segment's.
 pub(super) fn meta(path: &Path) -> PathBuf {
-    let own = path.with_extension("meta.json");
+    let own = super::sidecar::meta_path(path);
     if own.is_file() {
         return own;
     }
     let all = runs(path);
     if all.len() > 1 {
         if let Some(root) = all.first() {
-            return root.path.with_extension("meta.json");
+            return super::sidecar::meta_path(&root.path);
         }
     }
     own
@@ -802,7 +1035,7 @@ fn read_meta_object(path: &Path) -> anyhow::Result<serde_json::Map<String, serde
 /// object when both `root` and `own` exist. Symlinked or non-regular local `.meta.json` files are
 /// refused.
 pub(super) fn meta_spec(jsonl_path: &Path) -> anyhow::Result<Option<MetaSpec>> {
-    let own = jsonl_path.with_extension("meta.json");
+    let own = super::sidecar::meta_path(jsonl_path);
     let own_present = match fs::symlink_metadata(&own) {
         Ok(md) => {
             anyhow::ensure!(
@@ -818,7 +1051,7 @@ pub(super) fn meta_spec(jsonl_path: &Path) -> anyhow::Result<Option<MetaSpec>> {
 
     let all = runs(jsonl_path);
     let root_meta = if all.len() > 1 {
-        let candidate = all[0].path.with_extension("meta.json");
+        let candidate = super::sidecar::meta_path(&all[0].path);
         if candidate != own && fs::symlink_metadata(&candidate).is_ok_and(|md| md.file_type().is_file()) {
             Some(candidate)
         } else {
@@ -1246,6 +1479,35 @@ mod tests {
         )
         .unwrap();
         check("the kept answer is damaged", 3, true);
+    }
+
+    #[test]
+    #[cfg(all(feature = "sqlite", feature = "zstd", not(target_family = "wasm")))]
+    fn a_plain_file_and_its_compressed_copy_are_compared_once_across_processes() {
+        let w = cv_testkit::World::in_process("claude-packed-half-kept", crate::env::Env::enter_isolated);
+        let (plain, packed) = (w.base.join("s.jsonl"), w.base.join("s.jsonl.zst"));
+        let (one, two) = (rec("x1", None, "one"), rec("x2", Some("x1"), "two"));
+        let pack = |records: &[Value]| zstd::encode_all(&jsonl_bytes(records)[..], 1).unwrap();
+        // Each call starts as a new process does.
+        let ask = || {
+            HALVES.lock().unwrap().remove(&plain);
+            HALVES_COMPARED.with(|n| n.set(0));
+            let start = packed_half(&plain).map(|(_, start)| start);
+            (start, HALVES_COMPARED.with(std::cell::Cell::get))
+        };
+        fs::write(&plain, jsonl_bytes(&[one.clone(), two.clone()])).unwrap();
+        fs::write(&packed, pack(std::slice::from_ref(&one))).unwrap();
+        assert_eq!(ask(), (None, 1));
+        assert_eq!(ask(), (None, 0), "kept");
+        fs::write(&packed, pack(&[one.clone(), rec("y1", Some("x1"), "other")])).unwrap();
+        let begun = jsonl_bytes(std::slice::from_ref(&one)).len() as u64;
+        assert_eq!(ask(), (Some(begun), 1), "the copy changed");
+        assert_eq!(ask(), (Some(begun), 0), "kept");
+        // A damaged copy is said to be so by every process.
+        let whole = pack(&[one.clone(), two.clone()]);
+        fs::write(&packed, &whole[..whole.len() - 3]).unwrap();
+        assert_eq!(ask().1, 1);
+        assert_eq!(ask().1, 1, "a failed comparison is not kept");
     }
 
     /// Checking a project's directories costs a `stat` of each: one operation does it once, not

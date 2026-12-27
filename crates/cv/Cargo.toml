@@ -43,6 +43,7 @@ urlencoding = "2"
 
 [dev-dependencies]
 rusqlite.workspace = true
+ruzstd.workspace = true
 cv-testkit = { path = "../cv-testkit" }
 
 [features]

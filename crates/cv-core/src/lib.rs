@@ -1427,6 +1427,23 @@ mod copy_authority_tests {
         assert!(find_subagent_parents("agent-ad1ec70001").is_empty());
         assert_eq!(SUBAGENT_READ_DIRS.with(std::cell::Cell::get), 0);
 
+        // Rows an older build wrote: the directories are unchanged, the bare guard is fresh, and the
+        // stem it did not take (a compressed sub-agent's) is missing. The parent is scanned again.
+        let catalog = rusqlite::Connection::open(world.cv_home.join("catalog.db")).unwrap();
+        let old = catalog.execute(
+            "UPDATE subagent_parents SET guard=json_extract(guard,'$[1]') WHERE parent_id='after-warm'",
+            [],
+        );
+        assert_eq!(old.unwrap(), 1);
+        assert_eq!(
+            catalog
+                .execute("DELETE FROM subagents WHERE parent_id='after-warm'", [])
+                .unwrap(),
+            1
+        );
+        drop(catalog);
+        assert_eq!(find_subagent_parents("agent-a11e0003")[0].id, "after-warm");
+
         // Delete `wf-parent` session transcript + sidecar dir: `sessions()` evicts its rows from
         // `subagent_parents` and `subagents`, and `invalidate_harness_in` clears the harness cleanly.
         std::fs::remove_file(&wf_parent_file).unwrap();
