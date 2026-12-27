@@ -472,3 +472,65 @@ fn an_unreadable_native_store_beside_an_export_is_disclosed() {
     assert_eq!(kinds(&session), [MessageKind::Prompt], "exported history survives");
     assert!(limitations(&session).contains(ReadCoverage::UNRECONCILED_HISTORY));
 }
+
+/// A live conversation: the agent writes its next step while the projection is being delivered.
+struct WriteDuringRead {
+    conn: rusqlite::Connection,
+    reads: cv_core::source::ReadSet,
+    texts: String,
+}
+
+impl cv_core::stream::MessageSink for WriteDuringRead {
+    fn meta(&mut self, _: &Session) {
+        self.conn
+            .execute("INSERT INTO steps(idx, step_payload) VALUES (2, ?1)", [planner(2, "written later", &[], None)])
+            .unwrap();
+    }
+    fn dependency(&mut self, path: &Path) {
+        self.reads.record(path);
+    }
+    fn message(&mut self, message: cv_core::Message) -> cv_core::stream::Flow {
+        for block in &message.content {
+            if let Block::Text { text, .. } = block {
+                self.texts.push_str(&text.try_resolve(&cv_core::lazy::Resolver::new(None)).unwrap());
+            }
+        }
+        cv_core::stream::Flow::Continue
+    }
+}
+
+#[test]
+fn a_write_after_the_projection_leaves_the_read_at_its_snapshot_and_the_session_changed() {
+    let world = World::in_process("agy-reconcile-live-write", cv_core::env::Env::enter_isolated);
+    let root: &Path = &world.base;
+    let conversations = root.join("conversations");
+    fs::create_dir_all(&conversations).unwrap();
+    let conn = rusqlite::Connection::open(conversations.join(format!("{ID}.db"))).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);",
+    )
+    .unwrap();
+    for (index, text) in [(0, "exported step"), (1, "native tail")] {
+        conn.execute(
+            "INSERT INTO steps(idx, step_payload) VALUES (?1, ?2)",
+            rusqlite::params![index, planner(index, text, &[], None)],
+        )
+        .unwrap();
+    }
+    let logs = root.join("brain").join(ID).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let export = exported_planner(0, 0, "exported step", false);
+    fs::write(logs.join("transcript_full.jsonl"), format!("{export}\n")).unwrap();
+    let adapter = Antigravity::with_home(root);
+    let reference = adapter.discover().unwrap().remove(0);
+    let before = cv_core::source::Probe::default().snapshot(&reference);
+    let mut sink = WriteDuringRead {
+        conn,
+        reads: cv_core::source::ReadSet::default(),
+        texts: String::new(),
+    };
+    adapter.stream(&reference, &cv_core::stream::Demand::of(cv_core::stream::Tier::Complete), &mut sink).unwrap();
+    assert!(sink.texts.contains("native tail") && !sink.texts.contains("written later"), "{}", sink.texts);
+    assert!(!cv_core::source::unchanged(&reference, &before.with_reads(&sink.reads)));
+}

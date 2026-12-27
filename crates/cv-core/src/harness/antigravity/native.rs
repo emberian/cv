@@ -93,7 +93,9 @@ fn read(path: &Path, complete: bool, limit: i64) -> Result<jsonl::Read> {
     let input = jsonl::Read::with(source)?;
     let output = Arc::new(ByteSource::arena()?);
     sqlite::open_ro(path)?.read_snapshot(|conn, _| project_rows(conn, complete, limit, &output))?;
-    input.check()?;
+    // The rows are one committed snapshot: a live agent writing on does not undo it. What the
+    // caller certifies was sampled before this read, so such a session is read again later.
+    input.source().hold_snapshot()?;
     let len = output.byte_len()?;
     Ok(input.decoded(output, len))
 }
