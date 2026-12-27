@@ -313,6 +313,7 @@ pub(super) fn run_fed(
         let mut pending = Vec::new();
         let mut pending_bytes = 0usize;
         let mut since_commit = 0usize;
+        let mut committed = kept::Committed::default();
         let mut ran = Ran::default();
         let mut failure: Option<anyhow::Error> = None;
         for out in rx.into_iter().map(Some).chain(std::iter::once(None)) {
@@ -323,6 +324,13 @@ pub(super) fn run_fed(
                 Some(mut out @ Out::Done { .. }) => {
                     if let Out::Done { documents, job, .. } = &mut out {
                         if let Some((delete, batch)) = documents.take() {
+                            let id = job.r.session_selector();
+                            let from = match delete {
+                                Delete::All => committed.replace_from(writer, f, &id, &batch.bodies),
+                                _ => None,
+                            };
+                            let delete = from.map_or(delete, |from| Delete::From(from as usize));
+                            committed.touched(id);
                             let publish = (|| -> Result<()> {
                                 match delete {
                                     Delete::Nothing => {}
@@ -334,6 +342,10 @@ pub(super) fn run_fed(
                                     }
                                 }
                                 batch.replay(|doc| {
+                                    let first = kept::first_msg(f, &doc);
+                                    if from.zip(first).is_some_and(|(from, first)| first < from) {
+                                        return Ok(()); // the index holds it
+                                    }
                                     let doc = admission.document(doc)?;
                                     #[cfg(test)]
                                     ran.observed.document(&doc, f);
@@ -369,6 +381,7 @@ pub(super) fn run_fed(
                     }
                     since_commit = 0;
                     pending_bytes = 0;
+                    committed.moved();
                     std::mem::take(&mut pending)
                 }
                 Some(out) => vec![out],

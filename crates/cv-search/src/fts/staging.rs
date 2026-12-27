@@ -8,6 +8,8 @@ use tantivy::TantivyDocument;
 #[derive(Default)]
 pub(super) struct DocumentBatch {
     documents: Ordered<StagedDocument>,
+    /// The body documents of a session read whole again.
+    pub(super) bodies: super::kept::Bodies,
     #[cfg(test)]
     pub(super) fail_replay_after: Option<usize>,
 }

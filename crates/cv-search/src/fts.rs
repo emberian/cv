@@ -47,6 +47,7 @@ mod observe;
 #[cfg(test)]
 use observe::{body_hash, SweepWork};
 mod directory;
+mod kept;
 mod live;
 mod prepared;
 mod staging;
@@ -515,6 +516,7 @@ fn index_changed_heads_locked(hub: &cv_core::state::hub::HubStore, dir: &Path) -
                 fts: true,
                 events: true,
                 existing: true,
+                anew: false,
                 grew: false,
                 source,
                 dependencies_fresh: false,
@@ -810,6 +812,8 @@ struct Job {
     events: bool,
     /// The index holds docs for its id, to delete before the new ones land.
     existing: bool,
+    /// Its docs are written anew though the index holds the same ones: a rebuild asked for that.
+    anew: bool,
     /// Only growth relative to the indexed source can be an append. Equal-size timestamp changes
     /// and truncations require a whole pass, even if a sampled mark still matches.
     grew: bool,
@@ -1351,6 +1355,7 @@ impl PlanState {
             fts: !fts_fresh,
             events,
             existing: existing.contains_key(&r.session_selector()),
+            anew: force,
             grew: !force
                 && existing
                     .get(&r.session_selector())
@@ -1734,7 +1739,13 @@ fn job_pass(
             certificate(&job.r, &baseline)
         };
         let mut batch = DocumentBatch::default();
-        let mut send = |doc: TantivyDocument| batch.push(doc);
+        let mut bodies = (matches!(delete, Delete::All) && !job.anew).then(kept::Bodies::default);
+        let mut send = |mut doc: TantivyDocument| {
+            if let Some(bodies) = &mut bodies {
+                bodies.note(f, &mut doc);
+            }
+            batch.push(doc)
+        };
         let result = index_session(
             &mut send,
             f,
@@ -1749,6 +1760,7 @@ fn job_pass(
         )?
         .map(|(_, done)| done);
         if result.is_some() {
+            batch.bodies = bodies.unwrap_or_default();
             documents = Some((delete, batch));
         }
         result
@@ -4994,6 +5006,7 @@ mod tests {
             fts: true,
             events: true,
             existing: false,
+            anew: false,
             grew: false,
             source,
             dependencies_fresh: true,
@@ -5381,6 +5394,10 @@ mod tests {
                     .unwrap()
                     .to_named_doc(&index.schema());
                 doc.0.remove(index.schema().get_field_name(f.record));
+                if !doc.0.contains_key("first_msg") {
+                    // So does the list of body docs: only a second whole read leaves one.
+                    doc.0.remove(index.schema().get_field_name(f.marks));
+                }
                 serde_json::to_string(&doc).unwrap()
             })
             .collect();
@@ -10797,6 +10814,71 @@ mod tests {
         assert_eq!((swept.changed, swept.resumed), (1, 0));
         assert!(text_search(&dir, "zqoldone", 10).unwrap().is_empty());
         assert_eq!(text_search(&dir, "zqnewone", 10).unwrap().len(), 1);
+    }
+
+    /// A session read whole again leaves the documents before its first changed message in place,
+    /// and the index holds what a fresh one does.
+    #[test]
+    fn a_whole_reread_replaces_only_the_documents_from_the_first_change_on() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let path = sdir.join("reread.jsonl");
+        let line = |i: usize, word: &str| {
+            let content = format!("{} {word}", "stable payload ".repeat(200));
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "uuid": format!("u{i}"), "sessionId": "reread",
+                    "message": {"role": "user", "content": content}})
+            )
+        };
+        let mut lines: Vec<String> = (0..20).map(|i| line(i, "zqoldone")).collect();
+        let write = |lines: &[String]| {
+            std::fs::write(&path, lines.concat()).unwrap();
+            bump_mtime(path.to_str().unwrap());
+        };
+        write(&lines);
+        let r = sref("reread", "reread", path.to_string_lossy().into_owned());
+        // The documents a sweep wrote; the index is then compared with one built afresh.
+        let swept = |rebuild: bool, resumed: usize| {
+            let swept = sweep(&dir, vec![r.clone()], rebuild).unwrap();
+            assert_eq!((swept.changed, swept.resumed, swept.errors), (1, resumed, 0));
+            let fresh = tmpdir();
+            sweep(&fresh, vec![r.clone()], false).unwrap();
+            assert_eq!(all_docs(&dir), all_docs(&fresh));
+            swept.observed.work.documents
+        };
+        let whole = swept(false, 0);
+        assert!(whole > 20, "{whole} documents");
+
+        lines[12] = line(12, "zqnewone");
+        write(&lines);
+        assert_eq!(swept(false, 0), whole, "a first read leaves no list");
+        lines[15] = line(15, "zqnewone");
+        write(&lines);
+        let tail = swept(false, 0);
+        assert!(tail < whole / 2, "{tail} of {whole} documents");
+        bump_mtime(path.to_str().unwrap());
+        assert_eq!(swept(true, 0), whole, "a rebuild writes all of it");
+
+        // Every later message has another place.
+        lines.insert(3, line(99, "zqinserted"));
+        write(&lines);
+        swept(false, 0);
+        lines.remove(8);
+        write(&lines);
+        let most = swept(false, 0);
+        assert!(tail < most && most < whole, "{most} of {whole} documents");
+
+        // A resumed read leaves no list, so the next whole one replaces all.
+        lines.push(line(50, "zqappended"));
+        std::fs::write(&path, lines.concat()).unwrap();
+        swept(false, 1);
+        lines[1] = line(1, "zqnewone");
+        write(&lines);
+        assert!(swept(false, 0) >= whole);
+        lines[1] = line(1, "zqoldone");
+        write(&lines);
+        swept(false, 0);
     }
 
     /// A mark whose sampled bytes no longer match is never resumed from: an edit near the mark,
