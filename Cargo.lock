@@ -538,6 +538,7 @@ name = "cv-search"
 version = "0.20.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clustervision-core",
  "cv-testkit",

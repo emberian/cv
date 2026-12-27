@@ -19,6 +19,10 @@ chrono.workspace = true
 uuid.workspace = true
 memchr = "2"
 
+# The open text a resume mark keeps.
+base64 = "0.22"
+zstd = { version = "0.13", default-features = false }
+
 # Full-text and roaring posting sets.
 tantivy = "0.26"
 roaring = "0.12"
@@ -31,4 +35,3 @@ probe-heap = []
 dirs.workspace = true
 cv-testkit = { path = "../cv-testkit" }
 rusqlite.workspace = true
-zstd = { version = "0.13", default-features = false }
