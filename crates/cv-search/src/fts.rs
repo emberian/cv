@@ -1914,8 +1914,10 @@ pub(crate) fn forest(
     Vec<cv_core::UnreadableAgent>,
 ) {
     let (mut agents, mut unreadable) = (Vec::new(), Vec::new());
-    for r in refs {
-        let listed = contained(|| Ok(cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions)));
+    let listings = cv_core::of_every_session(refs, |r| {
+        contained(|| Ok(cv_core::subagent_tree_lossy_of(r, cv_core::SubagentDemand::Sessions)))
+    });
+    for (r, listed) in refs.iter().zip(listings) {
         let (found, errors) = listed.unwrap_or_else(|error| {
             let unlisted = cv_core::UnreadableAgent {
                 id: r.id.clone(),
