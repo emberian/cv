@@ -608,7 +608,7 @@ impl Adapter for Antigravity {
     fn forest(
         &self,
         r: &SessionRef,
-        _demand: crate::SubagentDemand,
+        demand: crate::SubagentDemand,
         workflow: Option<&str>,
         select: &(dyn Fn(&str, Option<&str>) -> bool + Sync),
     ) -> Result<Vec<crate::AgentRef>> {
@@ -640,9 +640,12 @@ impl Adapter for Antigravity {
             })
             .unwrap_or_default()
         };
-        let spawn_calls = {
+        // The spawning calls stand in the parent's own history, which a plain listing leaves closed.
+        let spawn_calls = if demand == crate::SubagentDemand::Rich {
             let children: Vec<&str> = descriptors.iter().map(|desc| desc.conversation_id.as_str()).collect();
             spawn_calls_in_session(&loc.app_data_dir, &loc.id, Some(&r.path), &children)
+        } else {
+            BTreeMap::new()
         };
         let mut board: Option<SwarmBoard> = None;
         let mut out = Vec::new();
@@ -655,7 +658,7 @@ impl Adapter for Antigravity {
                 continue;
             }
             let (mut child_ref, available) = match select_session_source(&loc.app_data_dir, &desc.conversation_id) {
-                Some(child_log) => match scan_transcript(&desc.conversation_id, &child_log, Some(&loc.app_data_dir)) {
+                Some(child_log) => match self.listed(&desc.conversation_id, &child_log, Some(&loc.app_data_dir)) {
                     Ok(Some(reference)) => (reference, true),
                     Ok(None) => continue,
                     Err(err) if super::vanished_at(&child_log, &err) => {
@@ -1244,25 +1247,7 @@ impl Adapter for Antigravity {
 
         let items: Vec<(String, Candidate)> = candidates.into_iter().collect();
         let scanned = crate::par_discovery_filter_map(items, |(id, cand)| {
-            let mut reads = ReadSet::default();
-            reads.record(&cand.transcript);
-            if let Some(app_dir) = &cand.app_data_dir {
-                reads.record(&app_dir.join("annotations").join(format!("{id}.pbtxt")));
-                reads.record(
-                    &app_dir
-                        .join("brain")
-                        .join(&id)
-                        .join(".system_generated")
-                        .join("subagents"),
-                );
-                #[cfg(feature = "sqlite")]
-                for file in self.conversation_files(app_dir, &id, false) {
-                    reads.record(&file);
-                }
-            }
-            let res = crate::discover_cache::cached_scan_with_reads(&cand.transcript, reads, || {
-                scan_transcript(&id, &cand.transcript, cand.app_data_dir.as_deref())
-            });
+            let res = self.listed(&id, &cand.transcript, cand.app_data_dir.as_deref());
             #[cfg(feature = "sqlite")]
             let res = res.map(|opt| {
                 opt.map(|mut sref| {
@@ -2585,6 +2570,8 @@ fn peek_head(input: &jsonl::Read, title: &mut Option<String>, created_at: &mut O
 }
 
 fn scan_transcript(id: &str, transcript: &Path, app_data_dir: Option<&Path>) -> Result<Option<SessionRef>> {
+    #[cfg(test)]
+    LISTING_SCANS.with(|n| n.set(n.get() + 1));
     #[cfg(feature = "sqlite")]
     if is_native_store(transcript) {
         if !native::has_steps(transcript).or_else(|err| {
@@ -4305,6 +4292,8 @@ fn find_swarm_registry(app_data_dir: &Path, session_id: &str, parent_hint: Optio
 thread_local! {
     /// Reads of a spawner's history this thread made: a test's count of an operation's scans.
     static SPAWN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Transcripts this thread scanned for their listing row, past the scan cache.
+    static LISTING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn forest_baseline(path: &Path) -> ReadSet {
@@ -5060,10 +5049,34 @@ fn sqlite_files(db: &Path) -> impl Iterator<Item = PathBuf> {
     std::iter::once(db.to_path_buf()).chain(crate::source::sqlite_sidecars(db))
 }
 
-#[cfg(feature = "sqlite")]
 impl Antigravity {
+    /// [`scan_transcript`] through the scan cache, with every file it reads as its certificate:
+    /// discovery and a parent's sub-agents share one row per transcript.
+    fn listed(&self, id: &str, transcript: &Path, app_data_dir: Option<&Path>) -> Result<Option<SessionRef>> {
+        let mut reads = ReadSet::default();
+        reads.record(transcript);
+        if let Some(app_dir) = app_data_dir {
+            reads.record(&app_dir.join("annotations").join(format!("{id}.pbtxt")));
+            reads.record(
+                &app_dir
+                    .join("brain")
+                    .join(id)
+                    .join(".system_generated")
+                    .join("subagents"),
+            );
+            #[cfg(feature = "sqlite")]
+            for file in self.conversation_files(app_dir, id, false) {
+                reads.record(&file);
+            }
+        }
+        crate::discover_cache::cached_scan_with_reads(transcript, reads, || {
+            scan_transcript(id, transcript, app_data_dir)
+        })
+    }
+
     /// Every file one conversation's SQLite state is read from: its database under `app_dir`,
     /// the summaries there when `summaries`, then the same conversation under each other root.
+    #[cfg(feature = "sqlite")]
     fn conversation_files(&self, app_dir: &Path, id: &str, summaries: bool) -> Vec<PathBuf> {
         let db = |root: &Path| root.join("conversations").join(format!("{id}.db"));
         let mut dbs = vec![db(app_dir)];
@@ -5660,6 +5673,56 @@ mod tests {
         fs::write(log(&ids[0]), step(0) + &step(1)).unwrap();
         assert_eq!(operation(50), 1);
         assert_eq!(read(&ids[0]).messages.len(), 2);
+    }
+
+    #[test]
+    fn listing_sub_agents_reuses_their_scans_and_leaves_the_parent_history_closed() {
+        let world = crate::test_world("agy-listing-cached");
+        let app = world.base.join("antigravity-cli");
+        let child = "33333333-3333-4333-8333-333333333333";
+        let log = |id: &str| {
+            let logs = app.join("brain").join(id).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            logs.join("transcript_full.jsonl")
+        };
+        let step = |text: &str| json!({"step_index":0,"type":"USER_INPUT","content":text}).to_string() + "\n";
+        let descriptors = app.join("brain").join(PARENT_ID).join(".system_generated/subagents");
+        fs::create_dir_all(&descriptors).unwrap();
+        fs::write(
+            descriptors.join(format!("{child}.json")),
+            json!({"conversationId":child}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            log(PARENT_ID),
+            json!({"step_index":0,"type":"INVOKE_SUBAGENT","native_tool_id":"tc0",
+                "content":json!({"conversationId":child}).to_string()})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        fs::write(log(child), step("first task")).unwrap();
+
+        let adapter = Antigravity::with_home(&app);
+        let parent = SessionRef::new(PARENT_ID, Harness::Antigravity, log(PARENT_ID));
+        let list = |demand| {
+            let before = (LISTING_SCANS.get(), SPAWN_SCANS.get());
+            let agents = adapter.forest(&parent, demand, None, &|_, _| true).unwrap();
+            assert_eq!(agents.len(), 1);
+            let scans = (LISTING_SCANS.get() - before.0, SPAWN_SCANS.get() - before.1);
+            (agents[0].session.title.clone(), agents[0].tool_use_id.clone(), scans)
+        };
+        use crate::SubagentDemand::{Rich, Sessions};
+        let first = Some("first task".to_string());
+        assert_eq!(list(Sessions), (first.clone(), None, (1, 0)));
+        assert_eq!(
+            list(Sessions),
+            (first.clone(), None, (0, 0)),
+            "an unchanged child is not read again"
+        );
+        assert_eq!(list(Rich), (first, Some("tc0".into()), (0, 1)));
+        fs::write(log(child), step("another, longer task")).unwrap();
+        assert_eq!(list(Sessions), (Some("another, longer task".into()), None, (1, 0)));
     }
 
     #[test]
