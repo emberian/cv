@@ -1188,6 +1188,11 @@ fn parse_value(def: &FieldDef, op: Op, raw: &str, quoted: bool) -> Result<Val, S
                     return Err(format!("reversed range for {} — see `cv schema`", def.name));
                 }
                 Ok(Val::DateRange(lo, hi))
+            } else if matches!(op, Op::Contains | Op::Eq) && crate::task::project::parse_duration(raw).is_some() {
+                Err(format!(
+                    "an age ({raw}) is a moment: ask {name}>{raw} for later or {name}<{raw} for earlier — see `cv schema`",
+                    name = def.name
+                ))
             } else if op == Op::Contains {
                 // A plain `field:DATE` means "any time that day", not "exactly midnight".
                 if let Ok(d) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
@@ -1261,9 +1266,14 @@ fn parse_date(val: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(d) = NaiveDate::parse_from_str(val, "%Y-%m-%d") {
         return Ok(d.and_hms_opt(0, 0, 0).expect("midnight").and_utc());
     }
+    if let Some(age) = crate::task::project::parse_duration(val) {
+        return Utc::now()
+            .checked_sub_signed(age)
+            .ok_or_else(|| format!("age {val:?} is outside the supported date range — see `cv schema`"));
+    }
     DateTime::parse_from_rfc3339(val)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|_| format!("date {val:?} isn't YYYY-MM-DD or RFC3339 — see `cv schema`"))
+        .map_err(|_| format!("date {val:?} isn't YYYY-MM-DD, RFC3339 or an age (30m, 2h, 14d) — see `cv schema`"))
 }
 
 /// Split a `field<op>value` word into (field, op, value). Returns None if there's no operator.
@@ -1327,7 +1337,8 @@ pub fn reference() -> String {
     s.push_str("  values: word | \"quoted phrase\" | a,b,c (OR-list) | lo..hi (range, numbers & dates)\n");
     s.push_str("  ranges are inclusive and take ':' or '='; a date upper endpoint includes that whole day.\n");
     s.push_str("  quoting is literal: commas inside quotes are text, not an OR-list, and a fully-quoted\n");
-    s.push_str("  word is always a needle. `field:YYYY-MM-DD` on a date field means that whole day.\n\n");
+    s.push_str("  word is always a needle. `field:YYYY-MM-DD` on a date field means that whole day.\n");
+    s.push_str("  a date can be an age, back from now: `updated>14d`, `since:2h` (s, m, h, d, w).\n\n");
     s.push_str("FIELDS\n");
     let w = FIELDS.iter().map(|f| f.name.len()).max().unwrap_or(7);
     for f in FIELDS {
