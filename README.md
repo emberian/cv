@@ -34,6 +34,7 @@ cv adopt a5d8fd7aa0b73f0e7 --into 945e6fa2       # re-parent an orphaned sub-age
 
 # Multi-place collection & live swarm instruments
 cv watch --to https://cv-hub.internal:7777       # workstation: stream scrubbed delta extents to a hub
+cv archive sync da9174f4                         # keep these sessions searchable before their transcripts go
 cv archive sync --spool /mnt/cv-spool --seal     # credential-free sandbox: flush & seal on exit
 cv archive sync --pull devbox.internal           # agentless SSH: pull deltas under --frozen
 cv hooks install claude                          # <1ms SessionStart verb hint + live edit-overlap guard

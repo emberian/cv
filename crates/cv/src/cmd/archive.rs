@@ -23,7 +23,10 @@ use chrono::Utc;
 pub use cv_core::custody::Archive;
 use cv_core::custody::WatchBaselines;
 use cv_core::state::StateStore;
+use cv_core::resolve::split_harness_id;
 use cv_core::{Harness, SessionRef};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -53,6 +56,43 @@ fn discover_filtered(harness: Option<Harness>, cwd_sub: Option<&str>) -> Vec<Ses
                 .unwrap_or(false),
         })
         .collect()
+}
+
+/// The sessions `specs` name, each once. One held only in the archive is refused: it is there already.
+fn named(specs: &[String]) -> Result<Vec<SessionRef>> {
+    // One listing answers for every full `harness:id`. Looked up one by one, each would list its
+    // harness again.
+    let mut listed: HashMap<(Harness, String), SessionRef> = HashMap::new();
+    let harnesses: HashSet<Harness> = specs.iter().filter_map(|s| split_harness_id(s, None).0).collect();
+    for harness in harnesses.into_iter().filter(|_| specs.len() > 1) {
+        let found = cv_core::harness::for_harness(harness).and_then(|adapter| adapter.discover().ok());
+        for r in found.into_iter().flat_map(|inventory| inventory.refs) {
+            match listed.entry((harness, r.id.clone())) {
+                Entry::Vacant(slot) => {
+                    slot.insert(r);
+                }
+                Entry::Occupied(mut slot) if r.preferred_copy_cmp(slot.get()).is_lt() => {
+                    slot.insert(r);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    let mut refs: Vec<SessionRef> = Vec::new();
+    for spec in specs {
+        let (harness, id) = split_harness_id(spec, None);
+        let r = match harness.and_then(|harness| listed.remove(&(harness, id.to_string()))) {
+            Some(r) => r,
+            None => crate::util::resolve(spec, None)?.0,
+        };
+        if cv_core::custody::is_pack_ref(&r) {
+            bail!("{spec} is read from the archive already; its own transcript is not there");
+        }
+        if !refs.iter().any(|known| known.session_selector() == r.session_selector()) {
+            refs.push(r);
+        }
+    }
+    Ok(refs)
 }
 
 fn resolve_shipper(
@@ -133,6 +173,8 @@ fn format_ship_report(target_name: &str, report: &cv_core::state::hub::ShipRepor
 
 #[derive(Default)]
 pub struct SyncArgs {
+    /// Only these; every discovered session when empty.
+    pub sessions: Vec<String>,
     pub to: Option<String>,
     pub token: Option<String>,
     pub spool: Option<PathBuf>,
@@ -286,7 +328,11 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         None => None,
     };
 
-    let refs = discover_filtered(None, None);
+    let refs = if args.sessions.is_empty() {
+        discover_filtered(None, None)
+    } else {
+        named(&args.sessions)?
+    };
     let total = refs.len();
     let summary = archive.sync_refs(&refs)?;
     for (who, why) in &summary.failed {
@@ -299,7 +345,7 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         .map(|id| format!(" · pack {id}"))
         .unwrap_or_default();
     println!(
-        "✦ {} archived, {} skipped (unchanged){} of {total} discovered → {}{pack_note}",
+        "✦ {} archived, {} skipped (unchanged){} of {total} {} → {}{pack_note}",
         summary.archived,
         summary.skipped,
         if failed > 0 {
@@ -307,8 +353,13 @@ pub fn cmd_sync(archive: &Archive, args: SyncArgs) -> Result<()> {
         } else {
             String::new()
         },
+        if args.sessions.is_empty() { "discovered" } else { "named" },
         archive.home.display(),
     );
+    // Who names sessions may remove their transcripts next.
+    if failed > 0 && !args.sessions.is_empty() {
+        bail!("{failed} of {total} named session(s) not archived");
+    }
 
     if let Some((target_name, shipper)) = resolved_shipper {
         let store = archive.state_store();

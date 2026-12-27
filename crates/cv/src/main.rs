@@ -1350,8 +1350,11 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ArchiveCmd {
-    /// Discover and archive every session once, then exit (idempotent: unchanged ones are skipped).
+    /// Discover and archive every session once, or only those named, then exit (idempotent: unchanged ones are skipped).
     Sync {
+        /// Archive only these sessions (harness:id, unique prefix, or transcript path); exits 1 if one of them could not be.
+        #[arg(value_name = "SESSION", conflicts_with_all = ["ingest_spool", "pull", "export_delta"])]
+        sessions: Vec<String>,
         /// Replicate sealed custody packs and events to this hub URL or `[replication.<target>]` profile.
         #[arg(long, value_name = "TARGET", conflicts_with_all = ["spool", "ingest_spool", "pull", "export_delta"])]
         to: Option<String>,
@@ -1996,6 +1999,7 @@ fn run() -> Result<()> {
             let a = archive::Archive::resolve(home)?;
             match action {
                 ArchiveCmd::Sync {
+                    sessions,
                     to,
                     token,
                     spool,
@@ -2006,6 +2010,7 @@ fn run() -> Result<()> {
                 } => archive::cmd_sync(
                     &a,
                     archive::SyncArgs {
+                        sessions,
                         to,
                         token,
                         spool,
