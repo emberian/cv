@@ -441,10 +441,14 @@ fn doctor_separates_post_compaction_active_window_from_history_and_reports_store
     // Store & system health checks.
     let sh = &doc["store_health"];
     assert!(sh["sqlite_version"].as_str().unwrap().starts_with("3."), "{sh}");
-    assert_eq!(sh["state_db"]["quick_check"], "ok", "{sh}");
+    assert_eq!(sh["state_db"]["quick_check"], "not checked", "{sh}");
     assert!(sh["state_db"]["bytes"].as_u64().unwrap() > 0, "{sh}");
     assert_eq!(sh["state_db"]["capture_inbox_backlog"], 1, "{sh}");
-    assert_eq!(sh["catalog_db"]["quick_check"], "ok", "{sh}");
+    assert_eq!(sh["catalog_db"]["quick_check"], "not checked", "{sh}");
+    let (store, _) = w.cv_ok(&["doctor", "--store", "--json"]);
+    let store: Value = serde_json::from_str(&store).unwrap();
+    assert_eq!(store["state_db"]["quick_check"], "ok", "{store}");
+    assert_eq!(store["catalog_db"]["quick_check"], "ok", "{store}");
     assert!(sh["catalog_db"]["session_rows"].as_u64().unwrap() >= 1, "{sh}");
     assert!(sh["search_indexes"].get("columnar_events").is_none(), "{sh}");
     let dev_class = sh["storage"]["device_class"].as_str().unwrap();
