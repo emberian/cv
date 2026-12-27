@@ -7,8 +7,9 @@
 //! also holds its whole model request (12 MiB seen); only the named scalars leave the staging file.
 use super::super::{file_uri_to_path, looks_like_uuid, Annotations, SummaryRow};
 use super::{sqlite, wire, File, Proto, Result, Stage};
+use crate::source::{Baseline, Payload, Probe, Record};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Scalar metadata text: a slug, an id, a URI. Longer values are not metadata.
@@ -128,11 +129,14 @@ impl SummaryRow {
 
 /// `models` selects the per-step model rows: a header needs them, discovery does not.
 pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
-    sqlite::open_ro(db_path)?.read_snapshot(|conn, _| {
+    // Identified before it is opened: a database swapped in between is read whole next time.
+    let file = models.then(|| identity(db_path)).flatten();
+    let mut keep = None;
+    let out = sqlite::open_ro(db_path)?.read_snapshot(|conn, _| {
         let mut out = Meta::default();
         let mut stage = Stage::new()?;
         // A row that does not decode is skipped; a row that cannot be read is an error.
-        let mut cell = |table: &str, rowid: i64| -> Result<Option<(File, Proto)>> {
+        let mut cell = |conn: &rusqlite::Connection, table: &str, rowid: i64| -> Result<Option<(File, Proto)>> {
             if stage.used.get() >= Stage::RENEW {
                 stage = Stage::new()?;
             }
@@ -141,41 +145,12 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
             Ok(Proto::read(&file, at, len).ok().map(|message| (file, message)))
         };
         if models && sqlite::table_exists(conn, "gen_metadata") {
-            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-            let mut first_model = None;
-            let mut query = conn.prepare("SELECT rowid FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx")?;
-            let mut rows = query.query([])?;
-            while let Some(row) = rows.next()? {
-                let Some((file, message)) = cell("gen_metadata", row.get(0)?)? else {
-                    continue;
+            keep = model_rows(conn, db_path, file, &mut out, |conn, rowid| {
+                let Some((file, message)) = cell(conn, "gen_metadata", rowid)? else {
+                    return Ok(None);
                 };
-                let Some(model) = message
-                    .repeated(1)
-                    .filter_map(|chat| chat.message(&file).ok())
-                    .filter_map(|chat| trimmed(&file, chat.last(19)?))
-                    .last()
-                else {
-                    continue;
-                };
-                let steps: Vec<u64> = message
-                    .repeated(2)
-                    .flat_map(|field| match field.value {
-                        wire::Value::Varint(step) => vec![step],
-                        wire::Value::Bytes { .. } => field.varints(&file, TEXT).unwrap_or_default(),
-                        _ => Vec::new(),
-                    })
-                    .collect();
-                first_model.get_or_insert_with(|| model.clone());
-                *counts.entry(model.clone()).or_default() += steps.len().max(1);
-                for step in steps {
-                    out.step_models.insert(step, model.clone());
-                }
-            }
-            out.dominant_model = counts
-                .into_iter()
-                .max_by_key(|(_, count)| *count)
-                .map(|(model, _)| model)
-                .or(first_model);
+                Ok(said(&file, &message))
+            })?;
         }
         let mut has_trajectory_blob = false;
         if sqlite::table_exists(conn, "trajectory_metadata_blob") {
@@ -189,7 +164,7 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
                 .optional()?;
             if let Some(rowid) = rowid {
                 has_trajectory_blob = true;
-                if let Some((file, message)) = cell("trajectory_metadata_blob", rowid)? {
+                if let Some((file, message)) = cell(conn, "trajectory_metadata_blob", rowid)? {
                     trajectory(&file, &message, &mut out);
                 }
             }
@@ -205,7 +180,7 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
                 };
                 let rowid: Option<i64> = conn.query_row(sql, [], |row| row.get(0)).optional()?;
                 if let Some(rowid) = rowid {
-                    if let Some((file, message)) = cell("parent_references", rowid)? {
+                    if let Some((file, message)) = cell(conn, "parent_references", rowid)? {
                         // `CortexTrajectoryReference`: `cascade_id` (3) names the on-disk session UUID
                         // when present; `trajectory_id` (1) is the fallback when UUID-shaped.
                         let cascade = message
@@ -250,7 +225,251 @@ pub(in super::super) fn read(db_path: &Path, models: bool) -> Result<Meta> {
             }
         }
         Ok(out)
-    })
+    })?;
+    if let Some(kept) = keep {
+        keep_models(db_path, file, kept);
+    }
+    Ok(out)
+}
+
+/// The newest rows by rowid are read again each time: one of them may still be written.
+const NEWEST: usize = 32;
+/// Under this many rows nothing is kept: the whole read is cheap.
+const KEEP_FROM: usize = 256;
+
+/// What a row says of models: its slug and the steps it names. `None` when it has no slug or does
+/// not decode.
+type Said = Option<(String, Vec<u64>)>;
+
+fn said(file: &File, message: &Proto) -> Said {
+    let model = message
+        .repeated(1)
+        .filter_map(|chat| chat.message(file).ok())
+        .filter_map(|chat| trimmed(file, chat.last(19)?))
+        .last()?;
+    let steps = message
+        .repeated(2)
+        .flat_map(|field| match field.value {
+            wire::Value::Varint(step) => vec![step],
+            wire::Value::Bytes { .. } => field.varints(file, TEXT).unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .collect();
+    Some((model, steps))
+}
+
+/// The models of `rows`, given in `idx` order: a later row's model stands for a step.
+fn fold<'a>(rows: impl Iterator<Item = &'a Said>, out: &mut Meta) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut first_model = None;
+    for (model, steps) in rows.flatten() {
+        first_model.get_or_insert(model);
+        *counts.entry(model).or_default() += steps.len().max(1);
+        for &step in steps {
+            out.step_models.insert(step, model.clone());
+        }
+    }
+    out.dominant_model = counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(model, _)| model.to_owned())
+        .or_else(|| first_model.cloned());
+}
+
+struct Row {
+    rowid: i64,
+    idx: i64,
+    len: i64,
+    said: Said,
+}
+
+/// Fill `out`'s models from `gen_metadata`, whose rows hold whole model requests. A row kept from
+/// an earlier read of this file, with the same rowid, `idx` and length, is not read again
+/// (`length` reads no more of a blob than its header). Returns what to keep, when that changed.
+fn model_rows(
+    conn: &rusqlite::Connection,
+    db: &Path,
+    file: Option<(u64, u64)>,
+    out: &mut Meta,
+    mut read: impl FnMut(&rusqlite::Connection, i64) -> Result<Said>,
+) -> Result<Option<KeptModels>> {
+    let mut query =
+        conn.prepare("SELECT rowid, idx, length(data) FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx, rowid")?;
+    let listed = query
+        .query_map([], |row| {
+            let idx = match row.get_ref(1)? {
+                rusqlite::types::ValueRef::Integer(idx) => Some(idx),
+                _ => None,
+            };
+            Ok((row.get::<_, i64>(0)?, idx, row.get::<_, i64>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A row without an integer `idx` cannot be matched: nothing is used or kept then.
+    let file = file.filter(|_| listed.len() >= KEEP_FROM && listed.iter().all(|row| row.1.is_some()));
+    let schema = match file {
+        Some(_) => conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?,
+        None => 0,
+    };
+    let kept = file.and_then(|_| kept_models(db));
+    let mut known = kept
+        .as_ref()
+        .filter(|kept| Some((kept.dev, kept.ino)) == file && kept.schema == schema)
+        .and_then(KeptModels::unpack)
+        .unwrap_or_default();
+    let newest = {
+        let mut rowids: Vec<i64> = listed.iter().map(|row| row.0).collect();
+        rowids.sort_unstable();
+        rowids.get(rowids.len().saturating_sub(NEWEST)).copied()
+    };
+    let mut rows = Vec::with_capacity(listed.len());
+    for (rowid, idx, len) in listed {
+        let said = match known.remove(&rowid) {
+            Some(row) if Some(row.idx) == idx && row.len == len && Some(rowid) < newest => row.said,
+            _ => read(conn, rowid)?,
+        };
+        rows.push(Row {
+            rowid,
+            idx: idx.unwrap_or_default(),
+            len,
+            said,
+        });
+    }
+    fold(rows.iter().map(|row| &row.said), out);
+    Ok(file.and_then(|(dev, ino)| {
+        rows.sort_unstable_by_key(|row| row.rowid);
+        let new = KeptModels::pack(dev, ino, schema, &rows);
+        (kept.as_ref() != Some(&new)).then_some(new)
+    }))
+}
+
+/// What the rows of one database's `gen_metadata` said, kept in the catalog's
+/// `source_dependencies`. The tag names what [`said`] decides: a change to that changes it.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct KeptModels {
+    dev: u64,
+    ino: u64,
+    schema: i64,
+    slugs: Vec<String>,
+    /// One per row, by rowid: rowid and `idx` as differences from the row before, the length,
+    /// the slug's place in `slugs` (`-1` for none), then each run of consecutive steps as its
+    /// start, taken from the end of the run before, and its length.
+    rows: Vec<Vec<i64>>,
+}
+
+impl Payload for KeptModels {
+    const TAG: &'static str = "antigravity-model-rows";
+}
+
+impl KeptModels {
+    /// Steps one record may name, against a damaged run length.
+    const MAX_STEPS: i64 = 4 << 20;
+
+    fn pack(dev: u64, ino: u64, schema: i64, rows: &[Row]) -> Self {
+        let mut slugs: Vec<String> = Vec::new();
+        let (mut rowid, mut idx, mut end) = (0i64, 0i64, 0i64);
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let mut packed = vec![row.rowid.wrapping_sub(rowid), row.idx.wrapping_sub(idx), row.len, -1];
+                (rowid, idx) = (row.rowid, row.idx);
+                if let Some((model, steps)) = &row.said {
+                    let slug = slugs.iter().position(|slug| slug == model).unwrap_or_else(|| {
+                        slugs.push(model.clone());
+                        slugs.len() - 1
+                    });
+                    packed[3] = slug as i64;
+                    let mut steps = steps.iter().map(|&step| step as i64).peekable();
+                    while let Some(start) = steps.next() {
+                        let mut len = 1;
+                        while steps.next_if_eq(&start.wrapping_add(len)).is_some() {
+                            len += 1;
+                        }
+                        packed.extend([start.wrapping_sub(end), len]);
+                        end = start.wrapping_add(len);
+                    }
+                }
+                packed
+            })
+            .collect();
+        Self {
+            dev,
+            ino,
+            schema,
+            slugs,
+            rows,
+        }
+    }
+
+    /// The rows by rowid, or `None` when the record does not hold together.
+    fn unpack(&self) -> Option<HashMap<i64, Row>> {
+        let (mut rowid, mut idx, mut end, mut total) = (0i64, 0i64, 0i64, 0i64);
+        self.rows
+            .iter()
+            .map(|packed| {
+                let [by_rowid, by_idx, len, slug, runs @ ..] = packed.as_slice() else {
+                    return None;
+                };
+                rowid = rowid.wrapping_add(*by_rowid);
+                idx = idx.wrapping_add(*by_idx);
+                let mut steps = Vec::new();
+                for run in runs.chunks(2) {
+                    let &[from_end, count] = run else {
+                        return None;
+                    };
+                    total = total
+                        .checked_add(count)
+                        .filter(|&n| count > 0 && n <= Self::MAX_STEPS)?;
+                    let start = end.wrapping_add(from_end);
+                    steps.extend((0..count).map(|n| start.wrapping_add(n) as u64));
+                    end = start.wrapping_add(count);
+                }
+                let said = match *slug {
+                    -1 => None,
+                    slug => Some((self.slugs.get(usize::try_from(slug).ok()?)?.clone(), steps)),
+                };
+                let row = Row {
+                    rowid,
+                    idx,
+                    len: *len,
+                    said,
+                };
+                Some((rowid, row))
+            })
+            .collect()
+    }
+}
+
+/// The file `db` is, as device and inode: a growing database stays the same one.
+fn identity(db: &Path) -> Option<(u64, u64)> {
+    let file = Probe::default().file_id(db)??;
+    Some((file.dev, file.ino))
+}
+
+fn kept_row(db: &Path) -> crate::SessionRef {
+    crate::SessionRef::new(String::new(), crate::Harness::Antigravity, db)
+}
+
+fn kept_models(db: &Path) -> Option<KeptModels> {
+    let conn = crate::catalog::open_db()?;
+    Some(crate::source::record_in::<KeptModels>(&conn, KeptModels::TAG, &kept_row(db))?.payload)
+}
+
+/// Keep `kept`, unless another file took the database's place. A busy catalog is not waited for.
+fn keep_models(db: &Path, file: Option<(u64, u64)>, kept: KeptModels) {
+    if crate::env::frozen() || identity(db) != file {
+        return;
+    }
+    let Some(conn) = crate::catalog::open_db() else {
+        return;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    // The payload says which file and rows it was read from, so the record needs no baseline.
+    let none = Baseline {
+        primary: None,
+        stamp: None,
+        rows: None,
+    };
+    crate::source::replace_in(&conn, KeptModels::TAG, &kept_row(db), &Record::new(none, kept));
 }
 
 fn text(file: &File, field: wire::Field) -> Option<String> {

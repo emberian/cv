@@ -378,6 +378,12 @@ pub(super) fn spawn_calls(path: &Path, children: &[&str]) -> Result<BTreeMap<Str
     Ok(calls)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Database cells copied into staging on this thread.
+    static STAGED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Private staging for native cells and for text assembled from them. One unlinked file
 /// serves many rows: a file per row cost an open, an unlink and a close for each of a
 /// session's thousands of steps. Ranges are immutable once appended.
@@ -407,6 +413,8 @@ impl Stage {
         Ok(range)
     }
     fn cell(&self, conn: &rusqlite::Connection, table: &str, column: &str, rowid: i64) -> Result<(u64, u64)> {
+        #[cfg(test)]
+        STAGED_CELLS.with(|cells| cells.set(cells.get() + 1));
         self.append(|out| {
             sqlite::with_cell_reader(conn, table, column, rowid, |reader, len| {
                 anyhow::ensure!(
@@ -1842,5 +1850,105 @@ mod tests {
 
         let found = spawn_calls(&path, &["child-143-uuid", "other"]).unwrap();
         assert_eq!(found.get("child-143-uuid").map(String::as_str), Some("call-direct-143"));
+    }
+
+    #[test]
+    fn a_grown_database_has_only_its_new_and_changed_model_rows_read() {
+        const ROWS: i64 = 15_000;
+        let world = crate::test_world("antigravity-kept-model-rows");
+        let path = world.base.join("grown.db");
+        let model = |slug: &str, steps: &[u64]| {
+            let steps: Vec<u8> = steps.iter().flat_map(|&step| uint(2, step)).collect();
+            [bytes(1, &bytes(19, slug.as_bytes())), steps].concat()
+        };
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE gen_metadata(idx INT, data BLOB); BEGIN;")
+            .unwrap();
+        let insert = |conn: &rusqlite::Connection, idx: i64, data: &[u8]| {
+            conn.execute("INSERT INTO gen_metadata VALUES(?1, ?2)", rusqlite::params![idx, data])
+                .unwrap();
+        };
+        // `idx` runs against the rowids, and neighbours name the same step: the later one in
+        // `idx` order wins.
+        for n in 0..ROWS {
+            let step = (n / 2) as u64;
+            let data = match n {
+                7 => bytes(1, b"no slug"),
+                8 => b"\x0a\x7fnot a record".to_vec(),
+                _ => model(["model-a", "model-b"][(n % 2) as usize], &[step, step + 1]),
+            };
+            insert(&conn, ROWS - n, &data);
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        // The answer and the cells it cost. A copy at a fresh path has nothing kept.
+        let read = |path: &Path| {
+            let before = STAGED_CELLS.with(std::cell::Cell::get);
+            let meta = metadata(path, true).unwrap();
+            let staged = STAGED_CELLS.with(std::cell::Cell::get) - before;
+            ((meta.step_models, meta.dominant_model), staged)
+        };
+        let whole = |tag: &str| {
+            let copy = world.base.join(tag);
+            std::fs::copy(&path, &copy).unwrap();
+            read(&copy)
+        };
+        let kept_bytes = || -> Option<i64> {
+            crate::catalog::open_db()
+                .unwrap()
+                .query_row(
+                    "SELECT max(length(record)) FROM source_dependencies \
+                     WHERE consumer='antigravity-model-rows' AND path=?1",
+                    [path.to_string_lossy()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        {
+            let _frozen = crate::env::Env::current().as_ref().clone().with_frozen().enter();
+            assert_eq!(read(&path).1, ROWS as usize);
+        }
+        assert_eq!(kept_bytes(), None, "a frozen read writes nothing");
+        assert_eq!(read(&path).1, ROWS as usize);
+        let size = kept_bytes().expect("the rows are kept");
+        assert!(size < 700_000, "{size} bytes for {ROWS} rows");
+
+        insert(&conn, ROWS + 1, &model("model-c", &[0, 90_000]));
+        insert(&conn, ROWS + 2, &model("model-a", &[90_001]));
+        // An old row grows and changes its model.
+        conn.execute(
+            "UPDATE gen_metadata SET data=?1 WHERE rowid=100",
+            [model("model-longer", &[49, 50, 90_002])],
+        )
+        .unwrap();
+        let (answer, staged) = read(&path);
+        assert_eq!(staged, 33, "one changed row and the newest 32, two of them new");
+        assert_eq!(answer, whole("copy-1.db").0);
+        assert_eq!(answer.0[&90_002], "model-longer");
+
+        // Rows that leave the table leave the answer.
+        conn.execute("DELETE FROM gen_metadata WHERE rowid BETWEEN 200 AND 299", [])
+            .unwrap();
+        let (answer, staged) = read(&path);
+        assert_eq!(staged, 32);
+        assert_eq!(answer, whole("copy-2.db").0);
+        drop(conn);
+
+        // Another file in the same place: nothing kept of the old one is used.
+        let other = world.base.join("other.db");
+        std::fs::copy(&path, &other).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let (again, staged) = read(&path);
+        assert_eq!((again, staged), (answer, ROWS as usize + 2 - 100));
+
+        // A small database is read whole and nothing is kept of it.
+        let small = world.base.join("small.db");
+        let conn = rusqlite::Connection::open(&small).unwrap();
+        conn.execute_batch("CREATE TABLE gen_metadata(idx INT, data BLOB);")
+            .unwrap();
+        insert(&conn, 0, &model("model-a", &[0]));
+        drop(conn);
+        assert_eq!(read(&small).1, 1);
+        assert_eq!(read(&small).1, 1);
     }
 }
