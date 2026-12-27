@@ -163,6 +163,7 @@
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
 - A forked Claude session is no longer reread because something else in its project folder changed, only when that gives it another source.
+- `cv index` and `search` resume a transcript whose modification time was only set, at the same length, instead of reading it whole.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 

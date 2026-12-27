@@ -810,8 +810,9 @@ struct Job {
     events: bool,
     /// The index holds docs for its id, to delete before the new ones land.
     existing: bool,
-    /// Only growth relative to the indexed source can be an append. Equal-size timestamp changes
-    /// and truncations require a whole pass, even if a sampled mark still matches.
+    /// Only growth relative to the indexed source can be an append, or a time set without a write
+    /// ([`cv_core::source::FileId::touched`]). Other equal-size timestamp changes and truncations
+    /// require a whole pass, even if a sampled mark still matches.
     grew: bool,
     source: cv_core::source::Baseline,
     dependencies_fresh: bool,
@@ -1352,9 +1353,7 @@ impl PlanState {
             events,
             existing: existing.contains_key(&r.session_selector()),
             grew: !force
-                && existing
-                    .get(&r.session_selector())
-                    .is_some_and(|&(_, old_size)| old_size > 0 && size > old_size)
+                && grew_or_touched(existing, dependencies, r, size, &source)
                 && (!events || event_sync.can_resume(r, prov)),
             prov: prov.clone(),
             mark: None,
@@ -1364,37 +1363,30 @@ impl PlanState {
             decoded: None,
             appended: None,
         };
-        eprintln!(
-            "DBG job {} agent={} size={} old={:?} grew={} deps={} events={} canres={} fts_fresh={}",
-            r.id,
-            prov.parent_id.is_some(),
-            size,
-            existing.get(&r.session_selector()),
-            job.grew,
-            dependencies_fresh,
-            events,
-            event_sync.can_resume(r, prov),
-            fts_fresh
-        );
-        if let (false, Some(old)) = (dependencies_fresh, dependencies.get(r)) {
-            eprintln!("DBG deps {} {}", r.id, old.baseline.why(&job.source, probe));
-        } else if !dependencies_fresh {
-            eprintln!("DBG norecord {}", r.id);
-        }
-        if let Some(m) = metadata.get(&r.session_selector()) {
-            let now = DiscoveryMetadata::new(r, prov);
-            eprintln!(
-                "DBG meta {} {:?} prov={}",
-                r.id,
-                m.session.changed_fields(&now.session).collect::<Vec<_>>(),
-                (&m.parent_id, &m.agent_id, &m.workflow) == (&now.parent_id, &now.agent_id, &now.workflow)
-            );
-        }
+        eprintln!("DBG job {} agent={} size={} old={:?} grew={} deps={} events={} canres={} fts_fresh={}", r.id, prov.parent_id.is_some(), size, existing.get(&r.session_selector()), job.grew, dependencies_fresh, events, event_sync.can_resume(r, prov), fts_fresh);
+        if let (false, Some(old)) = (dependencies_fresh, dependencies.get(r)) { eprintln!("DBG deps {} {}", r.id, old.baseline.why(&job.source, probe)); } else if !dependencies_fresh { eprintln!("DBG norecord {}", r.id); }
+        if let Some(m) = metadata.get(&r.session_selector()) { let now = DiscoveryMetadata::new(r, prov); eprintln!("DBG meta {} {:?} prov={}", r.id, m.session.changed_fields(&now.session).collect::<Vec<_>>(), (&m.parent_id,&m.agent_id,&m.workflow)==(&now.parent_id,&now.agent_id,&now.workflow)); }
         (
             fts_fresh,
             (is_pack || cv_core::harness::for_harness(r.harness).is_some()).then_some(job),
         )
     }
+}
+
+/// The source grew past the size its docs were indexed at, or was only touched since its record.
+fn grew_or_touched(
+    existing: &HashMap<String, (i64, i64)>,
+    dependencies: &cv_core::source::Table<InIndex>,
+    r: &cv_core::SessionRef,
+    size: i64,
+    source: &cv_core::source::Baseline,
+) -> bool {
+    existing
+        .get(&r.session_selector())
+        .is_some_and(|&(_, old_size)| old_size > 0 && size > old_size)
+        || dependencies
+            .get(r)
+            .is_some_and(|record| record.baseline.primary_touched(source))
 }
 
 /// Whether a session's FTS docs are current, as both the sweep and a search's live read judge it.
@@ -1514,12 +1506,7 @@ fn job_out(
     } else {
         None
     };
-    eprintln!(
-        "DBG from {} mark={} resumes={}",
-        job.r.id,
-        job.mark.is_some(),
-        from.is_some()
-    );
+    eprintln!("DBG from {} mark={} resumes={}", job.r.id, job.mark.is_some(), from.is_some());
     // A resume the adapter declines touched nothing: read the session whole instead.
     let resumed = match &from {
         Some(cp) => contained(|| job_pass(&job, f, adapter, Some(cp))).transpose(),
@@ -1596,7 +1583,7 @@ const CHECKPOINT_AT_MOST: u64 = 8 * CHUNK_BYTES as u64;
 /// layout or [`CHECKPOINT_EVERY`] bumps that.
 const RESUME_TAG: &str = "fts";
 
-/// The checkpoint `job` can resume from: the source grew, its sampled mark still matches, and
+/// The checkpoint `job` can resume from: the source grew or was touched, its sampled mark still matches, and
 /// its state covers every consumer this pass feeds. Growth is interpreted under the adapter's
 /// immutable-prefix append contract; the mark's samples do not prove the whole prefix unchanged.
 fn resumable_from(job: &Job, version: &str, marks: &cv_core::resume::Reader) -> Option<cv_core::stream::Checkpoint> {
@@ -1604,26 +1591,9 @@ fn resumable_from(job: &Job, version: &str, marks: &cv_core::resume::Reader) -> 
         return None;
     }
     let head = job.mark.as_ref()?;
-    eprintln!(
-        "DBG res {} offset={} of {} state={} version={}",
-        job.r.id,
-        head.offset(),
-        job.size,
-        marks.state(&job.r, head).is_some(),
-        head.version == version
-    );
+    eprintln!("DBG res {} offset={} of {} state={} version={}", job.r.id, head.offset(), job.size, marks.state(&job.r, head).is_some(), head.version == version);
     let cp = marks.state(&job.r, head)?;
-    eprintln!(
-        "DBG res2 {} admit={} msgs={:?} body={:?} ev={}",
-        job.r.id,
-        head.admit(&cv_core::source::primary_path(&job.r), version, &cp)
-            .is_some(),
-        cp.messages(),
-        cp.get::<FtsState>(FTS_LAYER).map(|s| s
-            .discovery_metadata
-            .same_body(&DiscoveryMetadata::new(&job.r, &job.prov))),
-        cv_core::events::EventSink::resume(&cp).is_some()
-    );
+    eprintln!("DBG res2 {} admit={} msgs={:?} body={:?} ev={}", job.r.id, head.admit(&cv_core::source::primary_path(&job.r), version, &cp).is_some(), cp.messages(), cp.get::<FtsState>(FTS_LAYER).map(|s| s.discovery_metadata.same_body(&DiscoveryMetadata::new(&job.r, &job.prov))), cv_core::events::EventSink::resume(&cp).is_some());
     head.admit(&cv_core::source::primary_path(&job.r), version, &cp)?;
     cp.messages()?;
     if job.fts {
@@ -7489,6 +7459,43 @@ mod tests {
         assert_eq!(refresh().changed, 0);
     }
 
+    /// Anything written beside a fork moves the directory its source was searched in.
+    #[test]
+    fn a_fork_is_reread_only_when_its_source_changes() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let record = |uuid: &str, at: &str| {
+            format!(
+                r#"{{"type":"user","uuid":"{uuid}","timestamp":"{at}","message":{{"role":"user","content":"zqcopied"}}}}"#
+            )
+        };
+        let transcript = |name: &str, lines: &[String]| {
+            let path = sdir.join(name).with_extension("jsonl");
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path
+        };
+        let at = "2026-10-11T09:00:00Z";
+        transcript("source", &[record("shared", at)]);
+        let queued = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-11T10:00:00Z"}"#;
+        let fork = transcript("fork", &[queued.to_owned(), record("shared", at)]);
+        let r = sref("fork", "fork", fork.to_string_lossy().into_owned());
+        let changed = || {
+            let sources = (
+                cv_core::events::needs_ingest(&r),
+                cv_core::catalog::AffordanceTable::load().stale(&r),
+            );
+            (sources, sweep(&dir, vec![r.clone()], false).unwrap().changed)
+        };
+        sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(changed(), ((false, false), 0));
+        std::fs::write(sdir.join("source.jsonl.note"), "beside it").unwrap();
+        transcript("later", &[record("other", "2026-10-12T09:00:00Z")]);
+        assert_eq!(changed(), ((false, false), 0));
+        transcript("earlier", &[record("shared", "2026-10-11T08:00:00Z")]);
+        assert_eq!(changed(), ((true, true), 1), "it is the source now");
+        assert_eq!(changed(), ((false, false), 0));
+    }
+
     /// One project directory of 48 sessions, two of them forks (inferred from their siblings'
     /// heads) of a third: an append to any one session rereads that session alone (its siblings
     /// are append-only dependencies of the forks), and so does a new session in the directory
@@ -7964,43 +7971,6 @@ mod tests {
         );
         assert!(!cv_core::catalog::AffordanceTable::load().stale(&r));
         assert_eq!(sweep(&dir, vec![r], false).unwrap().changed, 0);
-    }
-
-    /// Anything written beside a fork moves the directory its source was searched in.
-    #[test]
-    fn a_fork_is_reread_only_when_its_source_changes() {
-        let _home = IsolatedHome::new();
-        let (dir, sdir) = (tmpdir(), tmpdir());
-        let record = |uuid: &str, at: &str| {
-            format!(
-                r#"{{"type":"user","uuid":"{uuid}","timestamp":"{at}","message":{{"role":"user","content":"zqcopied"}}}}"#
-            )
-        };
-        let transcript = |name: &str, lines: &[String]| {
-            let path = sdir.join(name).with_extension("jsonl");
-            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-            path
-        };
-        let at = "2026-10-11T09:00:00Z";
-        transcript("source", &[record("shared", at)]);
-        let queued = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-11T10:00:00Z"}"#;
-        let fork = transcript("fork", &[queued.to_owned(), record("shared", at)]);
-        let r = sref("fork", "fork", fork.to_string_lossy().into_owned());
-        let changed = || {
-            let sources = (
-                cv_core::events::needs_ingest(&r),
-                cv_core::catalog::AffordanceTable::load().stale(&r),
-            );
-            (sources, sweep(&dir, vec![r.clone()], false).unwrap().changed)
-        };
-        sweep(&dir, vec![r.clone()], false).unwrap();
-        assert_eq!(changed(), ((false, false), 0));
-        std::fs::write(sdir.join("source.jsonl.note"), "beside it").unwrap();
-        transcript("later", &[record("other", "2026-10-12T09:00:00Z")]);
-        assert_eq!(changed(), ((false, false), 0));
-        transcript("earlier", &[record("shared", "2026-10-11T08:00:00Z")]);
-        assert_eq!(changed(), ((true, true), 1), "it is the source now");
-        assert_eq!(changed(), ((false, false), 0));
     }
 
     #[test]
@@ -10316,6 +10286,79 @@ mod tests {
         let swept = sweep(&dir, vec![r.clone()], false).unwrap();
         assert_eq!((swept.changed, swept.resumed, swept.errors), (1, 1, 0));
         assert_eq!(observe(&dir, &[r.clone()], &words), whole_sweep(&[r], &words));
+    }
+
+    /// Set the modification time to now in whole milliseconds, without a write.
+    #[cfg(unix)]
+    fn touch(path: &Path) {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        std::thread::sleep(Duration::from_millis(20));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_millis(now)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_touched_session_resumes_and_reads_no_message_again() {
+        let home = IsolatedHome::new();
+        let dir = tmpdir();
+        let body = "sapphire ".repeat(512);
+        let mut turns: Vec<_> = (0..40).map(|_| ("user", body.as_str())).collect();
+        turns.push(("user", "zqlastword"));
+        let path = write_claude_msgs(&home.home, "touched", &turns);
+        let r = sref("touched", "same metadata", path);
+        let refresh = || sweep(&dir, vec![r.clone()], false).unwrap();
+        assert_eq!(refresh().changed, 1);
+        assert!(
+            cv_core::resume::MarkTable::load().get(&r).is_some(),
+            "no mark to resume"
+        );
+        for _ in 0..2 {
+            touch(&r.path);
+            let swept = refresh();
+            // One message stands past the mark, as after an append; the other 40 are not read.
+            assert_eq!(
+                (
+                    swept.changed,
+                    swept.resumed,
+                    swept.errors,
+                    swept.observed.work.callbacks
+                ),
+                (1, 1, 0, 1)
+            );
+            assert_eq!(refresh().changed, 0);
+            assert_eq!(text_search(&dir, "zqlastword", 10).unwrap().len(), 1);
+        }
+    }
+
+    /// A neighbour skipped as too old becomes a fork's source by its time alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_touched_neighbour_makes_a_fork_judged_anew() {
+        let _home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let fork = sdir.join("fork.jsonl");
+        let copied = serde_json::json!({"type":"user","uuid":"shared","sessionId":"fork",
+            "timestamp":"2026-09-19T00:00:00Z","message":{"role":"user","content":"forkbody"}});
+        let queued = serde_json::json!({"type":"queue-operation","timestamp":"2026-09-19T01:00:00Z"});
+        std::fs::write(&fork, format!("{queued}\n{copied}\n")).unwrap();
+        let source = sdir.join("source.jsonl");
+        std::fs::write(&source, format!("{copied}\n")).unwrap();
+        let file = std::fs::File::options().write(true).open(&source).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        let r = sref("fork", "fork", fork.display().to_string());
+        let refresh = || sweep(&dir, vec![r.clone()], false).unwrap();
+        let forks = || {
+            let counts = cv_core::catalog::AffordanceTable::load().counts(&r).unwrap();
+            counts.get(&cv_core::affordance::Kind::Fork).copied().unwrap_or(0)
+        };
+        assert_eq!(refresh().changed, 1);
+        assert_eq!(forks(), 0);
+        touch(&source);
+        assert_eq!(refresh().changed, 1);
+        assert_eq!(forks(), 1);
     }
 
     /// Discovery inputs can change without changing the transcript tuple (sidecar metadata,
