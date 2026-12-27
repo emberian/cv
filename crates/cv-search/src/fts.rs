@@ -69,6 +69,7 @@ use crate::Hit;
 use anyhow::{Context, Result};
 use cv_core::contained::{contained, Panicked};
 use cv_core::scan::{ceil_char, floor_char};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tantivy::collector::TopDocs;
@@ -611,9 +612,10 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
     };
     let (index, f) = open_or_create(dir)?;
     let mut writer = open_writer(&index, 60_000_000)?;
-    let mut state = PlanState::load(dir, &index, &f)?;
+    let state = PlanState::load(dir, &index, &f)?;
     let ran = run_fed(&mut writer, &f, available_workers(), move |feed| {
         let top = cv_core::events::Provenance::default();
+        let (mut probe, mut left_alone) = (cv_core::source::Probe::default(), Vec::new());
         let mut ids = HashSet::new();
         // A session known under another path may be the same file spelled another way, which the
         // full plan finds out.
@@ -630,7 +632,7 @@ fn sweep_decoded(dir: &Path, rebuild: bool, decoded: cv_core::codex_handoff::Rec
                         .get(&r.session_selector())
                         .is_none_or(|m| m.session.path != r.path);
                 if !spelled_otherwise && ids.insert(r.session_selector()) {
-                    if let (_, Some(mut job)) = state.job(&r, &top, rebuild) {
+                    if let (_, Some(mut job)) = state.job(&mut probe, &mut left_alone, &r, &top, rebuild) {
                         job.decoded = Some(bytes);
                         jobs.push(job);
                     }
@@ -1160,7 +1162,7 @@ impl SweepPlanner<'_> {
             let listed = list.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             (state, listed)
         });
-        let mut state = state?;
+        let state = state?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<Job> = Vec::new();
         let mut unchanged = 0;
@@ -1199,14 +1201,15 @@ impl SweepPlanner<'_> {
             .into_iter()
             .map(|(r, prov)| (live::as_indexed(r, &state.metadata, &aliases), prov))
             .collect();
-        for (r, prov) in &candidates {
+        let judged = state.judge(&candidates, |r| rebuild && !rebuilt.contains(&r.session_selector()));
+        let mut left_alone = 0;
+        for ((r, _), (fts_fresh, job, left)) in candidates.iter().zip(judged) {
             seen.insert(r.session_selector());
-            let (fts_fresh, job) = state.job(r, prov, rebuild && !rebuilt.contains(&r.session_selector()));
             unchanged += usize::from(fts_fresh);
             jobs.extend(job);
+            left_alone += usize::from(left.is_some());
+            unreadable.extend(left);
         }
-        let left_alone = state.left_alone.len();
-        unreadable.append(&mut state.left_alone);
         let mut missing = if prune_missing {
             state
                 .existing
@@ -1290,10 +1293,10 @@ struct PlanState {
     affordances: cv_core::catalog::AffordanceTable,
     dependencies: cv_core::source::Table<InIndex>,
     unread: Unread,
-    /// The sessions `unread` kept from being planned.
-    left_alone: Vec<Unreadable>,
-    probe: cv_core::source::Probe,
 }
+
+/// [`PlanState::job`] of one candidate, and why it is left alone if it is.
+type Verdict = (bool, Option<Job>, Option<Unreadable>);
 
 impl PlanState {
     fn load(dir: &Path, index: &Index, f: &Fields) -> Result<Self> {
@@ -1319,15 +1322,44 @@ impl PlanState {
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
                 dependencies,
                 unread: Unread::load(dir),
-                left_alone: Vec::new(),
-                probe: cv_core::source::Probe::default(),
             })
         })
     }
 
+    /// Every candidate's verdict, in their order, from as many workers as a sweep reads with.
+    fn judge(
+        &self,
+        candidates: &[(Cow<'_, cv_core::SessionRef>, &cv_core::events::Provenance)],
+        force: impl Fn(&cv_core::SessionRef) -> bool + Sync,
+    ) -> Vec<Verdict> {
+        let shares = worker_shares(candidates, available_workers());
+        let judged = cv_core::of_every(shares, |share| {
+            let (mut probe, mut left_alone) = (cv_core::source::Probe::default(), Vec::new());
+            share
+                .into_iter()
+                .map(|at| {
+                    let (r, prov) = &candidates[at];
+                    let (fresh, job) = self.job(&mut probe, &mut left_alone, r, prov, force(r));
+                    (at, (fresh, job, left_alone.pop()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut judged: Vec<_> = judged.into_iter().flatten().collect();
+        judged.sort_unstable_by_key(|(at, _)| *at);
+        judged.into_iter().map(|(_, verdict)| verdict).collect()
+    }
+
     /// Whether `r`'s docs are fresh, and the job reading it, unless it is unchanged on every
-    /// axis or no adapter reads its harness.
-    fn job(&mut self, r: &cv_core::SessionRef, prov: &cv_core::events::Provenance, force: bool) -> (bool, Option<Job>) {
+    /// axis or no adapter reads its harness. A session `unread` keeps from being planned is
+    /// named in `left_alone`.
+    fn job(
+        &self,
+        probe: &mut cv_core::source::Probe,
+        left_alone: &mut Vec<Unreadable>,
+        r: &cv_core::SessionRef,
+        prov: &cv_core::events::Provenance,
+        force: bool,
+    ) -> (bool, Option<Job>) {
         let Self {
             existing,
             metadata,
@@ -1335,8 +1367,6 @@ impl PlanState {
             affordances,
             dependencies,
             unread,
-            left_alone,
-            probe,
         } = self;
         let source = probe.snapshot_with_rows(r);
         let Freshness {
@@ -1390,6 +1420,39 @@ impl PlanState {
             (is_pack || cv_core::harness::for_harness(r.harness).is_some()).then_some(job),
         )
     }
+}
+
+/// Which of `workers` judges each candidate, in candidate order. The sessions of one shared store,
+/// else a session and its sub-agents, go to one worker: its probe then looks at what they share
+/// once and certifies a store once. Each group goes to the worker with the fewest so far.
+fn worker_shares(
+    candidates: &[(Cow<'_, cv_core::SessionRef>, &cv_core::events::Provenance)],
+    workers: usize,
+) -> Vec<Vec<usize>> {
+    let mut probe = cv_core::source::Probe::default();
+    let mut group_of: HashMap<(cv_core::Harness, Cow<'_, Path>), usize> = HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (at, (r, prov)) in candidates.iter().enumerate() {
+        let shared = probe.rows_store(r).map_or_else(
+            || Cow::Borrowed(Path::new(prov.parent_id.as_ref().unwrap_or(&r.id))),
+            Cow::Owned,
+        );
+        let group = *group_of.entry((r.harness, shared)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(at);
+    }
+    let mut shares = vec![Vec::new(); workers.clamp(1, groups.len().max(1))];
+    for group in groups {
+        if let Some(share) = shares.iter_mut().min_by_key(|share| share.len()) {
+            share.extend(group);
+        }
+    }
+    for share in &mut shares {
+        share.sort_unstable();
+    }
+    shares
 }
 
 /// Whether a session's FTS docs are current, as both the sweep and a search's live read judge it.
@@ -10953,6 +11016,95 @@ mod tests {
         drop(writer);
         let swept = sweep(&dir, refs, false).unwrap();
         assert_eq!((swept.changed, swept.removed), (1, 1));
+    }
+
+    /// The plan is one plan however many workers judge it: the same jobs in the same order, and
+    /// the same of everything else.
+    #[test]
+    fn a_plan_is_the_same_from_one_worker_and_from_four() {
+        let home = IsolatedHome::new();
+        let (dir, sdir) = (tmpdir(), tmpdir());
+        let db = sdir.join("state.db");
+        let store = rusqlite::Connection::open(&db).unwrap();
+        store.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE sessions(id TEXT PRIMARY KEY,source TEXT NOT NULL,model TEXT,started_at REAL NOT NULL,ended_at REAL,message_count INTEGER DEFAULT 0,title TEXT);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT,tool_call_id TEXT,tool_calls TEXT,tool_name TEXT,timestamp REAL NOT NULL);
+            CREATE INDEX idx_messages_session_id ON messages(session_id, id);
+            INSERT INTO sessions(id,source,started_at) VALUES('a','cli',1000),('b','cli',1000),('c','cli',1000);
+            INSERT INTO messages(session_id,role,content,timestamp) VALUES('a','user','zqalpha',1001),('b','user','zqbravo',1001),('c','user','zqcharlie',1001);").unwrap();
+        let claude = |id: &str| sref(id, id, write_claude(&sdir, id, &format!("zqplan {id}")));
+        let mut refs: Vec<_> = ["fresh", "grown", "gone", "parent", "other"].map(claude).into();
+        let parent = refs[3].path.to_string_lossy().into_owned();
+        let other = refs[4].path.to_string_lossy().into_owned();
+        for n in 0..3 {
+            write_subagent(&parent, &format!("child{n}"), "zqchild");
+        }
+        write_subagent(&other, "cousin", "zqcousin");
+        refs.extend(["a", "b", "c"].map(|id| cv_core::SessionRef {
+            harness: cv_core::Harness::Hermes,
+            path: db.clone(),
+            ..sref(id, id, "unused".into())
+        }));
+        sweep(&dir, refs.clone(), false).unwrap();
+
+        refs.remove(2);
+        append(&refs[1].path.to_string_lossy(), "zqmore");
+        write_subagent(&parent, "child1", "zqchild which has grown");
+        write_subagent(&parent, "child9", "zqchild new");
+        store
+            .execute(
+                "INSERT INTO messages(session_id,role,content,timestamp) VALUES('b','user','zqlate',1002)",
+                [],
+            )
+            .unwrap();
+        refs.extend(["new", "bad", "worse"].map(claude));
+        let faults = refs[refs.len() - 2..]
+            .iter()
+            .map(|r| {
+                let at = sig(cv_core::source::FileId::at(&r.path));
+                let why = Unreadable {
+                    id: r.id.clone(),
+                    harness: "claude".into(),
+                    reason: format!("zqfault of {}", r.id),
+                };
+                (r.session_selector(), Fault { at, why })
+            })
+            .collect();
+        Unread::load(&dir).update(&dir, &HashSet::new(), faults);
+
+        let (index, f) = open_or_create(&dir).unwrap();
+        let planned = |workers: &str| {
+            home._scope.set(cv_core::THREADS_VAR, workers);
+            let plan = SweepPlanner {
+                index: &index,
+                f: &f,
+                dir: &dir,
+                refs: &refs,
+                rebuild: false,
+                rebuilt: &HashSet::new(),
+                prune_missing: true,
+                background: false,
+            }
+            .plan()
+            .unwrap();
+            let jobs: Vec<String> = plan
+                .jobs
+                .iter()
+                .map(|j| {
+                    let read = (j.mtime, j.size, j.fts, j.events, j.existing, j.grew);
+                    format!("{:?}", (&j.r, read, &j.source, j.dependencies_fresh, &j.prov))
+                })
+                .collect();
+            let mut missing = plan.missing;
+            missing.sort();
+            let unreadable = format!("{:?}", plan.unreadable.iter().map(|u| &u.reason).collect::<Vec<_>>());
+            let absent = format!("{:?}", plan.absent);
+            (jobs, plan.unchanged, missing, absent, unreadable, plan.left_alone)
+        };
+        let one = planned("1");
+        assert!(one.0.len() >= 5 && one.1 >= 5, "{one:#?}");
+        assert_eq!((one.2.len(), one.5), (1, 2), "{one:#?}");
+        assert_eq!(planned("4"), one);
     }
 
     #[test]
