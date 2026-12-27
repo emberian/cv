@@ -819,6 +819,17 @@ pub fn subagent_tree_lossy_of(r: &SessionRef, demand: SubagentDemand) -> (Vec<Ag
     harness::rootless(r.harness).map_or_else(|| (Vec::new(), Vec::new()), |a| a.forest_lossy(r, demand))
 }
 
+/// `f` of every session, in their order: split among the workers, which share one connection to the
+/// scan cache. For a caller that lists the sub-agents of the whole catalog.
+pub fn of_every_session<T: Send>(refs: &[SessionRef], f: impl Fn(&SessionRef) -> T + Sync + Send) -> Vec<T> {
+    let mut found = discover_cache::read::Context::current().run(|| {
+        let numbered = refs.iter().enumerate().collect();
+        par_discovery_filter_map(numbered, |(at, r): (usize, &SessionRef)| Some((at, f(r))))
+    });
+    found.sort_unstable_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, of)| of).collect()
+}
+
 /// The full sub-agent **forest** a session spawned: directly-spawned (`Agent`/`Task`) sub-agents
 /// *and* `Workflow` sub-agents (which live a tier deeper), each enriched with its `*.meta.json`
 /// sidecar (agent type / task description / spawning tool_use) and, for workflow agents, the

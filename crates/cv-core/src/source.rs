@@ -289,6 +289,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn sample(&mut self) {
+        self.prefix = self.state.and_then(|state| {
+            let file = std::fs::File::open(&self.path).ok()?;
+            Prefix::of(&file, state.len)
+        });
+    }
+
     /// Still as recorded, or (an append-only entry) strictly grown, or a growing directory.
     fn holds(&self, probe: &mut Probe) -> bool {
         let now = probe.entry(&self.path);
@@ -597,15 +604,21 @@ impl ReadSet {
         if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(path) {
             match Probe::default().entry(slot.key()) {
                 Some(mut entry) => {
-                    if let Some(state) = entry.state.filter(|_| appendable) {
-                        entry.prefix = std::fs::File::open(&entry.path)
-                            .ok()
-                            .and_then(|file| Prefix::of(&file, state.len));
+                    if appendable {
+                        entry.sample();
                     }
                     slot.insert(entry);
                 }
                 None => self.known = false,
             }
+        }
+    }
+
+    /// Keep the [`Prefix`] of an appendable primary recorded without one: a caller that may need
+    /// no pass at all takes it only before the pass it guards.
+    pub(crate) fn sample(&mut self, path: &Path) {
+        if let Some(entry) = absolute(path).and_then(|path| self.entries.get_mut(&path)) {
+            entry.sample();
         }
     }
 

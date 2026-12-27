@@ -179,6 +179,9 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- `cv index` reads a conversation's history once for all its Antigravity sub-agents, and keeps their spawn calls past 1,000 sub-agents.
+- `cv index` no longer searches an unchanged Antigravity parent database for spawn calls on every pass.
+- `cv index` and `search` list Antigravity sub-agents from the scan cache, over the workers, instead of opening every one's database and transcript each time. Their turn counts show in `cv show --tree`.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 

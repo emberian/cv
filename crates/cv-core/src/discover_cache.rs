@@ -370,9 +370,9 @@ fn cached_scan_captured<E, F>(
 where
     F: FnOnce(Option<&crate::stream::Checkpoint>) -> Result<(Vec<SessionRef>, Option<ScanContinuation>), E>,
 {
-    // One capture decides freshness: the path's full identity, inside the read set (with its
-    // prefix sample when it may grow under a continuation). Its `(mtime, size)` only keys rows.
-    reads.record_as(path, version.is_some());
+    // One capture decides freshness: the path's full identity, inside the read set. Its
+    // `(mtime, size)` only keys rows.
+    reads.record(path);
     #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
     let Some(key @ (_, size)) = reads.signature(path) else {
         return Ok(scan(None)?.0);
@@ -423,6 +423,11 @@ where
     });
     if let Some(prior) = &prior {
         reads.merge(&prior.dependencies);
+    }
+    // A primary that may grow under a continuation is sampled before the scan reads it; a hit
+    // above opens no transcript.
+    if version.is_some() {
+        reads.sample(path);
     }
     // The scan itself, against a resumed checkpoint when one was admitted.
     let (refs, mut continuation) = scan(prior.as_ref().map(|prior| &prior.checkpoint))?;
