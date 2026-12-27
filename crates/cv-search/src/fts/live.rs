@@ -606,6 +606,7 @@ fn plan(indexed: Option<Indexed<'_>>, refs: &[cv_core::SessionRef], suffix: &mut
             fts: true,
             events: false,
             existing: existing.contains_key(&r.session_selector()),
+            anew: false,
             grew: existing
                 .get(&r.session_selector())
                 .is_some_and(|&(_, old)| old > 0 && fresh.size > old),
