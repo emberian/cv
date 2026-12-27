@@ -1150,13 +1150,23 @@ impl SweepPlanner<'_> {
             background,
             ..
         } = *self;
-        let mut state = PlanState::load(dir, index, f)?;
+        // Both only read, so the sub-agents are listed while the tables are loaded. The load stays
+        // on this thread: a pass that plans again then reuses the memory of its last plan.
+        let sources = cv_core::source::read_scope();
+        let (state, listed) = std::thread::scope(|scope| {
+            let sources = &sources;
+            let list = scope.spawn(cv_core::env::carry(move || sources.run(|| forest(refs))));
+            let state = PlanState::load(dir, index, f);
+            let listed = list.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (state, listed)
+        });
+        let mut state = state?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut jobs: Vec<Job> = Vec::new();
         let mut unchanged = 0;
         // Seal owned folded entries before taking pointers into them. Top-level metadata
         // and provenance stay borrowed until a real Job needs ownership.
-        let (folded_candidates, unlisted) = forest(refs);
+        let (folded_candidates, unlisted) = listed;
         let mut unreadable: Vec<Unreadable> = Vec::new();
         let mut unreadable_seen: HashSet<(cv_core::Harness, PathBuf)> = HashSet::new();
         // A session whose agents could not be listed names itself: none of them is known to be gone.
@@ -1287,23 +1297,31 @@ struct PlanState {
 
 impl PlanState {
     fn load(dir: &Path, index: &Index, f: &Fields) -> Result<Self> {
-        let IndexedMetadata {
-            sigs: existing,
-            metadata,
-            records: dependencies,
-            ..
-        } = read_indexed_metadata(index, f, true)
-            .context("reading prior index metadata (use cv index --rebuild to replace corrupt metadata)")?;
-        Ok(Self {
-            existing,
-            metadata,
-            // One query each for the event skip-table and the affordance counts `has:<kind>` reads.
-            event_sync: cv_core::events::SyncTable::load(),
-            affordances: cv_core::catalog::AffordanceTable::load(),
-            dependencies,
-            unread: Unread::load(dir),
-            left_alone: Vec::new(),
-            probe: cv_core::source::Probe::default(),
+        // The longest read, the event skip-table's, goes beside the other two: the index's
+        // documents, then the affordance counts `has:<kind>` reads. Each query has a connection
+        // of its own and each record is checked against its source by itself, so they need no
+        // common snapshot.
+        std::thread::scope(|scope| {
+            let event_sync = scope.spawn(cv_core::env::carry(cv_core::events::SyncTable::load));
+            let IndexedMetadata {
+                sigs: existing,
+                metadata,
+                records: dependencies,
+                ..
+            } = read_indexed_metadata(index, f, true)
+                .context("reading prior index metadata (use cv index --rebuild to replace corrupt metadata)")?;
+            Ok(Self {
+                existing,
+                metadata,
+                affordances: cv_core::catalog::AffordanceTable::load(),
+                event_sync: event_sync
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                dependencies,
+                unread: Unread::load(dir),
+                left_alone: Vec::new(),
+                probe: cv_core::source::Probe::default(),
+            })
         })
     }
 
@@ -2915,7 +2933,7 @@ fn read_indexed_metadata_from(
     let mut out = HashMap::new();
     let mut folded = HashSet::new();
     let mut metadata: HashMap<String, DiscoveryMetadata> = HashMap::new();
-    let mut records: Vec<(String, String)> = Vec::new();
+    let mut records = cv_core::source::Table::<InIndex>::default();
     let metas = searcher
         .search(&kind_query(f, KIND_META), &DocSetCollector)
         .context("listing meta docs")?;
@@ -2949,16 +2967,13 @@ fn read_indexed_metadata_from(
                 metadata.insert(id.clone(), stamp);
             }
             if let Some(record) = doc.get_first(f.record).and_then(|v| v.as_str()) {
-                records.push((id.clone(), record.to_owned()));
+                if let Some(metadata) = metadata.get(&id) {
+                    records.keep(&metadata.session, record.as_bytes());
+                }
             }
         }
         out.insert(id, (mt, sz));
     }
-    let records = cv_core::source::Table::of(
-        records
-            .iter()
-            .filter_map(|(id, record)| Some((&metadata.get(id)?.session, record.as_bytes()))),
-    );
     Ok(IndexedMetadata {
         sigs: out,
         folded,
