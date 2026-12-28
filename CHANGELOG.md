@@ -22,6 +22,8 @@
 - `cv serve` resumes lane task enrichment from saved task checkpoints.
 - Offline bus appends check for duplicate operations without scanning the queue.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
+- `cv index` skips rereading Claude forks when an already eligible neighbour only gets a later timestamp.
+- `cv index` keeps which Claude transcript holds a copied compaction boundary, instead of rereading neighbouring transcripts on every pass.
 - `cv serve` adds `/bus` and `/api/bus` (live overview, locks, asks, feed, `web:<who>` writes), and Antigravity discovery includes `tokeman` `agy-homes`.
 - `cv search`, `cv pack` and `GET /api/search` show a session and its sub-agents as one hit, the best; `more_agents` counts others, `--all` lists each.
 - A transcript whose opening has a non-ASCII character right before `name:` no longer stops `cv index` or a search that shows it.
@@ -179,6 +181,7 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- A search of a live transcript for the point where a fork left it keeps its answer when the transcript grows during the search. In a transcript of several GB each pass searched all of it again.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
