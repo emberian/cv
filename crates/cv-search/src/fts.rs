@@ -1766,7 +1766,8 @@ fn job_pass(
     #[cfg(test)]
     let callbacks = measured.callbacks;
     let events = if job.events {
-        Some((first, events.into_spool()?))
+        let events = events.into_spool()?;
+        Some((first, cv_core::events::fetch_pages(&job.r, first, events)?))
     } else {
         None
     };
