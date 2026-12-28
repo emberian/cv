@@ -3655,7 +3655,8 @@ mod tests {
         assert!(root.join("state.db").exists());
         let rows = read_ledger();
         assert_eq!(rows.len(), 2);
-        assert!(std::sync::Arc::ptr_eq(&rows, &read_ledger()));
+        // Unchanged reads share one snapshot. A lane another test records in between ends it, in any home.
+        assert!((0..1000).any(|_| std::sync::Arc::ptr_eq(&read_ledger(), &read_ledger())));
         assert_eq!(rows[0].event, LaneEventKind::Start);
         assert_eq!(rows[1].event, LaneEventKind::Stop);
         assert_eq!(rows[1].last_text.as_deref(), Some("finished"));

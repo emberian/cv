@@ -1150,6 +1150,22 @@ pub(crate) fn test_world(tag: &str) -> cv_testkit::InProcess<env::Isolated> {
     cv_testkit::World::in_process(tag, env::Env::enter_isolated)
 }
 
+/// What opening a store in `dir` and one durable commit take there now: the measure for a limit on
+/// a call that commits.
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) fn test_bare_commit(dir: &std::path::Path) -> std::time::Duration {
+    let started = std::time::Instant::now();
+    rusqlite::Connection::open(dir.join("bare.db"))
+        .unwrap()
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
+             CREATE TABLE IF NOT EXISTS bare(n INTEGER);
+             BEGIN IMMEDIATE; INSERT INTO bare VALUES (1); COMMIT;",
+        )
+        .unwrap();
+    started.elapsed()
+}
+
 /// Bounded text projections for API and search consumers.
 pub mod projection;
 
