@@ -1852,20 +1852,27 @@ fn input_limits(name: HookName) -> (std::time::Duration, usize) {
 
 #[cfg(unix)]
 fn read_frame(wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
+    read_frame_from(libc::STDIN_FILENO, wait, cap)
+}
+
+/// The frame on `input`. `wait` bounds the waiting for bytes, not the reading of those already
+/// there: a process the machine held up for longer than that still hears its call.
+#[cfg(unix)]
+fn read_frame_from(input: libc::c_int, wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
     use std::time::Instant;
     let deadline = Instant::now() + wait;
     let mut fd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
+        fd: input,
         events: libc::POLLIN,
         revents: 0,
     };
     // stdin can share its open-file description with the parent. Restore its
     // flags on every exit, including malformed input and deadline expiry.
-    struct RestoreFlags(i32);
+    struct RestoreFlags(libc::c_int, i32);
     impl Drop for RestoreFlags {
         fn drop(&mut self) {
             unsafe {
-                libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, self.0);
+                libc::fcntl(self.0, libc::F_SETFL, self.1);
             }
         }
     }
@@ -1873,12 +1880,14 @@ fn read_frame(wait: std::time::Duration, cap: usize) -> Option<Vec<u8>> {
     if flags < 0 || unsafe { libc::fcntl(fd.fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return None;
     }
-    let _restore = RestoreFlags(flags);
+    let _restore = RestoreFlags(input, flags);
     let mut raw = Vec::new();
     let mut chunk = [0; 8192];
     loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        let ready = unsafe { libc::poll(&mut fd, 1, left.as_millis() as i32 + 1) };
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .map_or(0, |left| left.as_millis() as i32 + 1);
+        let ready = unsafe { libc::poll(&mut fd, 1, left) };
         if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
@@ -2604,6 +2613,25 @@ fn hook_edit(ev: &Event, payload: &Value) -> Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #tooth A hook the machine held up past its whole wait still reads the call that is there, and
+    /// one whose writer never finishes gives up.
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_already_there_is_read_after_the_wait_is_over() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (input, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"{\"session_id\":\"s\"}").unwrap();
+        let read = |cap| read_frame_from(input.as_raw_fd(), std::time::Duration::ZERO, cap);
+        assert_eq!(read(64), None, "the writer is still there");
+        writer.write_all(b"{}").unwrap();
+        drop(writer);
+        assert_eq!(read(64).as_deref(), Some(&b"{}"[..]));
+        let (input, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[b' '; 65]).unwrap();
+        assert_eq!(read_frame_from(input.as_raw_fd(), std::time::Duration::ZERO, 64), None);
+    }
 
     /// The hashes Codex 0.162.1's `hooks/list` reported for cv's six entries as `with_ours` writes
     /// them (recorded 2026-10-19 in an isolated `CODEX_HOME`; the binary path is part of the hash).
