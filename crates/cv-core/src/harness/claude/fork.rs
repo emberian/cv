@@ -60,6 +60,8 @@ thread_local! {
     static HEAD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Bytes this thread searched siblings for a boundary over.
     static SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What happens to the file while the next search reads it.
+    static DURING_SEARCH: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`read_head`], kept while the file stats as it did when it was read. Fork inference reads the
@@ -242,7 +244,14 @@ fn holds(path: &Path, needle: &str) -> bool {
             None => return false,
         },
     };
-    if let Some(over) = over.filter(|_| FileId::at(path) == Some(state)) {
+    #[cfg(test)]
+    if let Some(write) = DURING_SEARCH.take() {
+        write(path);
+    }
+    // A live sibling is written to while it is searched, for tens of seconds when it is large. What
+    // was searched is still its first bytes, and the next search goes on from there.
+    let kept = |over: &Prefix| FileId::at(path).is_some_and(|now| state.grew_into(over, &now, path));
+    if let Some(over) = over.filter(kept) {
         remember(
             path,
             Mark {
@@ -660,6 +669,29 @@ mod tests {
             tail <= size(&other) - old + "the-mark".len(),
             "only the append is searched: {tail}"
         );
+        // Written to while it is searched, as a live sibling is: the bytes searched stay searched.
+        let old = size(&other);
+        fs::write(&other, fs::read_to_string(&other).unwrap().replace("x398", "z398")).unwrap();
+        let append = |p: &Path| {
+            let mut f = fs::OpenOptions::new().append(true).open(p).unwrap();
+            std::io::Write::write_all(&mut f, b"{\"type\":\"user\"}\n").unwrap();
+        };
+        DURING_SEARCH.set(Some(append));
+        assert!(ask() >= old);
+        let tail = ask();
+        assert!(
+            tail <= size(&other) - old + "the-mark".len(),
+            "only what came during the search is searched: {tail}"
+        );
+        // Rewritten while it is searched, it is searched again.
+        fs::write(&other, fs::read_to_string(&other).unwrap().replace("x397", "z397")).unwrap();
+        DURING_SEARCH.set(Some(|p| {
+            fs::write(p, fs::read_to_string(p).unwrap().replace("x399", "w399")).unwrap();
+        }));
+        assert!(ask() >= old);
+        assert!(ask() >= old, "a file rewritten during its search has no answer");
+        fs::write(&other, fs::read_to_string(&other).unwrap().replace("w399", "x399")).unwrap();
+        ask();
         // A rewrite of the searched bytes forgets the answer.
         fs::write(&other, fs::read_to_string(&other).unwrap().replace("x399", "y399")).unwrap();
         assert!(ask() >= old, "a rewritten sibling is searched whole");

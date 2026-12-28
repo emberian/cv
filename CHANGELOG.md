@@ -162,6 +162,7 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- A search of a live transcript for the point where a fork left it keeps its answer when the transcript grows during the search. In a transcript of several GB each pass searched all of it again.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
