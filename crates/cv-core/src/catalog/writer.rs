@@ -19,7 +19,15 @@ impl Writer {
         }
         #[cfg(feature = "sqlite")]
         {
-            crate::events::writer_connection().map(|conn| Self { conn })
+            let conn = crate::events::writer_connection()?;
+            // A sweep commits several times for each session. In WAL mode NORMAL waits for the disk
+            // at a checkpoint only, and a power cut can lose the last commits, never the order of
+            // them: what is lost is read again. Fewer, larger checkpoints write a page that many
+            // sessions touch once.
+            if let Err(error) = conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=16384;") {
+                crate::env::warn_once("catalog writer settings", &error);
+            }
+            Some(Self { conn })
         }
         #[cfg(not(feature = "sqlite"))]
         {
