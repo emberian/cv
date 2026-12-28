@@ -1460,36 +1460,52 @@ fn frozen_snapshots_are_committed_states_under_commit_and_checkpoint_churn() {
              CREATE TABLE right_side(n INTEGER PRIMARY KEY, pad BLOB);",
         )
         .unwrap();
+    let writer = store.open_writable().unwrap();
+    // Durability is not under test; fast commits race the copies harder.
+    writer.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+    let commit = |writer: &rusqlite::Connection, n: i64| {
+        // Several pages per commit, so a torn copy would show as a mismatch.
+        writer
+            .execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO left_side VALUES ({n}, randomblob(6000));
+                 DELETE FROM left_side WHERE n <= {n} - {WINDOW};
+                 INSERT INTO right_side VALUES ({n}, randomblob(6000));
+                 DELETE FROM right_side WHERE n <= {n} - {WINDOW};
+                 COMMIT;"
+            ))
+            .unwrap();
+    };
+    (1..=WINDOW).for_each(|n| commit(&writer, n));
+    // What one open takes here with nobody writing. The writer leaves that much time after each
+    // restart of the log: where eleven commits are faster than one copy, every retry would lose.
+    let quiet = {
+        let _frozen = crate::env::Env::from_vars([("CV_FROZEN", "1")]).enter();
+        let started = std::time::Instant::now();
+        drop(store.open_readonly().unwrap());
+        started.elapsed()
+    };
     let stop = AtomicBool::new(false);
     let (mut opened, mut refused, mut newest) = (0usize, 0usize, 0i64);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let writer = store.open_writable().unwrap();
-            // Durability is not under test; fast commits race the copies harder.
-            writer.execute_batch("PRAGMA synchronous = OFF;").unwrap();
-            let mut n = 0i64;
+        let stop = &stop;
+        scope.spawn(move || {
+            let mut n = WINDOW;
             while !stop.load(Ordering::Relaxed) {
                 n += 1;
-                // Several pages per commit, so a torn copy would show as a mismatch.
-                writer
-                    .execute_batch(&format!(
-                        "BEGIN IMMEDIATE;
-                         INSERT INTO left_side VALUES ({n}, randomblob(6000));
-                         DELETE FROM left_side WHERE n <= {n} - {WINDOW};
-                         INSERT INTO right_side VALUES ({n}, randomblob(6000));
-                         DELETE FROM right_side WHERE n <= {n} - {WINDOW};
-                         COMMIT;"
-                    ))
-                    .unwrap();
+                commit(&writer, n);
                 match n % 11 {
-                    0 => writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap(),
+                    0 => {
+                        writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+                        std::thread::sleep(quiet);
+                    }
                     5 => writer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap(),
                     _ => {}
                 }
             }
         });
         // A failed assertion must still stop the writer, or the scope never joins.
-        let _stop = StopOnDrop(&stop);
+        let _stop = StopOnDrop(stop);
         let _frozen = crate::env::Env::from_vars([("CV_FROZEN", "1")]).enter();
         for round in 0..200u32 {
             let conn = match store.open_readonly() {
