@@ -1128,6 +1128,117 @@ mod db {
         Ok(tx)
     }
 
+    /// A session's rows, in the order they were written.
+    const STORED: &str = "SELECT e.rowid,e.msg_idx,e.ts,e.kind,e.tool,t.target,e.detail,e.hunk_hashes
+             FROM events e LEFT JOIN event_targets t ON t.id=e.target_id WHERE e.session=?1 ORDER BY e.rowid";
+
+    /// The last row of `session` that stays, and its message. Its rows are inserted in message
+    /// order, so those before `from` are the first ones. A session read whole again takes from
+    /// `events` each one its rows hold already, up to the first that differs: a row costs a random
+    /// page in the index of targets each time it is deleted and written.
+    fn unchanged_rows(
+        tx: &Connection,
+        session: i64,
+        from: usize,
+        events: &mut std::iter::Peekable<impl Iterator<Item = Result<Event>>>,
+    ) -> Result<(i64, Option<usize>)> {
+        use rusqlite::OptionalExtension as _;
+        if from > 0 {
+            let last = tx
+                .prepare_cached("SELECT rowid FROM events WHERE session=?1 AND msg_idx<?2 ORDER BY rowid DESC LIMIT 1")?
+                .query_row(params![session, from as i64], |row| row.get(0))
+                .optional()?;
+            return Ok((last.unwrap_or(i64::MIN), None));
+        }
+        let mut kept = (i64::MIN, None);
+        let mut stored = tx.prepare_cached(STORED)?;
+        let mut stored = stored.query([session])?;
+        while let Some(row) = stored.next()? {
+            match events.peek() {
+                Some(Ok(e)) if kept.1.is_none_or(|last| last <= e.msg_idx) && holds(row, e)? => {
+                    kept = (row.get(0)?, Some(e.msg_idx));
+                }
+                _ => break,
+            }
+            events.next();
+        }
+        Ok(kept)
+    }
+
+    /// Whether a row of [`STORED`] is the one `e` would be written as.
+    fn holds(row: &rusqlite::Row, e: &Event) -> rusqlite::Result<bool> {
+        Ok(row.get::<_, i64>(1)? == e.msg_idx as i64
+            && row.get::<_, Option<i64>>(2)? == e.ts
+            && row.get_ref(3)?.as_str()? == e.kind
+            && row.get_ref(4)?.as_str_or_null()? == e.tool.as_deref()
+            && row.get_ref(5)?.as_str_or_null()? == e.target.as_deref()
+            && row.get_ref(6)?.as_str_or_null()? == e.detail.as_deref()
+            && row.get_ref(7)?.as_blob_or_null()? == encode_hunk_hashes(&e.hunk_hashes).as_deref())
+    }
+
+    #[cfg(test)]
+    thread_local!(pub(super) static FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    /// Read, on the thread that read the session, the catalog pages that recording `events` will
+    /// touch. Each new target costs a random page in three indexes, and in a catalog that is not in
+    /// memory the one writer waits for them one at a time while every reader waits for it. Nothing
+    /// is kept but the system's copy of the pages, so a failure here costs only that time.
+    pub fn fetch_pages(r: &SessionRef, from: usize, events: EventSpool) -> Result<EventSpool> {
+        if events.is_empty() || crate::env::frozen() {
+            return Ok(events);
+        }
+        let Some(conn) = open() else { return Ok(events) };
+        let session = conn.query_row(
+            "SELECT id FROM event_sessions WHERE selector=?1",
+            params![r.session_selector()],
+            |row| row.get::<_, i64>(0),
+        );
+        let (Ok(mut stored), Ok(mut known), Ok(mut last), Ok(mut place)) = (
+            conn.prepare(STORED),
+            conn.prepare("SELECT id FROM event_targets WHERE target=?1"),
+            conn.prepare("SELECT max(rowid) FROM events WHERE target_id=?1"),
+            conn.prepare("SELECT 1 FROM event_targets WHERE rev_target=?1 COLLATE NOCASE LIMIT 1"),
+        ) else {
+            return Ok(events);
+        };
+        // The rows a session read whole has already stay up to the first that differs.
+        let mut stored = match session {
+            Ok(session) if from == 0 => stored.query([session]).ok(),
+            _ => None,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut fetch = |e: &Event| -> rusqlite::Result<()> {
+            if let Some(rows) = &mut stored {
+                match rows.next()? {
+                    Some(row) if holds(row, e)? => return Ok(()),
+                    _ => stored = None,
+                }
+            }
+            let Some(target) = e.target.as_deref().filter(|target| !seen.contains(*target)) else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            FETCHED.set(FETCHED.get() + 1);
+            use rusqlite::OptionalExtension as _;
+            match known.query_row([target], |row| row.get::<_, i64>(0)).optional()? {
+                Some(id) => last.query_row([id], |_| Ok(()))?,
+                None => {
+                    place.exists([reverse_chars(target)])?;
+                }
+            }
+            if seen.len() >= 4096 {
+                seen.clear();
+            }
+            seen.insert(target.to_owned());
+            Ok(())
+        };
+        let mut failed = false;
+        events.tee(|e| {
+            failed = failed || fetch(e).is_err();
+            Ok(())
+        })
+    }
+
     fn record_from_in(
         conn: &mut Connection,
         r: &SessionRef,
@@ -1154,9 +1265,11 @@ mod db {
             params![selector],
             |row| row.get::<_, i64>(0),
         )?;
+        let mut events = events.into_iter().peekable();
+        let (kept, mut previous) = unchanged_rows(&tx, session, from, &mut events)?;
         tx.execute(
-            "DELETE FROM events WHERE session=?1 AND msg_idx>=?2",
-            params![session, from as i64],
+            "DELETE FROM events WHERE session=?1 AND rowid>?2",
+            params![session, kept],
         )?;
         {
             let mut intern =
@@ -1167,7 +1280,6 @@ mod db {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             )?;
             let mut targets: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-            let mut previous = None;
             for e in events {
                 let e = e?;
                 if e.msg_idx < from || previous.is_some_and(|idx| e.msg_idx < idx) {
@@ -1880,9 +1992,9 @@ mod db {
 
 #[cfg(feature = "sqlite")]
 pub use db::{
-    catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, fetch_pages,
+    ingest_all, ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 /// No-op fallbacks without sqlite: extraction still works (the sink is pure), persistence and
@@ -2000,6 +2112,9 @@ mod db_stub {
             false
         }
     }
+    pub fn fetch_pages(_r: &SessionRef, _from: usize, events: EventSpool) -> Result<EventSpool> {
+        Ok(events)
+    }
     pub fn record_spooled_with_source(
         _r: &SessionRef,
         _from: usize,
@@ -2042,9 +2157,9 @@ mod db_stub {
 }
 #[cfg(not(feature = "sqlite"))]
 pub use db_stub::{
-    catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, ingest_all,
-    ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing, sessions_touching,
-    SyncTable,
+    catalog_has_events, edit_hunks_for, edits_touching_file, edits_with_hunks_touching_file, events_for, fetch_pages,
+    ingest_all, ingest_ref, ingest_subagent, needs_ingest, record_spooled_with_source, sessions_editing,
+    sessions_touching, SyncTable,
 };
 
 #[cfg(test)]
@@ -2983,6 +3098,132 @@ await tools.view_image({ path: "docs/arch.png" });
                 db::collect_sources(parents.into_iter().rev().collect(), true).unwrap()
             )
         );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_session_read_again_writes_its_events_from_the_first_that_differs() {
+        let world = crate::test_world("events-kept-rows");
+        let path = world.cv_home.join("grown.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let r = SessionRef::new("grown", crate::Harness::Claude, &path);
+        let other = SessionRef::new("other", crate::Harness::Claude, &path);
+        let edit = |i: usize| Event {
+            msg_idx: i,
+            ts: Some(i as i64),
+            kind: "file_edit",
+            tool: Some("Edit".into()),
+            target: Some(format!("/work/{}.rs", i % 3)),
+            detail: None,
+            call: true,
+            hunk_hashes: vec![i as u64],
+        };
+        let failed = |i: usize, detail: &str| Event {
+            kind: "error",
+            tool: None,
+            target: None,
+            detail: Some(detail.into()),
+            hunk_hashes: vec![],
+            ..edit(i)
+        };
+        let publish = |r: &SessionRef, from: usize, events: &[Event]| {
+            let mut spool = EventSpool::default();
+            for e in events {
+                spool.push(e.clone()).unwrap();
+            }
+            let source = crate::source::Probe::default()
+                .snapshot(r)
+                .with_reads(&Default::default());
+            record_spooled_with_source(r, from, spool, &source, &Provenance::default()).unwrap();
+        };
+        let record = |from: usize, events: &[Event]| publish(&r, from, events);
+        let ids = || -> Vec<i64> {
+            let conn = crate::catalog::open_db().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT rowid FROM events WHERE session=1 ORDER BY rowid")
+                .unwrap();
+            let ids = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            ids
+        };
+        // What the session's rows say, whichever rows hold them.
+        type Row = (i64, String, Option<String>, Option<String>, Option<Vec<u8>>);
+        let stored = || -> Vec<Row> {
+            let conn = crate::catalog::open_db().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.msg_idx,e.kind,t.target,e.detail,e.hunk_hashes FROM events e
+                     LEFT JOIN event_targets t ON t.id=e.target_id WHERE e.session=1 ORDER BY e.rowid",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                })
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let said = |events: &[Event]| -> Vec<_> {
+            let row = |e: &Event| {
+                let hashes = encode_hunk_hashes(&e.hunk_hashes);
+                (
+                    e.msg_idx as i64,
+                    e.kind.to_string(),
+                    e.target.clone(),
+                    e.detail.clone(),
+                    hashes,
+                )
+            };
+            events.iter().map(row).collect()
+        };
+
+        // The pages fetched ahead: how many targets were looked for, and the events as they were.
+        let fetched = |from: usize, events: &[Event]| {
+            let mut spool = EventSpool::default();
+            for e in events {
+                spool.push(e.clone()).unwrap();
+            }
+            db::FETCHED.set(0);
+            let spool = fetch_pages(&r, from, spool).unwrap();
+            let after: Vec<_> = spool.into_rows().unwrap().map(Result::unwrap).collect();
+            assert_eq!(said(&after), said(events));
+            db::FETCHED.get()
+        };
+
+        let first = [edit(0), edit(1), failed(1, "one"), edit(2), edit(4)];
+        assert_eq!(fetched(0, &first), 3, "a new session's targets, each once");
+        assert_eq!(ids(), Vec::<i64>::new());
+        record(0, &first);
+        // Rows behind them, so that none written again gets its old number.
+        publish(&other, 0, &first);
+        let before = ids();
+        record(0, &first);
+        assert_eq!(ids(), before, "nothing changed, nothing is written");
+        assert_eq!(fetched(0, &first), 0);
+
+        // A step taken back and written again in the middle, and two more after it.
+        let grown = [edit(0), edit(1), failed(1, "two"), edit(2), edit(4), edit(5), edit(6)];
+        assert_eq!(fetched(0, &grown), 3, "2, 1 and 0 come after the row that differs");
+        assert_eq!(fetched(4, &grown[4..5]), 1);
+        record(0, &grown);
+        assert_eq!(ids()[..2], before[..2]);
+        assert_eq!((ids().len(), stored()), (7, said(&grown)));
+
+        // Read on from a mark: what is before it stays, whatever was after it goes.
+        let kept = ids();
+        record(4, &[edit(4), edit(7)]);
+        assert_eq!(ids()[..4], kept[..4]);
+        let resumed = [edit(0), edit(1), failed(1, "two"), edit(2), edit(4), edit(7)];
+        assert_eq!(stored(), said(&resumed));
+
+        // Shorter than it was, and then empty.
+        record(0, &resumed[..3]);
+        assert_eq!(stored(), said(&resumed[..3]));
+        record(0, &[]);
+        assert_eq!(stored(), []);
     }
 
     #[cfg(feature = "sqlite")]
