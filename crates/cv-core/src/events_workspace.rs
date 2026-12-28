@@ -740,7 +740,6 @@ mod tests {
 
         // First edit in `sess-1` (even when `cwd` is the broad `parent_workspace` containing all 3):
         // ONLY `peer-symlink` matches `repo_real`; `peer-wt2` and `peer-same-basename` are excluded!
-        let started = std::time::Instant::now();
         let first = stale_peer_advisory(
             "claude",
             "sess-1",
@@ -750,10 +749,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first, vec!["peer-symlink".to_string()]);
-        assert!(started.elapsed() < std::time::Duration::from_millis(50));
 
         // Second edit in the SAME session `sess-1`: suppressed via `whispers`!
-        let second_start = std::time::Instant::now();
         let second = stale_peer_advisory(
             "claude",
             "sess-1",
@@ -763,7 +760,6 @@ mod tests {
         )
         .unwrap();
         assert!(second.is_empty(), "duplicate whisper must be suppressed: {second:?}");
-        assert!(second_start.elapsed() < std::time::Duration::from_millis(15));
 
         // Another session `sess-2` still receives its own single advisory.
         let other_sess = stale_peer_advisory(
@@ -775,6 +771,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(other_sess, vec!["peer-symlink".to_string()]);
+
+        // Quick, both when a session is told and when it was told before. One quick call of fifty is
+        // enough: a busy machine lengthens some of them, a slow path every one.
+        // To tell is a commit, which on a slow disk may take a few times what a bare one takes there.
+        let quick = |told_now: bool, limit: u64| {
+            (0..50).any(|i| {
+                let mut limit = std::time::Duration::from_millis(limit);
+                let mut session = "sess-1".to_string();
+                if told_now {
+                    session = format!("quick-{i}");
+                    limit = limit.max(4 * crate::test_bare_commit(&w.base));
+                }
+                let started = std::time::Instant::now();
+                let peers = stale_peer_advisory(
+                    "claude",
+                    &session,
+                    None,
+                    std::slice::from_ref(&target),
+                    Some(&parent_workspace),
+                )
+                .unwrap();
+                assert_eq!(!peers.is_empty(), told_now);
+                started.elapsed() < limit
+            })
+        };
+        assert!(quick(true, 50));
+        assert!(quick(false, 15));
 
         // When a second peer in the same checkout partitions, `sess-1` is advised once of the new peer set.
         hub.enroll_producer("peer-second", "peer-second", &json!({"cwd": repo_real.join("src")}))

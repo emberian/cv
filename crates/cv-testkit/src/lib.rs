@@ -380,24 +380,20 @@ fn inherited_with(env: [(&'static str, PathBuf); 10]) -> Vars {
 }
 
 fn output_with_stdin(mut cmd: Command, text: &str) -> std::process::Output {
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("cv should spawn");
-    let mut input = child.stdin.take().unwrap();
-    // Drain both output pipes while feeding stdin: a child may emit more than a pipe
-    // holds before reading its next input byte. Early rejection may close stdin.
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(move || input.write_all(text.as_bytes()));
-        let output = child.wait_with_output().expect("cv should run");
-        let written = writer.join().expect("stdin writer should finish");
-        if let Err(error) = written {
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe,
-                "stdin write failed: {error}"
-            );
-        }
-        output
-    })
+    cmd.stdin(stdin_of(text.as_bytes())).output().expect("cv should run")
+}
+
+/// A child's stdin that holds all of `bytes` before the child starts. Through a pipe the child
+/// waits for this process to write, and an observing `cv hook` gives up on that after 8 ms, which
+/// a busy machine takes.
+pub fn stdin_of(bytes: &[u8]) -> Stdio {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("cv-stdin-{}-{n}", std::process::id()));
+    fs::write(&path, bytes).expect("stdin file");
+    let file = fs::File::open(&path).expect("stdin file");
+    let _ = fs::remove_file(&path);
+    file.into()
 }
 
 /// Claude Code transcript records, in the shapes the real harness writes. Every record carries
